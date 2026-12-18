@@ -112,11 +112,13 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
         vec2(toolbar_width, 40.0),
     );
     let more_id = more_menu_id(row.pane, &message.ts);
-    // A right click on the message opens its More actions, as in Slack.
+    // A right click on the message opens its More actions, as in Slack;
+    // on its time, the link's menu instead.
     if !editing
         && !message.pending
         && ui.rect_contains_pointer(rect)
         && ui.input(|input| input.pointer.secondary_clicked())
+        && !Popup::is_id_open(ui.ctx(), link_menu_id(row.pane, &message.ts))
     {
         Popup::open_id(ui.ctx(), more_id);
     }
@@ -142,14 +144,14 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
         ui.painter().set(background, Shape::rect_filled(rect, 0.0, fill));
     }
     if compact && hovered {
-        let time = widgets::time_label(message.time());
-        ui.painter().text(
-            pos2(left + GUTTER + AVATAR, top + pad_top + 11.0),
-            Align2::RIGHT_CENTER,
-            time,
-            theme::regular(11.0),
-            theme::MUTED,
-        );
+        let font = theme::regular(11.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(widgets::time_label(message.time()), font.clone(), theme::MUTED);
+        let time = Align2::RIGHT_CENTER.anchor_size(pos2(left + GUTTER + AVATAR, top + pad_top + 11.0), galley.size());
+        ui.painter().galley(time.min, galley, theme::MUTED);
+        let response = ui.interact(time, Id::unique(("time", row.pane, &message.ts)), Sense::click());
+        time_link(ui, ws, &row, response, &font, actions);
     }
     ui.advance_cursor_after_rect(rect);
 
@@ -166,6 +168,50 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
 /// The id of a message's More actions menu in `pane`.
 pub fn more_menu_id(pane: &str, ts: &str) -> Id {
     Id::unique(("more", pane, ts))
+}
+
+/// The right-click menu of a message's time.
+fn link_menu_id(pane: &str, ts: &str) -> Id {
+    Id::unique(("time-link", pane, ts))
+}
+
+/// A message's time, a link to it as in Slack: the hand and an underline
+/// on hover, the full date in a tooltip, a right-click menu that copies the
+/// link, and Ctrl+click (Cmd on a Mac) on a thread's first message opening
+/// the thread in a window of its own. `font` is the time's, for the
+/// underline to sit under its line, centred in the response.
+fn time_link(
+    ui: &Ui,
+    ws: &Workspace,
+    row: &Row<'_>,
+    response: egui::Response,
+    font: &egui::FontId,
+    actions: &mut Vec<Action>,
+) {
+    let message = row.message;
+    let response = response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(widgets::full_label(message.time()));
+    if response.hovered() {
+        let rect = response.rect;
+        let line = ui.fonts_mut(|fonts| fonts.row_height(font));
+        ui.painter()
+            .hline(rect.x_range(), rect.center().y + line / 2.0 - 1.5, Stroke::new(1.0, theme::MUTED));
+    }
+    if message.reply_count > 0 && response.clicked() && ui.input(|input| input.modifiers.command) {
+        actions.push(Action::OpenThreadWindow {
+            channel: row.channel.to_owned(),
+            ts: message.ts.clone(),
+        });
+    }
+    Popup::context_menu(&response)
+        .id(link_menu_id(row.pane, &message.ts))
+        .show(|ui| {
+            if widgets::icon_menu_item(ui, Some(Icon::Link), "Copy link", "", theme::TEXT).clicked() {
+                ui.ctx().copy_text(permalink(ws, row.channel, message));
+                ui.close();
+            }
+        });
 }
 
 /// Slack's line above a message you saved: a bookmark at the right of the
@@ -339,12 +385,16 @@ fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Acti
                 }
             }
         }
-        ui.label(
-            egui::RichText::new(widgets::time_label(message.time()))
-                .font(theme::regular(12.0))
-                .color(theme::MUTED),
-        )
-        .on_hover_text(widgets::full_label(message.time()));
+        let font = theme::regular(12.0);
+        let time = ui.add(
+            egui::Label::new(
+                egui::RichText::new(widgets::time_label(message.time()))
+                    .font(font.clone())
+                    .color(theme::MUTED),
+            )
+            .sense(Sense::click()),
+        );
+        time_link(ui, ws, row, time, &font, actions);
     });
     let bottom = content.min_rect().bottom() + 6.0;
     let rect = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom));
@@ -410,19 +460,12 @@ fn header(
             ui.painter()
                 .galley(rect.center() - galley.size() / 2.0, galley, theme::MUTED);
         }
+        let font = theme::regular(12.0);
         let time = ui.add(
-            egui::Label::new(egui::RichText::new(time).font(theme::regular(12.0)).color(theme::MUTED))
+            egui::Label::new(egui::RichText::new(time).font(font.clone()).color(theme::MUTED))
                 .sense(Sense::click()),
         );
-        // Ctrl+click (Cmd on a Mac) on a thread's first message opens the
-        // thread in a window of its own, as in Slack.
-        let time = time.on_hover_text(widgets::full_label(message.time()));
-        if message.reply_count > 0 && time.clicked() && ui.input(|input| input.modifiers.command) {
-            actions.push(Action::OpenThreadWindow {
-                channel: row.channel.to_owned(),
-                ts: message.ts.clone(),
-            });
-        }
+        time_link(ui, ws, row, time, &font, actions);
     });
 }
 
