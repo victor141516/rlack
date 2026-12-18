@@ -80,7 +80,7 @@ jobs:
           iconutil -c icns "$iconset" -o "$app/Contents/Resources/rlack.icns"
           codesign --force --deep --sign - "$app"
           ditto -c -k --keepParent "$app" "dist/$name.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
