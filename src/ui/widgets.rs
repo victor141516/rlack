@@ -200,6 +200,18 @@ pub fn day_label(ts: f64) -> String {
     }
 }
 
+/// "Just now" and "15 minutes ago" within the hour, then as
+/// [`when_label`].
+pub fn ago_label(ts: f64) -> String {
+    let minutes = ((Local::now().timestamp() as f64 - ts) / 60.0).floor() as i64;
+    match minutes {
+        ..1 => "Just now".to_owned(),
+        1 => "1 minute ago".to_owned(),
+        2..60 => format!("{minutes} minutes ago"),
+        _ => when_label(ts),
+    }
+}
+
 /// `Today at 6:49 PM`, `Yesterday at ...`, `Dec 15th at ...`.
 pub fn when_label(ts: f64) -> String {
     let date = local(ts).date_naive();
@@ -392,4 +404,18 @@ pub fn tab_row(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
         x += width + 28.0;
     }
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ago_label;
+
+    #[test]
+    fn ago_label_counts_minutes_within_the_hour() {
+        let now = chrono::Local::now().timestamp() as f64;
+        assert_eq!(ago_label(now - 10.0), "Just now");
+        assert_eq!(ago_label(now - 90.0), "1 minute ago");
+        assert_eq!(ago_label(now - 30.0 * 60.0 - 5.0), "30 minutes ago");
+        assert!(ago_label(now - 2.0 * 3600.0).contains(" at "));
+    }
 }

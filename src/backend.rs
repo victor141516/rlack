@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use crate::auth::Credentials;
 use crate::model::{
     ActivityItem, ActivityTab, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
-    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User,
+    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
 };
 use crate::slack::api::{self, Client};
 
@@ -38,8 +38,12 @@ pub enum Command {
     FetchConversation(String),
     /// Opens the DM with one person, or the group DM with several.
     OpenDm(Vec<String>),
-    /// A page of the channel browser's results for `query`.
-    BrowseChannels { query: String, page: u32 },
+    /// A page of the Directories page's channels for `query`.
+    BrowseChannels { query: ChannelQuery, page: u32 },
+    /// Everyone in the workspace, page by page, for the People directory.
+    ListPeople,
+    /// The workspace's user groups with their members.
+    ListGroups,
     Join(String),
     Leave(String),
     /// Stars (`true`) or unstars a conversation.
@@ -117,6 +121,59 @@ pub enum Recipient {
     Conversation(String),
     Person(String),
 }
+
+/// Which channels the Directories page lists: its channel type filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelKind {
+    #[default]
+    Any,
+    Public,
+    Private,
+    Archived,
+}
+
+/// The order of the Directories page's channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelSort {
+    #[default]
+    AToZ,
+    ZToA,
+    MostMembers,
+    FewestMembers,
+}
+
+/// What the Directories page's channel list asks for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelQuery {
+    pub text: String,
+    pub kind: ChannelKind,
+    pub sort: ChannelSort,
+}
+
+impl ChannelQuery {
+    /// `search.modules.channels`' `channel_type`; Slack has no public-only
+    /// value, so public channels are the unarchived ones minus private.
+    fn channel_type(&self) -> &'static str {
+        match self.kind {
+            ChannelKind::Any | ChannelKind::Public => "exclude_archived",
+            ChannelKind::Private => "private",
+            ChannelKind::Archived => "archived",
+        }
+    }
+
+    /// `(sort, sort_dir)`.
+    fn order(&self) -> (&'static str, &'static str) {
+        match self.sort {
+            ChannelSort::AToZ => ("name", "asc"),
+            ChannelSort::ZToA => ("name", "desc"),
+            ChannelSort::MostMembers => ("member_count", "desc"),
+            ChannelSort::FewestMembers => ("member_count", "asc"),
+        }
+    }
+}
+
+/// How many people `users.list` returns at a time.
+const PEOPLE_PAGE: &str = "200";
 
 /// How many files the Files view asks for at a time.
 const FILE_PAGE: usize = 50;
@@ -236,11 +293,14 @@ pub enum Event {
     Created(Conversation),
     CreateFailed(String),
     Channels {
-        query: String,
+        query: ChannelQuery,
         page: u32,
         pages: u32,
         items: Vec<ChannelInfo>,
     },
+    /// A page of everyone in the workspace; `more` until the last one.
+    Everyone { users: Vec<User>, more: bool },
+    UserGroups(Vec<UserGroup>),
     People { query: String, users: Vec<User> },
     SearchResults {
         query: String,
@@ -309,6 +369,9 @@ pub enum Listing {
     Threads,
     Drafts,
     Sent,
+    Channels,
+    People,
+    Groups,
 }
 
 /// The editable parts of a channel's details.
@@ -717,28 +780,37 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         }
         Command::BrowseChannels { query, page } => {
             let page_text = page.to_string();
-            let value = client
+            let (sort, sort_dir) = query.order();
+            let answer = client
                 .call(
                     "search.modules.channels",
                     &[
                         ("module", "channels"),
-                        ("query", query.as_str()),
+                        ("query", query.text.as_str()),
                         ("page", page_text.as_str()),
                         ("count", "50"),
-                        ("sort", "name"),
-                        ("sort_dir", "asc"),
+                        ("sort", sort),
+                        ("sort_dir", sort_dir),
+                        ("channel_type", query.channel_type()),
                         ("browse", "standard"),
                         ("search_context", "desktop_channel_browser"),
                         ("extracts", "1"),
                     ],
                 )
-                .await?;
+                .await;
+            let value = match answer {
+                Ok(value) => value,
+                Err(error) => {
+                    failed(events, Listing::Channels, &error);
+                    return Ok(());
+                }
+            };
             let items = value["items"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|item| item["is_archived"].as_bool() != Some(true))
                 .filter_map(ChannelInfo::from_json)
+                .filter(|item| query.kind != ChannelKind::Public || !item.private)
                 .collect();
             events.emit(Event::Channels {
                 query,
@@ -746,6 +818,52 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 pages: value["pagination"]["page_count"].as_u64().unwrap_or(1) as u32,
                 items,
             });
+        }
+        Command::ListPeople => {
+            let mut cursor = String::new();
+            loop {
+                let answer = client
+                    .call("users.list", &[("limit", PEOPLE_PAGE), ("cursor", cursor.as_str())])
+                    .await;
+                let value = match answer {
+                    Ok(value) => value,
+                    Err(error) => {
+                        failed(events, Listing::People, &error);
+                        return Ok(());
+                    }
+                };
+                cursor = value["response_metadata"]["next_cursor"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let users = value["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(User::from_json)
+                    .collect();
+                let more = !cursor.is_empty();
+                events.emit(Event::Everyone { users, more });
+                if !more {
+                    break;
+                }
+            }
+        }
+        Command::ListGroups => {
+            let answer = client
+                .call("usergroups.list", &[("include_count", "true"), ("include_users", "true")])
+                .await;
+            match answer {
+                Ok(value) => events.emit(Event::UserGroups(
+                    value["usergroups"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(UserGroup::from_json)
+                        .collect(),
+                )),
+                Err(error) => failed(events, Listing::Groups, &error),
+            }
         }
         Command::Join(channel) => {
             let value = client.call("conversations.join", &[("channel", channel.as_str())]).await?;

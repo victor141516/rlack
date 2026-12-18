@@ -78,18 +78,28 @@ pub fn show(ui: &mut Ui, app: &App, rect: Rect, app_actions: &mut Vec<AppAction>
             theme::bold(11.0),
             theme::RAIL_TEXT,
         );
-        // DMs: an unread DM. Activity: a mention or DM, or an unread entry
-        // of the feed last loaded.
-        let dot = mode != target
-            && app.workspaces.get(app.active).is_some_and(|ws| match target {
-                SidebarMode::Dms => ws.conversations.iter().any(|c| c.is_dm() && c.mentions > 0),
+        // A count, as Slack's rail shows: DMs, the DMs waiting for you;
+        // Activity, the mentions, or the unread entries of the feed last
+        // loaded when there are more.
+        let count = match app.workspaces.get(app.active) {
+            Some(ws) if mode != target => match target {
+                SidebarMode::Dms => ws.conversations.iter().filter(|c| c.is_dm() && c.mentions > 0).count() as u32,
                 SidebarMode::Activity => {
-                    ws.conversations.iter().any(|c| c.mentions > 0) || ws.activity.items.iter().any(|i| i.unread)
+                    let mentions: u32 = ws.conversations.iter().map(|c| c.mentions).sum();
+                    mentions.max(ws.activity.items.iter().filter(|i| i.unread).count() as u32)
                 }
-                _ => false,
-            });
-        if dot {
-            ui.painter().circle_filled(tile.right_top() + vec2(-3.0, 3.0), 4.5, theme::DANGER);
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if count > 0 {
+            widgets::badge(
+                ui,
+                tile.right_top() + vec2(4.0, 4.0),
+                count,
+                theme::SIDEBAR_BADGE,
+                theme::SIDEBAR_BADGE_TEXT,
+            );
         }
         if widgets::named(response, label)
             .on_hover_cursor(CursorIcon::PointingHand)

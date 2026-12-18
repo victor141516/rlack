@@ -61,6 +61,8 @@ pub const DANGER: Color32 = Color32::from_rgb(0xe0, 0x1e, 0x5a);
 pub const POPUP_BG: Color32 = Color32::from_rgb(0x22, 0x25, 0x29);
 /// A menu row under the pointer (Slack's blue).
 pub const MENU_HOVER: Color32 = Color32::from_rgb(0x12, 0x64, 0xa3);
+/// The bar announcing new messages above the view.
+pub const NEW_MESSAGES: Color32 = Color32::from_rgb(0x1d, 0x9b, 0xd1);
 /// The chosen row of the composer's suggestions.
 pub const SUGGESTION_SELECTED: Color32 = Color32::from_rgb(0x35, 0x37, 0x3b);
 /// Behind the words a message search matched.
@@ -253,6 +255,7 @@ fastframe_icons::icons! {
         SlackList => "list-todo",
         Mail => "mail",
         Phone => "phone",
+        Archive => "archive",
     }
 }
 

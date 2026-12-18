@@ -5,13 +5,21 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::auth::Credentials;
-use crate::backend::{Backend, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload};
+use crate::backend::{
+    Backend, ChannelQuery, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload,
+};
 use crate::model::{
     ActivityItem, ActivityTab, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
-    Profile, SearchHit, Section, ServerDraft, Team, User,
+    Profile, SearchHit, Section, ServerDraft, Team, User, UserGroup,
 };
 use crate::richtext::{Block, Inline};
-use crate::ui::view::ViewState;
+use crate::ui::view::{DirectoryTab, ViewState};
+
+/// The draft key (and staged files key) of the New message pane's composer.
+pub const NEW_MESSAGE: &str = "new-message";
+
+/// How many of the People directory's people get presence updates.
+const DIRECTORY_PRESENCE: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -67,6 +75,7 @@ pub enum Pane {
     Threads,
     /// Drafts & sent.
     Drafts,
+    Directory,
 }
 
 /// A place the window has shown, for the history arrows and the search
@@ -78,6 +87,7 @@ pub enum Place {
     Drafts,
     Files,
     Search,
+    Directory(DirectoryTab),
 }
 
 /// Where the window has been: the history arrows' stacks and the recent
@@ -95,14 +105,38 @@ pub struct Places {
 /// How many places each history stack keeps.
 const PLACES: usize = 50;
 
-/// The channel browser's results, page by page.
+/// The Directories page's channels, page by page.
 #[derive(Default)]
 pub struct Directory {
-    pub query: String,
+    pub query: ChannelQuery,
     pub items: Vec<ChannelInfo>,
     pub page: u32,
     pub pages: u32,
     pub loading: bool,
+}
+
+/// Everyone in the workspace, for the People directory, as Slack lists
+/// them (deleted people and bots included).
+#[derive(Default)]
+pub struct Everyone {
+    pub ids: Vec<String>,
+    pub loading: bool,
+    pub loaded: bool,
+}
+
+/// The workspace's user groups, for the Directories page.
+#[derive(Default)]
+pub struct Groups {
+    pub items: Vec<UserGroup>,
+    pub loading: bool,
+}
+
+/// The New message pane's message, waiting for its conversation to open.
+struct FirstMessage {
+    users: Vec<String>,
+    text: String,
+    mentions: Vec<(String, String)>,
+    files: Vec<StagedFile>,
 }
 
 /// A message search and the pages of it loaded so far.
@@ -219,6 +253,8 @@ pub struct Workspace {
     pub toast: Option<(String, f64)>,
     pub pane: Pane,
     pub directory: Directory,
+    pub everyone: Everyone,
+    pub groups: Groups,
     pub results: Results,
     pub activity: Activity,
     pub files: FileList,
@@ -234,7 +270,7 @@ pub struct Workspace {
     wanted_members: RefCell<HashSet<String>>,
     requested_members: HashSet<String>,
     /// A first message for people whose conversation is being opened.
-    pending_message: Option<(Vec<String>, String)>,
+    pending_message: Option<FirstMessage>,
     wanted_users: RefCell<HashSet<String>>,
     wanted_bots: RefCell<HashSet<String>>,
     /// Files waiting in each composer (by draft key) for the next message.
@@ -290,6 +326,8 @@ impl Workspace {
             toast: None,
             pane: Pane::default(),
             directory: Directory::default(),
+            everyone: Everyone::default(),
+            groups: Groups::default(),
             results: Results::default(),
             activity: Activity::default(),
             files: FileList::default(),
@@ -529,6 +567,7 @@ impl Workspace {
             Pane::Drafts => Some(Place::Drafts),
             Pane::Files => Some(Place::Files),
             Pane::Search => Some(Place::Search),
+            Pane::Directory => Some(Place::Directory(self.view.directory.tab)),
             Pane::NewMessage => None,
         }
     }
@@ -822,6 +861,10 @@ impl Workspace {
     }
 
     pub fn typing(&self, channel: &str, thread_ts: Option<String>) {
+        // The New message composer has no conversation to type in yet.
+        if self.conversation(channel).is_none() {
+            return;
+        }
         self.backend.send(Command::Typing {
             channel: channel.to_owned(),
             thread_ts,
@@ -829,33 +872,91 @@ impl Workspace {
     }
 
     /// Opens the conversation with `users` (one person, or several for a
-    /// group DM), creating it when there is none, and sends `text` there
-    /// when given.
-    pub fn message_people(&mut self, users: &[String], text: Option<String>) {
+    /// group DM), creating it when there is none.
+    pub fn message_people(&mut self, users: &[String]) {
         match self.conversation_with(users).map(|c| c.id.clone()) {
             Some(channel) => {
                 self.open(&channel);
-                if let Some(text) = text {
-                    self.send(&channel, None, &text, false, &[]);
-                }
                 self.view.focus = Some(channel);
             }
             None => {
-                self.pending_message = text.map(|text| (users.to_vec(), text));
+                self.pending_message = None;
                 self.backend.send(Command::OpenDm(users.to_vec()));
             }
         }
     }
 
-    /// Starts the channel browser over for `query`.
-    pub fn browse_channels(&mut self, query: &str) {
+    /// Sends the New message pane's message, with the files staged in its
+    /// composer, to its recipients, opening (or creating) their
+    /// conversation.
+    pub fn send_new_message(&mut self, text: &str, mentions: &[(String, String)], ctx: &egui::Context) {
+        let users = std::mem::take(&mut self.view.new_message.recipients);
+        if users.is_empty() {
+            // Nothing to send it to: the message stays in the composer.
+            let draft = self.view.draft(NEW_MESSAGE);
+            text.clone_into(&mut draft.text);
+            draft.mentions = mentions.to_vec();
+            self.toast("Add someone to send this message to.".to_owned(), ctx);
+            return;
+        }
+        let first = FirstMessage {
+            users: users.clone(),
+            text: text.to_owned(),
+            mentions: mentions.to_vec(),
+            files: self.staged.remove(NEW_MESSAGE).unwrap_or_default(),
+        };
+        match self.conversation_with(&users).map(|c| c.id.clone()) {
+            Some(channel) => {
+                self.open(&channel);
+                self.deliver(&channel, first);
+                self.view.focus = Some(channel);
+            }
+            None => {
+                self.pending_message = Some(first);
+                self.backend.send(Command::OpenDm(users));
+            }
+        }
+    }
+
+    /// Sends a New message pane's message in its conversation, its files
+    /// going through that conversation's composer.
+    fn deliver(&mut self, channel: &str, first: FirstMessage) {
+        if !first.files.is_empty() {
+            self.staged.entry(channel.to_owned()).or_default().extend(first.files);
+        }
+        self.submit(channel, None, &first.text, false, &first.mentions);
+    }
+
+    /// Shows the Directories page on `tab`, loading what it lists.
+    pub fn show_directory(&mut self, tab: DirectoryTab) {
+        self.pane = Pane::Directory;
+        self.view.directory.tab = tab;
+        match tab {
+            DirectoryTab::Channels => self.browse_channels(self.directory.query.clone()),
+            DirectoryTab::People => {
+                if !self.everyone.loaded && !self.everyone.loading {
+                    self.everyone = Everyone {
+                        loading: true,
+                        ..Everyone::default()
+                    };
+                    self.backend.send(Command::ListPeople);
+                }
+            }
+            DirectoryTab::Groups => {
+                if !self.groups.loading {
+                    self.groups.loading = true;
+                    self.backend.send(Command::ListGroups);
+                }
+            }
+        }
+    }
+
+    /// Starts the Directories page's channel list over for `query`.
+    pub fn browse_channels(&mut self, query: ChannelQuery) {
         // The previous results stay up until the new ones arrive.
-        self.directory.query = query.to_owned();
+        self.directory.query = query.clone();
         self.directory.loading = true;
-        self.backend.send(Command::BrowseChannels {
-            query: query.to_owned(),
-            page: 1,
-        });
+        self.backend.send(Command::BrowseChannels { query, page: 1 });
     }
 
     pub fn more_channels(&mut self) {
@@ -1392,11 +1493,11 @@ impl Workspace {
                     None => self.conversations.push(conversation),
                 }
                 self.open(&id);
-                if let Some((users, text)) = self.pending_message.take() {
-                    if self.conversation_with(&users).is_some_and(|c| c.id == id) {
-                        self.send(&id, None, &text, false, &[]);
+                if let Some(first) = self.pending_message.take() {
+                    if self.conversation_with(&first.users).is_some_and(|c| c.id == id) {
+                        self.deliver(&id, first);
                     } else {
-                        self.pending_message = Some((users, text));
+                        self.pending_message = Some(first);
                     }
                 }
                 self.view.focus = Some(id);
@@ -1432,6 +1533,24 @@ impl Workspace {
                     directory.pages = pages;
                     directory.loading = false;
                 }
+            }
+            Event::Everyone { users, more } => {
+                self.everyone.ids.extend(users.iter().map(|user| user.id.clone()));
+                for user in users {
+                    self.users.insert(user.id.clone(), user);
+                }
+                if !more {
+                    let users = &self.users;
+                    self.everyone
+                        .ids
+                        .sort_by_cached_key(|id| users.get(id).map(|user| user.label().to_lowercase()));
+                    self.everyone.loading = false;
+                    self.everyone.loaded = true;
+                }
+            }
+            Event::UserGroups(mut items) => {
+                items.sort_by_cached_key(|group| group.name.to_lowercase());
+                self.groups = Groups { items, loading: false };
             }
             Event::People { query, users } => {
                 if query == self.people.0 {
@@ -1627,6 +1746,9 @@ impl Workspace {
                     Listing::Threads => self.followed.loading = false,
                     Listing::Drafts => self.outbox.loading = false,
                     Listing::Sent => self.outbox.sent_loading = false,
+                    Listing::Channels => self.directory.loading = false,
+                    Listing::People => self.everyone.loading = false,
+                    Listing::Groups => self.groups.loading = false,
                 }
                 self.toast(error, ctx);
             }
@@ -2006,6 +2128,9 @@ impl Workspace {
                 .collect();
             if let Some(history) = self.current.as_ref().and_then(|c| self.histories.get(c)) {
                 people.extend(history.messages.iter().rev().take(60).filter_map(|m| m.user.clone()));
+            }
+            if self.pane == Pane::Directory && self.view.directory.tab == DirectoryTab::People {
+                people.extend(self.everyone.ids.iter().take(DIRECTORY_PRESENCE).cloned());
             }
             people.sort();
             people.dedup();

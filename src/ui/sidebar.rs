@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use egui::{Align2, CornerRadius, CursorIcon, Id, Popup, Rect, Sense, Ui, Vec2, pos2, vec2};
 
-use super::view::{Modal, NewChannel, SidebarMode, ViewState};
+use super::view::{DirectoryTab, Modal, NewChannel, SidebarMode, ViewState};
 use super::{Action, widgets};
 use crate::app::AppAction;
 use crate::model::{ConvKind, Conversation};
@@ -41,10 +41,25 @@ pub fn show(
             for section in sections {
                 let collapsed = view.collapsed.contains(&section.id);
                 let dms = section.id == "dms" || section.id == "dms-only";
-                let (heading, plus) =
-                    section_heading(ui, &section.title, section.icon, collapsed, dms.then_some("New message"));
-                if plus {
-                    actions.push(Action::NewMessage);
+                let channels = section.id == "channels";
+                let plus_label = if dms {
+                    Some("New message")
+                } else if channels {
+                    Some("Add channels")
+                } else {
+                    None
+                };
+                let menu = Id::unique(("section-plus-menu", &section.id));
+                let open = Popup::is_id_open(ui.ctx(), menu);
+                let (heading, plus) = section_heading(ui, &section.title, section.icon, collapsed, plus_label, open);
+                let plus_clicked = plus.as_ref().is_some_and(egui::Response::clicked);
+                if let Some(plus) = plus.filter(|_| channels) {
+                    Popup::menu(&plus).id(menu).width(240.0).show(|ui| add_channels_menu(ui, view, actions));
+                }
+                if plus_clicked {
+                    if dms {
+                        actions.push(Action::NewMessage);
+                    }
                 } else if heading.clicked() {
                     if collapsed {
                         view.collapsed.remove(&section.id);
@@ -248,17 +263,19 @@ fn add_row(ui: &mut Ui, label: &str) -> egui::Response {
 /// channels, or create one.
 fn add_channels(ui: &mut Ui, view: &mut ViewState, actions: &mut Vec<Action>) {
     let response = add_row(ui, "Add channels");
-    Popup::menu(&response).width(220.0).show(|ui| {
-        if ui.button("Browse channels").clicked() {
-            view.modal = Some(Modal::BrowseChannels { query: String::new() });
-            actions.push(Action::BrowseChannels(String::new()));
-            ui.close();
-        }
-        if ui.button("Create a new channel").clicked() {
-            view.modal = Some(Modal::CreateChannel(NewChannel::default()));
-            ui.close();
-        }
-    });
+    Popup::menu(&response).width(240.0).show(|ui| add_channels_menu(ui, view, actions));
+}
+
+/// Slack's menu for adding channels: create one, or browse them.
+fn add_channels_menu(ui: &mut Ui, view: &mut ViewState, actions: &mut Vec<Action>) {
+    if widgets::menu_item(ui, "Create a new channel", "", theme::TEXT).clicked() {
+        view.modal = Some(Modal::CreateChannel(NewChannel::default()));
+        ui.close();
+    }
+    if widgets::menu_item(ui, "Browse channels", "", theme::TEXT).clicked() {
+        actions.push(Action::Directory(DirectoryTab::Channels));
+        ui.close();
+    }
 }
 
 fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
@@ -381,32 +398,34 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
 }
 
 /// A section's heading: its icon, which turns into the collapse chevron on
-/// hover, and a "+" button named `plus` on hover; the heading's response and
-/// whether the "+" was clicked.
+/// hover, and a "+" button named `plus` on hover (or while `keep_plus`, its
+/// menu being open); the heading's response and the "+"'s.
 fn section_heading(
     ui: &mut Ui,
     title: &str,
     icon: Icon,
     collapsed: bool,
     plus: Option<&str>,
-) -> (egui::Response, bool) {
+    keep_plus: bool,
+) -> (egui::Response, Option<egui::Response>) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     let row = rect.shrink2(vec2(8.0, 0.0));
     let hovered = ui.rect_contains_pointer(row);
     if hovered {
         ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
     }
-    let mut plus_clicked = false;
+    let mut plus_response = None;
     if let Some(label) = plus
-        && hovered
+        && (hovered || keep_plus)
     {
         let button = Rect::from_center_size(pos2(row.right() - 16.0, row.center().y), Vec2::splat(24.0));
-        let plus_response = ui.interact(button, Id::unique(("section-plus", title)), Sense::click());
-        widgets::paint_icon_button(ui, button, &plus_response, Icon::Plus, 15.0, theme::SIDEBAR_TEXT);
-        plus_clicked = widgets::named(plus_response, label)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(label)
-            .clicked();
+        let response = ui.interact(button, Id::unique(("section-plus", title)), Sense::click());
+        widgets::paint_icon_button(ui, button, &response, Icon::Plus, 15.0, theme::SIDEBAR_TEXT);
+        plus_response = Some(
+            widgets::named(response, label)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(label),
+        );
     }
     let icon = match (hovered, collapsed) {
         (true, true) => Icon::ChevronRight,
@@ -421,7 +440,7 @@ fn section_heading(
         theme::regular(15.0),
         theme::SIDEBAR_TEXT,
     );
-    (widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand), plus_clicked)
+    (widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand), plus_response)
 }
 
 fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool) -> egui::Response {

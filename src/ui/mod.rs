@@ -57,8 +57,8 @@ pub enum Action {
     OpenUrl(String),
     Typing { channel: String, thread_ts: Option<String> },
     Picker(PickerTarget, egui::Pos2),
-    /// Opens the conversation with these people, sending `text` first.
-    MessagePeople { users: Vec<String>, text: Option<String> },
+    /// Opens the conversation with these people.
+    MessagePeople(Vec<String>),
     NewMessage,
     /// Opens a person's profile in the right-hand panel.
     ShowProfile(String),
@@ -74,7 +74,10 @@ pub enum Action {
     /// Sets your status: text, `:emoji:`, and when Slack clears it (Unix
     /// seconds, 0 for never); all empty clears it.
     SetStatus { text: String, emoji: String, expiration: i64 },
-    BrowseChannels(String),
+    /// Shows the Directories page on a tab.
+    Directory(view::DirectoryTab),
+    /// Lists the Directories page's channels for a search, filter and sort.
+    BrowseChannels(crate::backend::ChannelQuery),
     MoreChannels,
     Membership { channel: String, join: bool },
     Star(String),
@@ -213,6 +216,7 @@ fn go(ws: &mut Workspace, place: crate::workspace::Place, ctx: &egui::Context) {
             ws.open_files();
         }
         Place::Search => ws.pane = Pane::Search,
+        Place::Directory(tab) => ws.show_directory(tab),
     }
 }
 
@@ -257,6 +261,7 @@ fn workspace(
             Pane::Files => files::show(ui, ws, view, actions),
             Pane::Threads => threads_view::show(ui, ws, view, actions),
             Pane::Drafts => drafts::show(ui, ws, view, actions),
+            Pane::Directory => browse::page(ui, ws, view, actions),
         });
 }
 
@@ -421,11 +426,13 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
                 ws.open(&channel);
             }
         }
-        Action::OpenDm(user) => ws.message_people(&[user], None),
-        Action::MessagePeople { users, text } => ws.message_people(&users, text),
+        Action::OpenDm(user) => ws.message_people(&[user]),
+        Action::MessagePeople(users) => ws.message_people(&users),
         Action::NewMessage => {
             ws.pane = Pane::NewMessage;
             ws.view.new_message = view::NewMessage::default();
+            ws.view.drafts.remove(crate::workspace::NEW_MESSAGE);
+            ws.staged.remove(crate::workspace::NEW_MESSAGE);
         }
         Action::EditStatus => ws.view.status = Some(profile::status_form(ws.users.get(&ws.self_id))),
         Action::SetAway(away) => ws.backend.send(crate::backend::Command::SetAway(away)),
@@ -438,7 +445,8 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
             ws.view.profile = Some(user);
         }
         Action::SetStatus { text, emoji, expiration } => ws.set_status(&text, &emoji, expiration),
-        Action::BrowseChannels(query) => ws.browse_channels(&query),
+        Action::Directory(tab) => ws.show_directory(tab),
+        Action::BrowseChannels(query) => ws.browse_channels(query),
         Action::MoreChannels => ws.more_channels(),
         Action::Membership { channel, join } => ws.set_membership(&channel, join),
         Action::Star(channel) => ws.toggle_star(&channel),
@@ -492,6 +500,9 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::OpenThread { channel, ts } => ws.open_thread(&channel, &ts),
         Action::CloseThread => ws.thread = None,
         Action::LoadOlder(channel) => ws.load_older(&channel),
+        Action::Send { channel, text, mentions, .. } if channel == crate::workspace::NEW_MESSAGE => {
+            ws.send_new_message(&text, &mentions, ctx);
+        }
         Action::Send {
             channel,
             thread_ts,

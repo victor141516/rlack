@@ -900,12 +900,13 @@ impl EmojiPrefs {
     }
 }
 
-/// A channel as the channel browser lists it.
+/// A channel as the Directories page lists it.
 #[derive(Clone, Debug)]
 pub struct ChannelInfo {
     pub id: String,
     pub name: String,
     pub private: bool,
+    pub archived: bool,
     pub members: u32,
     pub purpose: String,
     pub is_member: bool,
@@ -918,10 +919,124 @@ impl ChannelInfo {
             id: value["id"].as_str()?.to_owned(),
             name: value["name"].as_str().unwrap_or_default().to_owned(),
             private: value["is_private"].as_bool().unwrap_or(false),
+            archived: value["is_archived"].as_bool().unwrap_or(false),
             members: value["member_count"].as_u64().unwrap_or(0) as u32,
             purpose: value["purpose"]["value"].as_str().unwrap_or_default().to_owned(),
             is_member: value["is_member"].as_bool().unwrap_or(false),
         })
+    }
+}
+
+/// A user group (`@design`), as the Directories page lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserGroup {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub description: String,
+    pub members: u32,
+}
+
+impl UserGroup {
+    /// An item of `usergroups.list`; disabled groups are left out.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        if value["date_delete"].as_i64().is_some_and(|deleted| deleted > 0) {
+            return None;
+        }
+        let listed = value["users"].as_array().map_or(0, Vec::len);
+        // `user_count` comes as a number or a string of one; without it,
+        // the members listed (`include_users`) count.
+        let count = &value["user_count"];
+        let members = count
+            .as_u64()
+            .or_else(|| count.as_str().and_then(|text| text.parse().ok()))
+            .map_or(listed, |count| count as usize) as u32;
+        Some(Self {
+            id: value["id"].as_str()?.to_owned(),
+            name: value["name"].as_str().unwrap_or_default().to_owned(),
+            handle: value["handle"].as_str().unwrap_or_default().to_owned(),
+            description: value["description"].as_str().unwrap_or_default().to_owned(),
+            members,
+        })
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use serde_json::json;
+
+    use super::{ChannelInfo, User, UserGroup};
+
+    #[test]
+    fn user_groups_from_usergroups_list() {
+        let answer = json!({"ok": true, "usergroups": [
+            {
+                "id": "S0614TZR7", "team_id": "T060RNRCH", "is_usergroup": true,
+                "name": "Team Admins", "description": "A group of all Administrators on your team.",
+                "handle": "admins", "is_external": false, "date_create": 1446598059,
+                "date_update": 1446670362, "date_delete": 0, "auto_type": "admin",
+                "created_by": "USLACKBOT", "updated_by": "U060RNRCZ", "deleted_by": null,
+                "prefs": {"channels": [], "groups": []},
+                "users": ["U060RNRCZ", "U060ULRC0", "U06129G2V"],
+                "user_count": "3"
+            },
+            {
+                "id": "S06158AV7", "name": "Marketing Team", "handle": "marketing-team",
+                "description": "", "date_delete": 0, "users": ["U060RNRCZ"], "user_count": 1
+            },
+            {
+                "id": "S0615G0KT", "name": "Old team", "handle": "old", "date_delete": 1446670362,
+                "users": [], "user_count": 0
+            }
+        ]});
+        let groups: Vec<UserGroup> = answer["usergroups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(UserGroup::from_json)
+            .collect();
+        assert_eq!(groups.len(), 2, "the disabled group is left out");
+        assert_eq!(groups[0].handle, "admins");
+        assert_eq!(groups[0].members, 3);
+        assert_eq!(groups[1].members, 1);
+        assert!(groups[1].description.is_empty());
+    }
+
+    #[test]
+    fn archived_channel_from_the_browser() {
+        let item = ChannelInfo::from_json(&json!({
+            "id": "C0D0E2ETEST", "name": "sf-e2e-test", "is_archived": true, "member_count": 0,
+            "is_member": false, "context_team_id": "T0CUUBJE9JL", "is_private": false,
+            "purpose": {"value": "", "creator": "", "last_set": 0}, "timestamp": 1797615805
+        }))
+        .unwrap();
+        assert!(item.archived);
+        assert!(!item.is_member);
+        assert_eq!(item.members, 0);
+    }
+
+    /// A `users.list` member: the People directory's card picture and title.
+    #[test]
+    fn person_from_users_list() {
+        let user = User::from_json(&json!({
+            "id": "U0CTZQN8VPU", "team_id": "T0CUUBJE9JL", "name": "victor.fernandez.gabr",
+            "deleted": false, "real_name": "Víctor Fernández", "tz_label": "Central European Time",
+            "tz_offset": 3600, "is_bot": false, "is_app_user": false,
+            "profile": {
+                "title": "Engineer", "real_name": "Víctor Fernández", "display_name": "",
+                "image_72": "https://avatars.slack-edge.com/2026-12-18/1295_b01f_72.webp",
+                "image_192": "https://avatars.slack-edge.com/2026-12-18/1295_b01f_192.webp",
+                "status_emoji": "", "status_text": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(user.label(), "Víctor Fernández");
+        assert_eq!(user.title, "Engineer");
+        assert_eq!(
+            user.avatar_large.as_deref(),
+            Some("https://avatars.slack-edge.com/2026-12-18/1295_b01f_192.webp")
+        );
+        assert!(!user.is_app());
     }
 }
 

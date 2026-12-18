@@ -306,6 +306,7 @@ fn hit_row(ui: &mut Ui, ws: &Workspace, hit: &Hit<'_>, selected: bool) -> egui::
                 Place::Drafts => (Some(Icon::Pencil), "Drafts & sent".to_owned()),
                 Place::Files => (Some(Icon::Files), "Files".to_owned()),
                 Place::Search => (Some(Icon::Search), "Search results".to_owned()),
+                Place::Directory(tab) => (Some(Icon::Users), format!("Directories · {}", super::browse::tab_label(*tab))),
             };
             if let Some(icon) = icon {
                 widgets::paint_icon(ui, icon, center, 15.0, theme::TEXT);

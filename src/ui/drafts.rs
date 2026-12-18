@@ -102,7 +102,8 @@ fn drafts(ws: &Workspace, view: &ViewState) -> Vec<Item> {
     let mut local: Vec<(&String, &str)> = view
         .drafts
         .iter()
-        .filter(|(_, draft)| !draft.text.trim().is_empty())
+        // The New message pane's draft has no conversation to go back to.
+        .filter(|(key, draft)| *key != crate::workspace::NEW_MESSAGE && !draft.text.trim().is_empty())
         .map(|(key, draft)| (key, draft.text.as_str()))
         .collect();
     local.sort();

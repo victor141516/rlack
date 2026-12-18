@@ -14,7 +14,9 @@
 //! - `RLACK_SCROLL=top` shows the top of the conversation instead of
 //!   its end.
 //! - `RLACK_SHOW=view` opens a view over the conversation: `browse`,
-//!   `create`, `new-message[:query or user id]`, `profile[:user id]`
+//!   `people` or `groups` (the Directories page on its Channels, People
+//!   or User Groups tab), `create`, `new-message[:query or user id]`,
+//!   `profile[:user id]`
 //!   (the profile panel, yourself by default), `status[:text]` (your
 //!   profile with the Set a status dialog, `text` typed in it),
 //!   `search:query`, `details` or `members` (the
@@ -26,6 +28,7 @@
 //!   `picker[:query]` (the emoji picker over the composer), `me-menu` and
 //!   `team-menu` (the menus of your picture and of the workspace's name),
 //!   `jump-picker` (the day pill's "Jump to a specific date"),
+//!   `jump:YYYY-MM-DD` (the open conversation jumps to that day),
 //!   `more:ts` (the More actions menu of the open conversation's message
 //!   at `ts`), `forward:ts[:query]` (the Forward dialog for that message,
 //!   `query` typed in its search).
@@ -40,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::App;
 use crate::model::ActivityTab;
-use crate::ui::view::{DraftsTab, Modal, NewChannel, SidebarMode};
+use crate::ui::view::{DirectoryTab, DraftsTab, Modal, NewChannel, SidebarMode};
 use crate::ui::{self, Action};
 use crate::workspace::{Status, Workspace};
 
@@ -197,6 +200,8 @@ impl Snapshot {
             show(ws, &view, ctx);
         }
         if ws.directory.loading
+            || ws.everyone.loading
+            || ws.groups.loading
             || ws.results.loading
             || ws.files.loading
             || ws.activity.loading
@@ -250,10 +255,9 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
     let (name, argument) = view.split_once(':').unwrap_or((view, ""));
     let channel = ws.current.clone().unwrap_or_default();
     match name {
-        "browse" => {
-            ws.view.modal = Some(Modal::BrowseChannels { query: String::new() });
-            ui::apply(ws, Action::BrowseChannels(String::new()), ctx);
-        }
+        "browse" => ui::apply(ws, Action::Directory(DirectoryTab::Channels), ctx),
+        "people" => ui::apply(ws, Action::Directory(DirectoryTab::People), ctx),
+        "groups" => ui::apply(ws, Action::Directory(DirectoryTab::Groups), ctx),
         "create" => ws.view.modal = Some(Modal::CreateChannel(NewChannel::default())),
         "new-message" => {
             ui::apply(ws, Action::NewMessage, ctx);
@@ -303,6 +307,12 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
         }
         "notifications" => egui::Popup::open_id(ctx, ui::channel::notify_popup_id(&channel)),
         "jump-picker" => ws.view.jump_picker = Some((channel, jiff::civil::date(2026, 12, 1))),
+        "jump" => match chrono::NaiveDate::parse_from_str(argument, "%Y-%m-%d") {
+            Ok(day) => {
+                ui::channel::jump_to(&mut ws.view, &channel, day);
+            }
+            Err(error) => log::warn!("RLACK_SHOW=jump:{argument}: {error}"),
+        },
         "me-menu" => egui::Popup::open_id(ctx, ui::rail::me_menu_id()),
         "team-menu" => egui::Popup::open_id(ctx, ui::sidebar::team_menu_id()),
         "more" => {

@@ -2,7 +2,8 @@
 //! dividers and runs by the same author), and the composer.
 
 use egui::{
-    Align2, CornerRadius, CursorIcon, Frame, Id, Popup, Rect, RectAlign, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Popup, Rect, RectAlign, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
+    vec2,
 };
 
 use super::composer::{self, Spec};
@@ -523,7 +524,8 @@ fn messages(
         .auto_shrink(false)
         .stick_to_bottom(true);
     if let Some(offset) = view.forced_offset.remove(channel) {
-        area = area.vertical_scroll_offset(offset);
+        // Not stuck to the end this frame, or egui would put it back there.
+        area = area.stick_to_bottom(false).vertical_scroll_offset(offset);
     }
     let highlighted = ws.thread.as_ref().filter(|(c, _)| c == channel).map(|(_, ts)| ts.clone());
     let output = area.show_viewport(ui, |ui, viewport| {
@@ -565,6 +567,8 @@ fn messages(
         let mut jump_y = None;
         let mut top_day = None;
         let mut marked = false;
+        let mut unread = 0;
+        let mut new_y = None;
         let mut previous: Option<&Message> = None;
         for message in &history.messages {
             let start_y = ui.cursor().top() - content_top;
@@ -578,8 +582,12 @@ fn messages(
                 day_divider(ui, message.time(), channel, view);
                 previous = None;
             }
+            if unread_from.is_some_and(|read| message.time() > read) {
+                unread += 1;
+            }
             if !marked && unread_from.is_some_and(|read| message.time() > read) {
                 marked = true;
+                new_y = Some(start_y);
                 new_divider(ui);
                 previous = None;
             }
@@ -626,7 +634,16 @@ fn messages(
             view.forced_offset.insert(channel.to_owned(), (y - 4.0).max(0.0));
             view.jump.remove(channel);
         }
+        (new_y, unread)
     });
+    let (new_y, unread) = output.inner;
+    if let (Some(y), Some(read)) = (new_y, view.unread_from.get(channel))
+        && y < output.state.clamped_offset().y
+    {
+        let since = widgets::time_label(crate::model::ts_seconds(read));
+        let target = (y - 4.0).max(0.0);
+        unread_banner(ui, output.inner_rect, channel, unread, &since, target, view);
+    }
 
     let content_height = output.content_size.y - spacer;
     if prepended
@@ -641,6 +658,52 @@ fn messages(
     }
     view.last_content_height.insert(channel.to_owned(), content_height);
     view.last_offset.insert(channel.to_owned(), output.state.clamped_offset().y);
+}
+
+/// Slack's blue bar over the messages while the "New" line is above
+/// them: how many arrived since when (a click scrolls up to them), and
+/// "Mark as read", which lets the line go.
+fn unread_banner(
+    ui: &mut Ui,
+    area: Rect,
+    channel: &str,
+    count: usize,
+    since: &str,
+    target: f32,
+    view: &mut ViewState,
+) {
+    let bar = Rect::from_min_size(area.left_top(), vec2(area.width(), 32.0));
+    ui.painter().rect_filled(bar, 0.0, theme::NEW_MESSAGES);
+    let plural = if count == 1 { "" } else { "s" };
+    let jump = ui.interact(bar, ui.scope_id().with(("unread-banner", channel)), Sense::click());
+    ui.painter().text(
+        pos2(bar.left() + 20.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        format!("{count} new message{plural} since {since}"),
+        theme::bold(14.0),
+        Color32::WHITE,
+    );
+    let mark = ui
+        .painter()
+        .layout_no_wrap("Mark as read".to_owned(), theme::bold(14.0), Color32::WHITE);
+    let mark_rect = Rect::from_min_max(
+        pos2(bar.right() - 20.0 - mark.size().x - 8.0, bar.top()),
+        pos2(bar.right() - 12.0, bar.bottom()),
+    );
+    let mark_response = ui.interact(mark_rect, ui.scope_id().with(("mark-read", channel)), Sense::click());
+    ui.painter()
+        .galley(pos2(mark_rect.left(), bar.center().y - mark.size().y / 2.0), mark, Color32::WHITE);
+    if widgets::named(mark_response, "Mark as read")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        view.unread_from.remove(channel);
+    } else if widgets::named(jump, "Jump to new messages")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        view.forced_offset.insert(channel.to_owned(), target);
+    }
 }
 
 /// Slack's red line above the first message that arrived since the
@@ -703,7 +766,7 @@ fn day_pill(ui: &Ui, center: egui::Pos2, ts: f64, id: egui::Id, channel: &str, v
         let today = chrono::Local::now().date_naive();
         for (label, days) in [("Today", 0), ("Last week", 7), ("Last month", 30)] {
             if widgets::menu_item(ui, label, "", theme::TEXT).clicked() {
-                view.jump.insert(channel.to_owned(), start_of(today - chrono::Duration::days(days)));
+                jump_to(view, channel, today - chrono::Duration::days(days));
                 ui.close();
             }
         }
@@ -715,6 +778,11 @@ fn day_pill(ui: &Ui, center: egui::Pos2, ts: f64, id: egui::Id, channel: &str, v
             ui.close();
         }
     });
+}
+
+/// Makes `channel` jump to the first message on or after `day`.
+pub fn jump_to(view: &mut ViewState, channel: &str, day: chrono::NaiveDate) {
+    view.jump.insert(channel.to_owned(), start_of(day));
 }
 
 /// Midnight starting `day`, local time, in Unix seconds.
@@ -755,7 +823,8 @@ fn jump_picker(ctx: &egui::Context, view: &mut ViewState) {
             });
         });
     if let Some(day) = jump {
-        view.jump.insert(channel.clone(), start_of(day));
+        let channel = channel.clone();
+        jump_to(view, &channel, day);
         close = true;
     }
     if close || modal.should_close() {

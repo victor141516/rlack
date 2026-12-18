@@ -62,7 +62,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
 
     let (name, avatar_url, is_bot) = ws.author(message);
     if !compact {
-        header(&mut content, ws, view, message, &name, is_bot, actions);
+        header(&mut content, ws, view, &row, &name, is_bot, actions);
     }
 
     let editing = view
@@ -112,6 +112,14 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
         vec2(toolbar_width, 40.0),
     );
     let more_id = more_menu_id(row.pane, &message.ts);
+    // A right click on the message opens its More actions, as in Slack.
+    if !editing
+        && !message.pending
+        && ui.rect_contains_pointer(rect)
+        && ui.input(|input| input.pointer.secondary_clicked())
+    {
+        Popup::open_id(ui.ctx(), more_id);
+    }
     let picker_open = matches!(&view.picker, Some((PickerTarget::Reaction { ts, .. }, _)) if *ts == message.ts);
     let hovered = !editing
         && !message.pending
@@ -356,11 +364,18 @@ fn header(
     ui: &mut Ui,
     ws: &Workspace,
     view: &mut ViewState,
-    message: &Message,
+    row: &Row<'_>,
     name: &str,
     is_bot: bool,
     actions: &mut Vec<Action>,
 ) {
+    let message = row.message;
+    // The Threads view says how long ago, as Slack's does.
+    let time = if row.pane == "threads" {
+        widgets::ago_label(message.time())
+    } else {
+        widgets::time_label(message.time())
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let name_response = ui.add(
@@ -396,12 +411,8 @@ fn header(
                 .galley(rect.center() - galley.size() / 2.0, galley, theme::MUTED);
         }
         let time = ui.add(
-            egui::Label::new(
-                egui::RichText::new(widgets::time_label(message.time()))
-                    .font(theme::regular(12.0))
-                    .color(theme::MUTED),
-            )
-            .sense(Sense::hover()),
+            egui::Label::new(egui::RichText::new(time).font(theme::regular(12.0)).color(theme::MUTED))
+                .sense(Sense::hover()),
         );
         time.on_hover_text(widgets::full_label(message.time()));
     });

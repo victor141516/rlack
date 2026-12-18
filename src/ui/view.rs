@@ -68,7 +68,6 @@ pub struct NewChannel {
 /// The dialog over the window, if any.
 #[derive(Clone, Debug)]
 pub enum Modal {
-    BrowseChannels { query: String },
     CreateChannel(NewChannel),
     /// A channel's details: its about tab, or its members; and the name,
     /// topic or description being edited, with its text.
@@ -79,14 +78,42 @@ pub enum Modal {
     },
 }
 
-/// The New message view: who it goes to, the recipient search, and the
-/// first message.
+/// The New message view: who it goes to and the recipient search; the
+/// first message is the draft under [`crate::workspace::NEW_MESSAGE`].
 #[derive(Clone, Debug, Default)]
 pub struct NewMessage {
     pub recipients: Vec<String>,
     pub query: String,
     pub suggestion: usize,
-    pub text: String,
+}
+
+/// The tab the Directories page shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirectoryTab {
+    People,
+    #[default]
+    Channels,
+    Groups,
+}
+
+/// Which channels the Directories page shows of those Slack found: its
+/// "All channels" filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Membership {
+    #[default]
+    All,
+    Mine,
+    Others,
+}
+
+/// The Directories page: its tab and each tab's search.
+#[derive(Clone, Debug, Default)]
+pub struct Directory {
+    pub tab: DirectoryTab,
+    pub channels: String,
+    pub membership: Membership,
+    pub people: String,
+    pub groups: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,6 +175,7 @@ pub struct ViewState {
     pub file_search: String,
     pub modal: Option<Modal>,
     pub new_message: NewMessage,
+    pub directory: Directory,
     /// The person whose profile is open in the right-hand panel.
     pub profile: Option<String>,
     pub hover_card: Option<HoverCard>,

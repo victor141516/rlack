@@ -1,17 +1,19 @@
 //! Slack's New message view in the main pane: a "To:" field that finds
-//! people (and channels), then the first message. Sending opens the DM or
-//! group DM with them (creating it when needed) and posts there.
+//! people (and channels), then the first message in the standard composer.
+//! Sending opens the DM or group DM with them (creating it when needed)
+//! and posts there.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2,
 };
 
+use super::composer::{self, Spec};
 use super::view::ViewState;
 use super::{Action, widgets};
 use crate::model::{ConvKind, Conversation};
 use crate::theme::{self, Icon};
-use crate::workspace::Workspace;
+use crate::workspace::{NEW_MESSAGE, Workspace};
 
 const MAX_SUGGESTIONS: usize = 8;
 
@@ -21,19 +23,13 @@ enum Suggestion<'a> {
 }
 
 pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter().text(
-        pos2(rect.left() + 20.0, rect.center().y + 2.0),
-        Align2::LEFT_CENTER,
-        "New message",
-        theme::black(18.0),
-        theme::TEXT_STRONG,
-    );
+    ui.spacing_mut().item_spacing.y = 0.0;
+    widgets::page_title(ui, "New message");
     widgets::hline(ui, theme::DIVIDER);
 
     let to_id = Id::unique("new-message-to");
-    let text_id = Id::unique("new-message-text");
     let suggestions = suggestions(ws, view);
+    let drafting = view.drafts.get(NEW_MESSAGE).is_some_and(|draft| !draft.text.is_empty());
     let form = &mut view.new_message;
     let to_focused = ui.memory(|memory| memory.has_focus(to_id));
     let mut picked: Option<usize> = None;
@@ -79,7 +75,11 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
                     removed = Some(index);
                 }
             }
-            let hint = if form.recipients.is_empty() { "@somebody or #channel" } else { "" };
+            let hint = if form.recipients.is_empty() {
+                "#a-channel, @somebody, or somebody@example.com"
+            } else {
+                ""
+            };
             let field = ui.add(
                 egui::TextEdit::singleline(&mut form.query)
                     .id(to_id)
@@ -97,7 +97,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
                 form.suggestion = 0;
                 actions.push(Action::SearchPeople(query_text(&form.query).to_owned()));
             }
-            if ui.memory(|memory| memory.focused().is_none()) && form.text.is_empty() {
+            if ui.memory(|memory| memory.focused().is_none()) && !drafting {
                 field.request_focus();
             }
         });
@@ -107,78 +107,42 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
         form.recipients.remove(index);
     }
 
-    // The composer for the first message, at the bottom.
+    if open_now {
+        actions.push(Action::MessagePeople(form.recipients.clone()));
+    }
+
+    // The standard composer for the first message, at the bottom; it sends
+    // under the New message key, which goes to the recipients.
     let ready = !form.recipients.is_empty();
-    let mut send = false;
+    let placeholder = if ready {
+        format!("Message {}", names(ws, &form.recipients))
+    } else {
+        "Start a new message".to_owned()
+    };
     egui::Panel::bottom("new-message-composer")
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.inner_margin(egui::Margin {
-            left: 20,
-            right: 20,
-            top: 4,
-            bottom: 20,
-        }))
+        .frame(Frame::NONE)
         .show(ui, |ui| {
-            if ui.memory(|memory| memory.has_focus(text_id))
-                && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
-            {
-                send = true;
-            }
-            Frame::new()
-                .fill(theme::COMPOSER_BG)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let hint = if ready {
-                            format!("Message {}", names(ws, &form.recipients))
-                        } else {
-                            "Start a new message".to_owned()
-                        };
-                        ui.add_enabled(
-                            ready,
-                            egui::TextEdit::multiline(&mut form.text)
-                                .id(text_id)
-                                .frame(Frame::NONE)
-                                .hint_text(egui::RichText::new(hint).font(theme::regular(15.0)).color(theme::PLACEHOLDER))
-                                .font(theme::regular(15.0))
-                                .text_color(theme::TEXT_STRONG)
-                                .desired_rows(2)
-                                .desired_width(ui.available_width() - 44.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
-                            let can_send = ready && !form.text.trim().is_empty();
-                            let (rect, response) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
-                            let fill = if can_send { theme::SEND } else { Color32::TRANSPARENT };
-                            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-                            let tint = if can_send { Color32::WHITE } else { theme::MUTED };
-                            widgets::paint_icon(ui, Icon::ArrowUp, rect.center(), 16.0, tint);
-                            if widgets::named(response, "Send now")
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                send = true;
-                            }
-                        });
-                    });
-                });
+            composer::show(
+                ui,
+                ws,
+                view,
+                Spec {
+                    key: NEW_MESSAGE.to_owned(),
+                    channel: NEW_MESSAGE.to_owned(),
+                    thread_ts: None,
+                    placeholder,
+                    broadcast_to: None,
+                    margin: 20.0,
+                },
+                actions,
+            );
         });
-    if send && ready && !form.text.trim().is_empty() {
-        actions.push(Action::MessagePeople {
-            users: form.recipients.clone(),
-            text: Some(std::mem::take(&mut form.text).trim_end().to_owned()),
-        });
-    }
-    if open_now {
-        actions.push(Action::MessagePeople {
-            users: form.recipients.clone(),
-            text: None,
-        });
-    }
+    let form = &mut view.new_message;
 
-    // The suggestions while searching; otherwise who it goes to.
+    // The suggestions while searching; otherwise who it goes to, or Slack's
+    // hint above the composer.
     egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         if !suggestions.is_empty() {
             let selected = form.suggestion.min(suggestions.len() - 1);
@@ -202,6 +166,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
             });
         } else if ready {
             intro(ui, ws, &form.recipients);
+        } else {
+            hint(ui);
         }
     });
 
@@ -401,6 +367,26 @@ fn intro(ui: &mut Ui, ws: &Workspace, recipients: &[String]) {
         };
         ui.label(egui::RichText::new(line).font(theme::regular(15.0)).color(theme::TEXT));
     });
+}
+
+/// "Draft a message, without distractions", centred at the bottom.
+fn hint(ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let painter = ui.painter();
+    let line = painter.layout(
+        "From here, you can message any coworker or channel.".to_owned(),
+        theme::regular(15.0),
+        theme::TEXT,
+        (rect.width() - 40.0).clamp(1.0, 440.0),
+    );
+    let line_top = rect.bottom() - 24.0 - line.size().y;
+    let title = painter.layout_no_wrap("Draft a message, without distractions".to_owned(), theme::bold(15.0), theme::TEXT_STRONG);
+    let title_y = line_top - 14.0;
+    let width = title.size().x + 26.0;
+    let left = rect.center().x - width / 2.0;
+    widgets::paint_icon(ui, Icon::Lightbulb, pos2(left + 7.0, title_y), 14.0, theme::STAR);
+    painter.galley(pos2(left + 26.0, title_y - title.size().y / 2.0), title, theme::TEXT_STRONG);
+    painter.galley(pos2(rect.center().x - line.size().x / 2.0, line_top), line, theme::TEXT);
 }
 
 /// `Ana, Bea and Carl`.
