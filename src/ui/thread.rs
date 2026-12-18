@@ -1,7 +1,8 @@
-//! The thread pane on the right: the parent, its replies, and a composer
-//! that can also send the reply to the channel.
+//! A thread: in the pane on the right, or in a window of its own. The
+//! parent, its replies, and a composer that can also send the reply to the
+//! channel.
 
-use egui::{Align2, Frame, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Frame, Id, Popup, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use super::composer::{self, Spec};
 use super::message::{self, Row};
@@ -10,7 +11,75 @@ use super::{Action, channel::continues, widgets};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
-pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts: &str, actions: &mut Vec<Action>) {
+/// The thread's ⋮ menu, as Slack's: open it in a window of its own (from
+/// the pane), copy its link, and turn its reply notifications off or on.
+fn options(ui: &Ui, ws: &Workspace, channel: &str, ts: &str, window: bool, center: egui::Pos2, actions: &mut Vec<Action>) {
+    let button = Rect::from_center_size(center, Vec2::splat(28.0));
+    let response = ui.interact(button, ui.scope_id().with("thread-options"), Sense::click());
+    widgets::paint_icon_button(ui, button, &response, Icon::EllipsisVertical, 18.0, theme::MUTED);
+    let response = widgets::named(response, "More options")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("More options");
+    let subscribed = ws
+        .threads
+        .get(&(channel.to_owned(), ts.to_owned()))
+        .and_then(|thread| thread.messages.first())
+        .and_then(|parent| parent.subscribed);
+    Popup::menu(&response).id(options_menu_id(channel, ts)).width(280.0).show(|ui| {
+        if !window && widgets::icon_menu_item(ui, Some(Icon::ExternalLink), "Open in new window", "", theme::TEXT).clicked() {
+            actions.push(Action::OpenThreadWindow {
+                channel: channel.to_owned(),
+                ts: ts.to_owned(),
+            });
+            ui.close();
+        }
+        if widgets::icon_menu_item(ui, Some(Icon::Link), "Copy link", "", theme::TEXT).clicked() {
+            ui.ctx().copy_text(format!(
+                "https://{}.slack.com/archives/{channel}/p{}",
+                ws.team.domain,
+                ts.replace('.', "")
+            ));
+            ui.close();
+        }
+        if let Some(on) = subscribed {
+            let (icon, label) = if on {
+                (Icon::BellOff, "Turn off notifications for replies")
+            } else {
+                (Icon::Bell, "Get notified about new replies")
+            };
+            if widgets::icon_menu_item(ui, Some(icon), label, "", theme::TEXT).clicked() {
+                actions.push(Action::SubscribeThread {
+                    channel: channel.to_owned(),
+                    thread_ts: ts.to_owned(),
+                    on: !on,
+                });
+                ui.close();
+            }
+        }
+    });
+}
+
+/// The thread's ⋮ menu (opened by the snapshot mode too).
+pub fn options_menu_id(channel: &str, ts: &str) -> Id {
+    Id::unique(("thread-options", channel, ts))
+}
+
+/// The native window of a thread opened in a window of its own.
+pub fn window_id(ws: &Workspace, channel: &str, ts: &str) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("thread-window", &ws.creds.team_id, channel, ts))
+}
+
+/// Draws the thread at `channel`/`ts`; `window` when it fills a window of
+/// its own (no close button, nothing to open it in).
+pub fn show(
+    ui: &mut Ui,
+    ws: &Workspace,
+    view: &mut ViewState,
+    channel: &str,
+    ts: &str,
+    window: bool,
+    actions: &mut Vec<Action>,
+) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     let y = rect.center().y + 2.0;
     let title = ui.painter().text(
@@ -33,15 +102,20 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts
         theme::regular(13.0),
         theme::MUTED,
     );
-    let close = Rect::from_center_size(pos2(rect.right() - 24.0, y), Vec2::splat(28.0));
-    let response = ui.interact(close, ui.scope_id().with("close-thread"), Sense::click());
-    widgets::paint_icon_button(ui, close, &response, Icon::Close, 18.0, theme::MUTED);
-    if widgets::named(response, "Close thread")
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        actions.push(Action::CloseThread);
+    let mut right = rect.right() - 24.0;
+    if !window {
+        let close = Rect::from_center_size(pos2(right, y), Vec2::splat(28.0));
+        let response = ui.interact(close, ui.scope_id().with("close-thread"), Sense::click());
+        widgets::paint_icon_button(ui, close, &response, Icon::Close, 18.0, theme::MUTED);
+        if widgets::named(response, "Close thread")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            actions.push(Action::CloseThread);
+        }
+        right -= 32.0;
     }
+    options(ui, ws, channel, ts, window, pos2(right, y), actions);
     widgets::hline(ui, theme::DIVIDER);
 
     let key = format!("{channel}/{ts}");
@@ -52,7 +126,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts
             ws.title(c)
         }
     });
-    egui::Panel::bottom("thread-composer")
+    egui::Panel::bottom(Id::unique(("thread-composer", channel, ts)))
         .resizable(false)
         .show_separator_line(false)
         .frame(Frame::NONE)

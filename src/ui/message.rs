@@ -412,9 +412,17 @@ fn header(
         }
         let time = ui.add(
             egui::Label::new(egui::RichText::new(time).font(theme::regular(12.0)).color(theme::MUTED))
-                .sense(Sense::hover()),
+                .sense(Sense::click()),
         );
-        time.on_hover_text(widgets::full_label(message.time()));
+        // Ctrl+click (Cmd on a Mac) on a thread's first message opens the
+        // thread in a window of its own, as in Slack.
+        let time = time.on_hover_text(widgets::full_label(message.time()));
+        if message.reply_count > 0 && time.clicked() && ui.input(|input| input.modifiers.command) {
+            actions.push(Action::OpenThreadWindow {
+                channel: row.channel.to_owned(),
+                ts: message.ts.clone(),
+            });
+        }
     });
 }
 

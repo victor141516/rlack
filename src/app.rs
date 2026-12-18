@@ -292,6 +292,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::ui::show(self, ui);
+        crate::ui::thread_windows(self, &ui.ctx().clone());
         let focused = ui.input(|input| input.focused);
         for (index, ws) in self.workspaces.iter_mut().enumerate() {
             ws.tick(focused && index == self.active);

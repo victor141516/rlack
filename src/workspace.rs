@@ -244,6 +244,8 @@ pub struct Workspace {
     pub emoji_prefs: EmojiPrefs,
     pub dnd: Dnd,
     pub places: Places,
+    /// Threads open in windows of their own, as `(channel, thread ts)`.
+    pub thread_windows: Vec<(String, String)>,
     pub histories: HashMap<String, History>,
     pub threads: HashMap<(String, String), Thread>,
     pub current: Option<String>,
@@ -317,6 +319,7 @@ impl Workspace {
             emoji_prefs: EmojiPrefs::default(),
             dnd: Dnd::default(),
             places: Places::default(),
+            thread_windows: Vec::new(),
             histories: HashMap::new(),
             threads: HashMap::new(),
             current: None,
@@ -628,6 +631,35 @@ impl Workspace {
     }
 
     pub fn open_thread(&mut self, channel: &str, ts: &str) {
+        let key = self.load_thread(channel, ts);
+        // The thread takes the right-hand slot from a profile.
+        self.view.profile = None;
+        self.thread = Some(key);
+    }
+
+    /// Opens a thread in a window of its own, taking it out of the side
+    /// pane if it was there. False when that window is already open.
+    pub fn open_thread_window(&mut self, channel: &str, ts: &str) -> bool {
+        let key = self.load_thread(channel, ts);
+        if self.thread.as_ref() == Some(&key) {
+            self.thread = None;
+        }
+        if self.thread_windows.contains(&key) {
+            return false;
+        }
+        self.thread_windows.push(key);
+        true
+    }
+
+    pub fn close_thread_window(&mut self, channel: &str, ts: &str) {
+        self.thread_windows.retain(|(c, t)| c != channel || t != ts);
+        if self.view.overlay_owner.as_ref().is_some_and(|(c, t)| c == channel && t == ts) {
+            self.view.overlay_owner = None;
+        }
+    }
+
+    /// Fetches a thread's replies, its parent shown meanwhile when known.
+    fn load_thread(&mut self, channel: &str, ts: &str) -> (String, String) {
         let key = (channel.to_owned(), ts.to_owned());
         let thread = self.threads.entry(key.clone()).or_default();
         if thread.messages.is_empty()
@@ -643,9 +675,7 @@ impl Workspace {
             channel: channel.to_owned(),
             thread_ts: ts.to_owned(),
         });
-        // The thread takes the right-hand slot from a profile.
-        self.view.profile = None;
-        self.thread = Some(key);
+        key
     }
 
     /// Sends `text`, showing it at once (greyed until Slack confirms).

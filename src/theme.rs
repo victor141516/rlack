@@ -261,6 +261,11 @@ fastframe_icons::icons! {
 
 // --- Style
 
+/// rlack's icon, for each window.
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/app/rlack.png")).expect("the bundled icon is a valid PNG")
+}
+
 pub fn install(ctx: &egui::Context, images: &crate::images::RemoteImages) {
     install_fonts(ctx);
     install_emoji(ctx);

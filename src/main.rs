@@ -28,7 +28,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("rlack")
         .with_app_id("rlack")
-        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/app/rlack.png")).expect("the bundled icon is a valid PNG"))
+        .with_icon(theme::app_icon())
         .with_inner_size(snapshot::size().unwrap_or([1360.0, 880.0]))
         .with_min_inner_size([860.0, 560.0]);
     if snapshot::enabled() {

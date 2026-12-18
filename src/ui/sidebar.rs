@@ -295,7 +295,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
 
     if mode == SidebarMode::Dms {
         let mut dms: Vec<&Conversation> = ws.conversations.iter().filter(|c| c.is_dm()).filter(visible).collect();
-        dms.sort_by(|a, b| b.latest.cmp(&a.latest));
+        sort_dms(&ws.self_id, &mut dms);
         out.push(Section {
             id: "dms-only".into(),
             title: "Direct messages".into(),
@@ -368,10 +368,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         .filter(visible)
         .filter(|c| !placed.contains(c.id.as_str()))
         .collect();
-    dms.sort_by(|a, b| {
-        let me = |c: &Conversation| c.im_user() == Some(ws.self_id.as_str());
-        me(b).cmp(&me(a)).then_with(|| b.latest.cmp(&a.latest))
-    });
+    sort_dms(&ws.self_id, &mut dms);
     out.push(Section {
         id: "dms".into(),
         title: "Direct messages".into(),
@@ -395,6 +392,16 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         items: apps,
     });
     out
+}
+
+/// Slack's order for direct messages: the unread ones first, then the
+/// rest, each by latest activity; the one with yourself always last.
+fn sort_dms(self_id: &str, dms: &mut [&Conversation]) {
+    let group = |c: &Conversation| {
+        let me = c.im_user() == Some(self_id);
+        (me, !(c.has_unreads || c.mentions > 0))
+    };
+    dms.sort_by(|a, b| group(a).cmp(&group(b)).then_with(|| b.latest.cmp(&a.latest)));
 }
 
 /// A section's heading: its icon, which turns into the collapse chevron on
@@ -537,4 +544,30 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
         );
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dm(id: &str, user: &str, latest: &str, unread: bool) -> Conversation {
+        let mut c = Conversation::from_json(&serde_json::json!({ "id": id, "is_im": true, "user": user })).unwrap();
+        c.latest = latest.to_owned();
+        c.has_unreads = unread;
+        c
+    }
+
+    #[test]
+    fn unread_dms_come_first_and_the_self_dm_last() {
+        let me = dm("D0", "U0", "9", true);
+        let old_read = dm("D1", "U1", "1", false);
+        let new_read = dm("D2", "U2", "5", false);
+        let old_unread = dm("D3", "U3", "2", true);
+        let mut mentioned = dm("D4", "U4", "3", false);
+        mentioned.mentions = 1;
+        let mut dms = vec![&me, &old_read, &new_read, &old_unread, &mentioned];
+        sort_dms("U0", &mut dms);
+        let order: Vec<&str> = dms.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(order, ["D4", "D3", "D2", "D1", "D0"]);
+    }
 }

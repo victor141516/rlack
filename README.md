@@ -81,7 +81,8 @@ RLACK_SNAPSHOT=out.png RLACK_CHANNEL=general RLACK_SIZE=1400x900 cargo run
 ```
 
 See `src/snapshot.rs` for the other `RLACK_*` settings (threads, drafts, the
-format bar, attachments, a message's hover toolbar with `RLACK_HOVER=<ts>`,
+format bar, attachments, a message's hover toolbar with `RLACK_HOVER=<ts>`, a
+thread in a window of its own with `RLACK_THREAD_WINDOW=<ts>`,
 and views such as `RLACK_SHOW=files`, `RLACK_SHOW=browse` / `people` /
 `groups` (the Directories page), `RLACK_SHOW=more:<ts>` or
 `RLACK_SHOW=forward:<ts>`).

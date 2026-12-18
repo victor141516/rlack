@@ -42,6 +42,8 @@ pub enum Action {
     OpenDm(String),
     OpenThread { channel: String, ts: String },
     CloseThread,
+    /// Opens a thread in a window of its own, or brings that window forward.
+    OpenThreadWindow { channel: String, ts: String },
     LoadOlder(String),
     Send {
         channel: String,
@@ -140,6 +142,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let active = app.active;
     let ws = &mut app.workspaces[active];
     let mut view = std::mem::take(&mut ws.view);
+    let before = view.overlays();
     let mut actions = Vec::new();
     topbar::show(ui, ws, &mut view, top, &mut actions);
 
@@ -163,31 +166,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         StrokeKind::Inside,
     );
 
-    if let Some((target, name)) = picker::show(ui.ctx(), ws, &mut view, &mut actions) {
-        actions.push(Action::EmojiUsed(name.clone()));
-        match target {
-            PickerTarget::Reaction { channel, ts } => actions.push(Action::React { channel, ts, name }),
-            PickerTarget::Composer { key } => {
-                let draft = view.draft(&key);
-                if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
-                    draft.text.push(' ');
-                }
-                draft.text.push_str(&format!(":{name}: "));
-                view.focus = Some(key);
-            }
-            PickerTarget::Status => {
-                if let Some(form) = &mut view.status {
-                    form.emoji = format!(":{name}:");
-                }
-            }
-        }
-    }
-    confirm_delete(ui, &mut view, &mut actions);
-    forward::show(ui.ctx(), ws, &mut view, &mut actions);
-    browse::show(ui.ctx(), ws, &mut view, &mut actions);
-    details::show(ui.ctx(), ws, &mut view, &mut actions);
-    profile::show(ui.ctx(), ws, &mut view, &mut actions);
-    attachments::viewer(ui.ctx(), &mut view, &mut actions);
+    view.claim_overlays(before, None);
+    overlays(ui, ws, &mut view, &mut actions, None);
     toast(ui, ws);
 
     ws.view = view;
@@ -198,6 +178,88 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     app.apply(app_actions, &ctx);
     if let Some(ws) = app.workspaces.get_mut(app.active) {
         ws.track_place();
+    }
+}
+
+/// The dialogs and popovers drawn over a window: the shared ones (emoji
+/// picker, delete confirmation, forwarding, profile card and status, file
+/// viewer) over the window that opened them, `window` naming a thread
+/// window or `None` for the main one; and the main window's own.
+fn overlays(
+    ui: &mut Ui,
+    ws: &Workspace,
+    view: &mut ViewState,
+    actions: &mut Vec<Action>,
+    window: Option<&(String, String)>,
+) {
+    if view.overlay_owner.as_ref() == window {
+        if let Some((target, name)) = picker::show(ui.ctx(), ws, view, actions) {
+            actions.push(Action::EmojiUsed(name.clone()));
+            match target {
+                PickerTarget::Reaction { channel, ts } => actions.push(Action::React { channel, ts, name }),
+                PickerTarget::Composer { key } => {
+                    let draft = view.draft(&key);
+                    if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
+                        draft.text.push(' ');
+                    }
+                    draft.text.push_str(&format!(":{name}: "));
+                    view.focus = Some(key);
+                }
+                PickerTarget::Status => {
+                    if let Some(form) = &mut view.status {
+                        form.emoji = format!(":{name}:");
+                    }
+                }
+            }
+        }
+        confirm_delete(ui, view, actions);
+        forward::show(ui.ctx(), ws, view, actions);
+        profile::show(ui.ctx(), ws, view, actions);
+        attachments::viewer(ui.ctx(), view, actions);
+    }
+    if window.is_none() {
+        browse::show(ui.ctx(), ws, view, actions);
+        details::show(ui.ctx(), ws, view, actions);
+    }
+}
+
+/// The threads open in windows of their own, each drawn in its native
+/// window every frame; closing a window forgets it.
+pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
+    for ws in &mut app.workspaces {
+        for key in ws.thread_windows.clone() {
+            let (channel, ts) = &key;
+            let place = match ws.conversation(channel) {
+                Some(c) if c.is_channel() => format!("#{}", c.name),
+                Some(c) => ws.title(c),
+                None => channel.clone(),
+            };
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("Thread in {place} - rlack"))
+                .with_app_id("rlack")
+                .with_icon(theme::app_icon())
+                .with_inner_size([520.0, 760.0])
+                .with_min_inner_size([360.0, 420.0]);
+            let mut actions = Vec::new();
+            let closed = ctx.show_viewport_immediate(thread::window_id(ws, channel, ts), builder, |ui, _| {
+                let mut view = std::mem::take(&mut ws.view);
+                let before = view.overlays();
+                let full = ui.max_rect();
+                ui.painter().rect_filled(full, 0.0, theme::MAIN_BG);
+                let mut child = ui.new_child(UiBuilder::new().max_rect(full).layout(Layout::top_down(Align::Min)));
+                thread::show(&mut child, ws, &mut view, channel, ts, true, &mut actions);
+                view.claim_overlays(before, Some(&key));
+                overlays(ui, ws, &mut view, &mut actions, Some(&key));
+                ws.view = view;
+                ui.input(|input| input.viewport().close_requested())
+            });
+            for action in actions {
+                apply(ws, action, ctx);
+            }
+            if closed {
+                ws.close_thread_window(channel, ts);
+            }
+        }
     }
 }
 
@@ -250,7 +312,7 @@ fn workspace(
     if let Some(user) = view.profile.clone() {
         side_panel(ui, |ui| profile::panel(ui, ws, view, &user, actions));
     } else if let Some((channel, ts)) = ws.thread.clone() {
-        side_panel(ui, |ui| thread::show(ui, ws, view, &channel, &ts, actions));
+        side_panel(ui, |ui| thread::show(ui, ws, view, &channel, &ts, false, actions));
     }
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(theme::MAIN_BG))
@@ -497,8 +559,21 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
                 editing: None,
             });
         }
-        Action::OpenThread { channel, ts } => ws.open_thread(&channel, &ts),
+        Action::OpenThread { channel, ts } => {
+            // A thread in a window of its own is shown there, not twice.
+            if ws.thread_windows.iter().any(|(c, t)| *c == channel && *t == ts) {
+                ctx.send_viewport_cmd_to(thread::window_id(ws, &channel, &ts), egui::ViewportCommand::Focus);
+            } else {
+                ws.open_thread(&channel, &ts);
+            }
+        }
         Action::CloseThread => ws.thread = None,
+        Action::OpenThreadWindow { channel, ts } => {
+            // Already open: bring it forward.
+            if !ws.open_thread_window(&channel, &ts) {
+                ctx.send_viewport_cmd_to(thread::window_id(ws, &channel, &ts), egui::ViewportCommand::Focus);
+            }
+        }
         Action::LoadOlder(channel) => ws.load_older(&channel),
         Action::Send { channel, text, mentions, .. } if channel == crate::workspace::NEW_MESSAGE => {
             ws.send_new_message(&text, &mentions, ctx);

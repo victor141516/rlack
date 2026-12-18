@@ -29,11 +29,14 @@
 //!   `team-menu` (the menus of your picture and of the workspace's name),
 //!   `jump-picker` (the day pill's "Jump to a specific date"),
 //!   `jump:YYYY-MM-DD` (the open conversation jumps to that day),
+//!   `thread-options` (the open thread's ⋮ menu, with `RLACK_THREAD`),
 //!   `more:ts` (the More actions menu of the open conversation's message
 //!   at `ts`), `forward:ts[:query]` (the Forward dialog for that message,
 //!   `query` typed in its search).
 //! - `RLACK_HOVER=ts` draws the open conversation's message at `ts` as
 //!   if the pointer were on it, with its toolbar.
+//! - `RLACK_THREAD_WINDOW=ts` opens that message's thread in a window of
+//!   its own, drawn inside the main window so the picture shows it.
 //!
 //! The window opens without taking the keyboard focus.
 
@@ -60,6 +63,8 @@ pub struct Snapshot {
     view: Option<String>,
     show: Option<String>,
     hover: Option<String>,
+    /// `RLACK_THREAD_WINDOW`: the thread to open in a window of its own.
+    thread_window: Option<String>,
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
@@ -90,6 +95,7 @@ impl Snapshot {
             view: std::env::var("RLACK_VIEW").ok(),
             show: std::env::var("RLACK_SHOW").ok(),
             hover: std::env::var("RLACK_HOVER").ok(),
+            thread_window: std::env::var("RLACK_THREAD_WINDOW").ok(),
             settled_since: None,
             requested: false,
             done: Arc::default(),
@@ -141,11 +147,21 @@ impl Snapshot {
         {
             ws.open_thread(&channel, &ts);
         }
+        if loaded
+            && let Some(ts) = self.thread_window.take()
+            && let Some(channel) = ws.current.clone()
+        {
+            ws.open_thread_window(&channel, &ts);
+            // eframe can't picture a second native window, so the window is
+            // drawn inside the main one, as egui embeds viewports.
+            ctx.set_embed_viewports(true);
+        }
         let thread_ready = ws
             .thread
-            .as_ref()
-            .and_then(|key| ws.threads.get(key))
-            .is_none_or(|thread| !thread.loading);
+            .iter()
+            .chain(&ws.thread_windows)
+            .filter_map(|key| ws.threads.get(key))
+            .all(|thread| !thread.loading);
         if loaded
             && thread_ready
             && let Some(paths) = self.attach.take()
@@ -229,7 +245,7 @@ impl Snapshot {
         let path = self.path.clone();
         let done = self.done.clone();
         let repaint = ctx.clone();
-        ctx.request_screenshot(move |image| {
+        ctx.request_screenshot(move |image: Arc<egui::ColorImage>| {
             let [width, height] = image.resolution();
             let pixels: Vec<u8> = image
                 .pixels()
@@ -314,6 +330,11 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
             Err(error) => log::warn!("RLACK_SHOW=jump:{argument}: {error}"),
         },
         "me-menu" => egui::Popup::open_id(ctx, ui::rail::me_menu_id()),
+        "thread-options" => {
+            if let Some((channel, ts)) = &ws.thread {
+                egui::Popup::open_id(ctx, ui::thread::options_menu_id(channel, ts));
+            }
+        }
         "team-menu" => egui::Popup::open_id(ctx, ui::sidebar::team_menu_id()),
         "more" => {
             ws.view.hover = Some(argument.to_owned());

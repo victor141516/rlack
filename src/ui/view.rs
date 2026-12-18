@@ -154,6 +154,9 @@ pub struct ViewState {
     pub jump_picker: Option<(String, jiff::civil::Date)>,
     pub editing: Option<(String, String, String)>,
     pub confirm_delete: Option<(String, String)>,
+    /// The thread window the open dialogs and popovers belong to (its
+    /// `(channel, thread ts)`); `None` for the main window.
+    pub overlay_owner: Option<(String, String)>,
     pub picker: Option<(PickerTarget, egui::Pos2)>,
     pub picker_query: String,
     /// The picker's skin tone choices are showing in its footer.
@@ -215,5 +218,26 @@ impl ForwardForm {
 impl ViewState {
     pub fn draft(&mut self, key: &str) -> &mut Draft {
         self.drafts.entry(key.to_owned()).or_default()
+    }
+
+    /// Which of the dialogs and popovers drawn over a window are open.
+    pub fn overlays(&self) -> [bool; 6] {
+        [
+            self.picker.is_some(),
+            self.confirm_delete.is_some(),
+            self.forward.is_some(),
+            self.hover_card.is_some(),
+            self.viewer.is_some(),
+            self.status.is_some(),
+        ]
+    }
+
+    /// After drawing a window: one that opened an overlay owns them, so
+    /// they are drawn over it (`owner` names a thread window; `None` is the
+    /// main one).
+    pub fn claim_overlays(&mut self, before: [bool; 6], owner: Option<&(String, String)>) {
+        if self.overlays().iter().zip(before).any(|(now, was)| *now && !was) {
+            self.overlay_owner = owner.cloned();
+        }
     }
 }
