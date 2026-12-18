@@ -1,0 +1,93 @@
+<p align="center">
+  <img src="assets/app/rlack.png" alt="rlack icon" width="128" height="128">
+</p>
+
+<h1 align="center">rlack</h1>
+
+<p align="center">
+  <strong>A fast, native Slack client written in Rust.</strong>
+</p>
+
+<p align="center">
+  Slack's look and feel, without a browser engine underneath.
+</p>
+
+## Same Slack, Less Weight
+
+The official app is a browser tab in disguise. rlack draws Slack itself with
+[egui](https://www.egui.rs), speaks Slack's own web protocol, and opens in a
+blink.
+
+## Features
+
+- ⚡ Native. egui/eframe (glow), tokio and [fastframe](https://github.com/crmne/fastframe); no Electron, no webview.
+- 🎨 Familiar. Slack's dark Aubergine theme and layout: rail, sidebar sections, unread badges, presence, day dividers, the "New" line.
+- ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, colour and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
+- 🧵 Threads, reactions and an emoji picker, with "Also send to #channel".
+- 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
+- 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
+- 🔎 Search (Ctrl+K), channel browser, new DMs and group DMs, profiles and your status.
+- 🏢 Several workspaces at once.
+
+## How It Looks
+
+![rlack showing a channel with attachments, reactions and a thread](assets/rlack-screenshot.webp)
+
+## Download
+
+Grab the latest build for Windows, Linux or macOS (Apple silicon and Intel)
+from [GitHub Releases](https://github.com/victor141516/rlack/releases).
+
+- **Windows**: unzip and run `rlack.exe`.
+- **Linux**: untar and run `rlack`; `rlack.desktop` and `rlack.png` are included for your launcher.
+- **macOS**: unzip and move `Rlack.app` to Applications. The app is ad-hoc signed, so the first time right-click it and choose **Open**.
+
+## Signing In
+
+Type your workspace's address and rlack opens Slack's own sign-in page in your
+browser, so any method your workspace allows works (Google, SSO, email code,
+password, 2FA). When the page asks to open the Slack app, allow it: during the
+sign-in rlack is the `slack://` handler (a per-user registry entry on Windows,
+an `xdg-mime` default on Linux; the previous handler is put back afterwards).
+On macOS, or if the browser can't open the app, paste the `slack://` link
+instead. "Advanced" takes a token and `d` cookie by hand. rlack gets a session
+of its own, so the browser stays signed in.
+
+Sessions are saved in your config folder:
+
+| OS | Path |
+|---|---|
+| Windows | `%APPDATA%\victor141516\rlack\config\workspaces.json` |
+| Linux | `~/.config/rlack/workspaces.json` |
+| macOS | `~/Library/Application Support/com.victor141516.rlack/workspaces.json` |
+
+## Building
+
+```sh
+cargo run --release
+```
+
+Rust 1.98 is pinned in `rust-toolchain.toml` (fastframe needs it). On Linux
+install the usual windowing and TLS headers first (`libssl-dev`,
+`libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libgl1-mesa-dev`,
+`libfontconfig1-dev`). Pushing a `v*` tag builds and publishes
+a release for every platform.
+
+For development, `RLACK_SNAPSHOT=out.png` saves a picture of the window once
+the conversation has loaded and exits, without taking the keyboard focus:
+
+```sh
+RLACK_SNAPSHOT=out.png RLACK_CHANNEL=general RLACK_SIZE=1400x900 cargo run
+```
+
+See `src/snapshot.rs` for the other `RLACK_*` settings (threads, drafts, the
+format bar, attachments, a message's hover toolbar with `RLACK_HOVER=<ts>`,
+and views such as `RLACK_SHOW=files`, `RLACK_SHOW=more:<ts>` or
+`RLACK_SHOW=forward:<ts>`).
+
+## Note
+
+rlack is an unofficial client and is not affiliated with Slack. It uses the
+same web protocol as the app.slack.com tab, with your own session. Lato (OFL),
+Noto Color Emoji (OFL) and Lucide icons (ISC) are bundled; their licences are
+in `assets/`.

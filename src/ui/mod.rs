@@ -1,0 +1,542 @@
+//! The window: Slack's top bar, workspace rail, sidebar, channel and
+//! thread panes. Views draw and push [`Action`]s; they are applied to the
+//! workspace after the frame.
+
+pub mod activity;
+pub mod attachments;
+pub mod browse;
+pub mod channel;
+pub mod composer;
+pub mod details;
+pub mod drafts;
+pub mod files;
+pub mod format;
+pub mod forward;
+pub mod login;
+pub mod message;
+pub mod new_message;
+pub mod picker;
+pub mod profile;
+pub mod rail;
+pub mod search;
+pub mod sidebar;
+pub mod text;
+pub mod thread;
+pub mod threads_view;
+pub mod topbar;
+pub mod view;
+pub mod widgets;
+
+use egui::{Align, Align2, CornerRadius, Frame, Layout, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+
+use crate::app::{App, AppAction};
+use crate::theme;
+use crate::workspace::{Pane, Status, Workspace};
+use view::{Modal, NewChannel, PickerTarget, SidebarMode, ViewState};
+
+pub const TOP_BAR: f32 = 40.0;
+pub const RAIL: f32 = 70.0;
+
+pub enum Action {
+    Open(String),
+    OpenDm(String),
+    OpenThread { channel: String, ts: String },
+    CloseThread,
+    LoadOlder(String),
+    Send {
+        channel: String,
+        thread_ts: Option<String>,
+        text: String,
+        broadcast: bool,
+        mentions: Vec<(String, String)>,
+    },
+    Resend { channel: String, ts: String },
+    React { channel: String, ts: String, name: String },
+    Edit { channel: String, ts: String, text: String },
+    Delete { channel: String, ts: String },
+    OpenUrl(String),
+    Typing { channel: String, thread_ts: Option<String> },
+    Picker(PickerTarget, egui::Pos2),
+    /// Opens the conversation with these people, sending `text` first.
+    MessagePeople { users: Vec<String>, text: Option<String> },
+    NewMessage,
+    /// Opens a person's profile in the right-hand panel.
+    ShowProfile(String),
+    /// The history arrows, and going to a recent place.
+    HistoryBack,
+    HistoryForward,
+    GoTo(crate::workspace::Place),
+    /// Opens the Set a status dialog.
+    EditStatus,
+    SetAway(bool),
+    /// Pauses notifications for some minutes, or resumes them.
+    Snooze(Option<u32>),
+    /// Sets your status: text, `:emoji:`, and when Slack clears it (Unix
+    /// seconds, 0 for never); all empty clears it.
+    SetStatus { text: String, emoji: String, expiration: i64 },
+    BrowseChannels(String),
+    MoreChannels,
+    Membership { channel: String, join: bool },
+    Star(String),
+    /// An emoji picked: it joins the picker's Frequently Used.
+    EmojiUsed(String),
+    SetSkinTone(Option<u8>),
+    SetChannelInfo { channel: String, field: crate::backend::ChannelField, value: String },
+    CreateChannel(NewChannel),
+    SearchPeople(String),
+    Search(String),
+    /// Starts a search limited to this conversation, in the search box.
+    SearchIn(String),
+    MoreResults,
+    /// A search result: its channel, and its thread when it is a reply.
+    OpenResult { channel: String, ts: String, thread_ts: Option<String> },
+    /// Shows a tab of the Activity feed, only its unread entries if asked.
+    ActivityFilter { tab: crate::model::ActivityTab, unread_only: bool },
+    /// Opens the Activity entry with this key where it happened.
+    OpenActivity(String),
+    ChannelDetails { channel: String, members: bool },
+    SetNotify { channel: String, notify: crate::model::Notify },
+    Files(attachments::FileAction),
+    ListFiles(crate::backend::FileQuery),
+    MoreFiles,
+    ShowThreads,
+    ShowDrafts,
+    /// Opens the conversation (and thread) of a draft; a Slack draft
+    /// comes as `(id, text)` to move into that composer.
+    OpenDraft { channel: String, thread_ts: Option<String>, saved: Option<(String, String)> },
+    /// Deletes a Slack draft or scheduled message by id.
+    DeleteDraft(String),
+    /// Adds a message to your Saved list (`true`) or takes it out.
+    Save { channel: String, ts: String, on: bool },
+    /// Saves a message with a reminder at `due` (Unix seconds).
+    Remind { channel: String, ts: String, due: i64 },
+    MarkUnread { channel: String, ts: String },
+    /// Turns notifications for a thread's replies on or off.
+    SubscribeThread { channel: String, thread_ts: String, on: bool },
+    Forward { channel: String, ts: String, to: crate::backend::Recipient, text: String },
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let full = ui.max_rect();
+    theme::gradient(ui.painter(), full, theme::WINDOW_TOP, theme::WINDOW_BOTTOM);
+    if app.login.is_some() || app.workspaces.is_empty() {
+        login::show(app, ui);
+        return;
+    }
+
+    let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_BAR));
+    let rail_rect = Rect::from_min_max(pos2(full.left(), top.bottom()), pos2(full.left() + RAIL, full.bottom()));
+    let container = Rect::from_min_max(
+        pos2(rail_rect.right(), top.bottom()),
+        pos2(full.right() - 4.0, full.bottom() - 4.0),
+    );
+
+    let mut app_actions = Vec::new();
+    rail::show(ui, app, rail_rect, &mut app_actions);
+
+    let active = app.active;
+    let ws = &mut app.workspaces[active];
+    let mut view = std::mem::take(&mut ws.view);
+    let mut actions = Vec::new();
+    topbar::show(ui, ws, &mut view, top, &mut actions);
+
+    ui.painter()
+        .rect_filled(container, CornerRadius::same(8), theme::MAIN_BG);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(container)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(container);
+    match ws.status.clone() {
+        Status::Booting => loading(&mut child, ws),
+        Status::Failed { error, auth } => failed(&mut child, ws, active, &error, auth, &mut app_actions),
+        Status::Ready => workspace(&mut child, ws, &mut view, &mut actions, &mut app_actions),
+    }
+    ui.painter().rect_stroke(
+        container,
+        CornerRadius::same(8),
+        Stroke::new(1.0, theme::CONTAINER_BORDER),
+        StrokeKind::Inside,
+    );
+
+    if let Some((target, name)) = picker::show(ui.ctx(), ws, &mut view, &mut actions) {
+        actions.push(Action::EmojiUsed(name.clone()));
+        match target {
+            PickerTarget::Reaction { channel, ts } => actions.push(Action::React { channel, ts, name }),
+            PickerTarget::Composer { key } => {
+                let draft = view.draft(&key);
+                if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
+                    draft.text.push(' ');
+                }
+                draft.text.push_str(&format!(":{name}: "));
+                view.focus = Some(key);
+            }
+            PickerTarget::Status => {
+                if let Some(form) = &mut view.status {
+                    form.emoji = format!(":{name}:");
+                }
+            }
+        }
+    }
+    confirm_delete(ui, &mut view, &mut actions);
+    forward::show(ui.ctx(), ws, &mut view, &mut actions);
+    browse::show(ui.ctx(), ws, &mut view, &mut actions);
+    details::show(ui.ctx(), ws, &mut view, &mut actions);
+    profile::show(ui.ctx(), ws, &mut view, &mut actions);
+    attachments::viewer(ui.ctx(), &mut view, &mut actions);
+    toast(ui, ws);
+
+    ws.view = view;
+    let ctx = ui.ctx().clone();
+    for action in actions {
+        apply(ws, action, &ctx);
+    }
+    app.apply(app_actions, &ctx);
+    if let Some(ws) = app.workspaces.get_mut(app.active) {
+        ws.track_place();
+    }
+}
+
+/// Shows `place` again, with the sidebar it belongs to.
+fn go(ws: &mut Workspace, place: crate::workspace::Place, ctx: &egui::Context) {
+    use crate::workspace::Place;
+    if place != Place::Files && matches!(ws.view.sidebar, SidebarMode::Files | SidebarMode::Activity) {
+        ws.view.sidebar = SidebarMode::Home;
+    }
+    match place {
+        Place::Conversation(channel) => apply(ws, Action::Open(channel), ctx),
+        Place::Threads => ws.show_threads(),
+        Place::Drafts => ws.show_drafts(),
+        Place::Files => {
+            ws.view.sidebar = SidebarMode::Files;
+            ws.open_files();
+        }
+        Place::Search => ws.pane = Pane::Search,
+    }
+}
+
+fn workspace(
+    ui: &mut Ui,
+    ws: &Workspace,
+    view: &mut ViewState,
+    actions: &mut Vec<Action>,
+    app_actions: &mut Vec<AppAction>,
+) {
+    if view.sidebar == view::SidebarMode::Activity {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(theme::MAIN_BG).corner_radius(CornerRadius::same(8)))
+            .show(ui, |ui| activity::show(ui, ws, view, actions));
+        return;
+    }
+    egui::Panel::left("sidebar")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(220.0..=520.0)
+        .frame(Frame::NONE.fill(theme::SIDEBAR_TOP).corner_radius(CornerRadius {
+            nw: 8,
+            sw: 8,
+            ne: 0,
+            se: 0,
+        }))
+        .show(ui, |ui| match view.sidebar {
+            view::SidebarMode::Files => files::sidebar(ui, ws, view, actions),
+            _ => sidebar::show(ui, ws, view, actions, app_actions),
+        });
+    if let Some(user) = view.profile.clone() {
+        side_panel(ui, |ui| profile::panel(ui, ws, view, &user, actions));
+    } else if let Some((channel, ts)) = ws.thread.clone() {
+        side_panel(ui, |ui| thread::show(ui, ws, view, &channel, &ts, actions));
+    }
+    egui::CentralPanel::default()
+        .frame(Frame::NONE.fill(theme::MAIN_BG))
+        .show(ui, |ui| match ws.pane {
+            Pane::Conversation => channel::show(ui, ws, view, actions),
+            Pane::NewMessage => new_message::show(ui, ws, view, actions),
+            Pane::Search => search::show(ui, ws, view, actions),
+            Pane::Files => files::show(ui, ws, view, actions),
+            Pane::Threads => threads_view::show(ui, ws, view, actions),
+            Pane::Drafts => drafts::show(ui, ws, view, actions),
+        });
+}
+
+/// The resizable pane on the right: a thread or a profile, one at a time.
+fn side_panel(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    egui::Panel::right("side-panel")
+        .resizable(true)
+        .default_size(440.0)
+        .size_range(320.0..=760.0)
+        .frame(Frame::NONE.fill(theme::MAIN_BG).corner_radius(CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 8,
+            se: 8,
+        }))
+        .show(ui, contents);
+}
+
+fn loading(ui: &mut Ui, ws: &Workspace) {
+    let rect = ui.max_rect();
+    ui.painter().text(
+        rect.center() - vec2(0.0, 12.0),
+        Align2::CENTER_CENTER,
+        format!("Loading {}…", if ws.team.name.is_empty() { &ws.creds.domain } else { &ws.team.name }),
+        theme::black(20.0),
+        theme::TEXT_STRONG,
+    );
+    let spinner = Rect::from_center_size(rect.center() + vec2(0.0, 24.0), vec2(24.0, 24.0));
+    ui.put(spinner, egui::Spinner::new().size(24.0).color(theme::MUTED));
+}
+
+fn failed(ui: &mut Ui, ws: &Workspace, index: usize, error: &str, auth: bool, app_actions: &mut Vec<AppAction>) {
+    let rect = ui.max_rect();
+    let card = Rect::from_center_size(rect.center(), vec2(460.0, 220.0));
+    ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(if auth {
+                    "Your session has expired"
+                } else {
+                    "Couldn't connect to Slack"
+                })
+                .font(theme::black(22.0))
+                .color(theme::TEXT_STRONG),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(if auth {
+                    format!("Sign in to {} again to keep using it here.", ws.creds.team_name)
+                } else {
+                    error.to_owned()
+                })
+                .font(theme::regular(15.0))
+                .color(theme::MUTED),
+            );
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 300.0).max(0.0) / 2.0);
+                if auth {
+                    if widgets::primary_button(ui, "Sign in again", theme::SEND, true).clicked() {
+                        app_actions.push(AppAction::AddWorkspace);
+                    }
+                } else if widgets::primary_button(ui, "Try again", theme::SEND, true).clicked() {
+                    app_actions.push(AppAction::Restart(index));
+                }
+                if widgets::outline_button(ui, "Sign out").clicked() {
+                    app_actions.push(AppAction::SignOut(index));
+                }
+            });
+        });
+    });
+}
+
+fn confirm_delete(ui: &mut Ui, view: &mut ViewState, actions: &mut Vec<Action>) {
+    let Some((channel, ts)) = view.confirm_delete.clone() else { return };
+    let modal = egui::Modal::new(egui::Id::unique("confirm-delete"))
+        .frame(
+            Frame::new()
+                .fill(theme::POPUP_BG)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ui.ctx(), |ui| {
+            ui.set_width(440.0);
+            ui.label(egui::RichText::new("Delete message").font(theme::black(22.0)).color(theme::TEXT_STRONG));
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Are you sure you want to delete this message? This cannot be undone.")
+                    .font(theme::regular(15.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(24.0);
+            let mut result = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary_button(ui, "Delete", theme::DANGER, true).clicked() {
+                    result = Some(true);
+                }
+                if widgets::outline_button(ui, "Cancel").clicked() {
+                    result = Some(false);
+                }
+            });
+            result
+        });
+    match modal.inner {
+        Some(true) => {
+            actions.push(Action::Delete { channel, ts });
+            view.confirm_delete = None;
+        }
+        Some(false) => view.confirm_delete = None,
+        None if modal.should_close() => view.confirm_delete = None,
+        None => {}
+    }
+}
+
+fn toast(ui: &mut Ui, ws: &mut Workspace) {
+    let now = ui.input(|i| i.time);
+    let Some((text, until)) = ws.toast.clone() else { return };
+    if now > until {
+        ws.toast = None;
+        return;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+    let screen = ui.ctx().content_rect();
+    let galley = ui
+        .painter()
+        .layout(text, theme::regular(14.0), theme::TEXT_STRONG, 520.0);
+    let size = galley.size() + vec2(32.0, 20.0);
+    let rect = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 60.0), size);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("toast")));
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        theme::POPUP_BG,
+        Stroke::new(1.0, theme::BORDER_SOFT),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(16.0, 10.0), galley, theme::TEXT_STRONG);
+}
+
+pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
+    match action {
+        Action::Open(channel) => {
+            // A conversation goes with the channel list, as in Slack.
+            if ws.view.sidebar == view::SidebarMode::Files {
+                ws.view.sidebar = view::SidebarMode::Home;
+            }
+            if let Some(conversation) = ws.conversation(&channel)
+                && conversation.has_unreads
+            {
+                ws.view
+                    .unread_from
+                    .insert(channel.clone(), conversation.last_read.clone());
+            } else {
+                ws.view.unread_from.remove(&channel);
+            }
+            if ws.conversation(&channel).is_some() {
+                ws.open(&channel);
+                ws.view.focus = Some(channel);
+            } else {
+                ws.backend.send(crate::backend::Command::FetchConversation(channel.clone()));
+                ws.open(&channel);
+            }
+        }
+        Action::OpenDm(user) => ws.message_people(&[user], None),
+        Action::MessagePeople { users, text } => ws.message_people(&users, text),
+        Action::NewMessage => {
+            ws.pane = Pane::NewMessage;
+            ws.view.new_message = view::NewMessage::default();
+        }
+        Action::EditStatus => ws.view.status = Some(profile::status_form(ws.users.get(&ws.self_id))),
+        Action::SetAway(away) => ws.backend.send(crate::backend::Command::SetAway(away)),
+        Action::Snooze(minutes) => ws.backend.send(crate::backend::Command::Snooze(minutes)),
+        Action::ShowProfile(user) => {
+            ws.refresh_profile(&user);
+            // The profile takes the right-hand slot from a thread.
+            ws.thread = None;
+            ws.view.hover_card = None;
+            ws.view.profile = Some(user);
+        }
+        Action::SetStatus { text, emoji, expiration } => ws.set_status(&text, &emoji, expiration),
+        Action::BrowseChannels(query) => ws.browse_channels(&query),
+        Action::MoreChannels => ws.more_channels(),
+        Action::Membership { channel, join } => ws.set_membership(&channel, join),
+        Action::Star(channel) => ws.toggle_star(&channel),
+        Action::EmojiUsed(name) => {
+            let base = name.split_once("::skin-tone-").map_or(name.as_str(), |(base, _)| base);
+            ws.emoji_prefs.used(base);
+        }
+        Action::SetSkinTone(tone) => ws.set_skin_tone(tone),
+        Action::SetChannelInfo { channel, field, value } => {
+            ws.backend.send(crate::backend::Command::SetChannelInfo { channel, field, value });
+        }
+        Action::CreateChannel(form) => ws.create_channel(&form.name, form.private, &form.description),
+        Action::SearchPeople(query) => ws.search_people(&query),
+        Action::Search(query) => ws.search_messages(&query),
+        Action::SearchIn(channel) => {
+            let modifier = match ws.conversation(&channel) {
+                Some(conversation) if conversation.is_channel() => format!("in:#{} ", conversation.name),
+                Some(conversation) => match conversation.im_user() {
+                    Some(user) => format!("in:<@{user}> "),
+                    None => format!("in:{} ", ws.title(conversation)),
+                },
+                None => String::new(),
+            };
+            topbar::prefill(ctx, &mut ws.view, modifier);
+        }
+        Action::SetNotify { channel, notify } => ws.set_notify(&channel, notify),
+        Action::MoreResults => ws.more_results(),
+        Action::ListFiles(query) => ws.list_files(query),
+        Action::MoreFiles => ws.more_files(),
+        Action::OpenResult { channel, ts, thread_ts } => {
+            apply(ws, Action::Open(channel.clone()), ctx);
+            if let Some(thread_ts) = thread_ts.filter(|thread| *thread != ts) {
+                ws.open_thread(&channel, &thread_ts);
+            }
+        }
+        Action::ActivityFilter { tab, unread_only } => ws.load_activity(tab, unread_only),
+        Action::OpenActivity(key) => {
+            if let Some((channel, ts, thread_ts)) = ws.open_activity(&key) {
+                ws.view.sidebar = view::SidebarMode::Home;
+                apply(ws, Action::OpenResult { channel, ts, thread_ts }, ctx);
+            }
+        }
+        Action::ChannelDetails { channel, members } => {
+            ws.refresh_members(&channel);
+            ws.view.modal = Some(Modal::ChannelDetails {
+                channel,
+                members,
+                editing: None,
+            });
+        }
+        Action::OpenThread { channel, ts } => ws.open_thread(&channel, &ts),
+        Action::CloseThread => ws.thread = None,
+        Action::LoadOlder(channel) => ws.load_older(&channel),
+        Action::Send {
+            channel,
+            thread_ts,
+            text,
+            broadcast,
+            mentions,
+        } => ws.submit(&channel, thread_ts, &text, broadcast, &mentions),
+        Action::Resend { channel, ts } => ws.resend(&channel, &ts),
+        Action::React { channel, ts, name } => ws.toggle_reaction(&channel, &ts, &name),
+        Action::Edit { channel, ts, text } => ws.edit(&channel, &ts, &text),
+        Action::Delete { channel, ts } => ws.delete(&channel, &ts),
+        Action::OpenUrl(url) => {
+            if let Err(error) = open::that_detached(&url) {
+                log::warn!("opening {url}: {error}");
+            }
+        }
+        Action::Typing { channel, thread_ts } => ws.typing(&channel, thread_ts),
+        Action::Files(action) => attachments::apply(ws, action, ctx),
+        Action::ShowThreads => ws.show_threads(),
+        Action::ShowDrafts => ws.show_drafts(),
+        Action::HistoryBack => {
+            if let Some(place) = ws.go_back() {
+                go(ws, place, ctx);
+            }
+        }
+        Action::HistoryForward => {
+            if let Some(place) = ws.go_forward() {
+                go(ws, place, ctx);
+            }
+        }
+        Action::GoTo(place) => go(ws, place, ctx),
+        Action::OpenDraft { channel, thread_ts, saved } => {
+            apply(ws, Action::Open(channel.clone()), ctx);
+            ws.open_draft(&channel, thread_ts.as_deref(), saved);
+        }
+        Action::DeleteDraft(id) => ws.delete_draft(&id),
+        Action::Save { channel, ts, on } => ws.set_saved(&channel, &ts, on),
+        Action::Remind { channel, ts, due } => ws.remind(&channel, &ts, due),
+        Action::MarkUnread { channel, ts } => ws.mark_unread(&channel, &ts),
+        Action::SubscribeThread { channel, thread_ts, on } => ws.set_thread_subscription(&channel, &thread_ts, on),
+        Action::Forward { channel, ts, to, text } => ws.forward(&channel, &ts, to, &text),
+        Action::Picker(target, pos) => {
+            ws.view.picker_query.clear();
+            ws.view.picker = Some((target, pos));
+        }
+    }
+    ctx.request_repaint();
+}

@@ -1,0 +1,191 @@
+//! What the window remembers per workspace between frames: drafts,
+//! measured message heights, the message being edited, open pickers.
+
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default, Clone)]
+pub struct Draft {
+    pub text: String,
+    /// `(label, user id)` for each `@label` picked from the suggestions.
+    pub mentions: Vec<(String, String)>,
+    pub broadcast: bool,
+    pub suggestion: usize,
+    /// The text when Esc closed the suggestions; they stay closed until it
+    /// changes.
+    pub dismissed: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickerTarget {
+    Reaction { channel: String, ts: String },
+    Composer { key: String },
+    /// The emoji of the Set a status dialog.
+    Status,
+}
+
+/// The compact profile card that shows while the pointer rests on a name
+/// or picture in a message.
+#[derive(Clone, Debug)]
+pub struct HoverCard {
+    pub user: String,
+    /// Where the name or picture is.
+    pub anchor: egui::Rect,
+    /// When the pointer came onto it.
+    pub since: f64,
+    /// The card, once shown.
+    pub card: Option<egui::Rect>,
+}
+
+/// The Set a status dialog.
+#[derive(Clone, Debug, Default)]
+pub struct StatusForm {
+    /// `:name:`, empty for none yet.
+    pub emoji: String,
+    pub text: String,
+    pub clear_after: ClearAfter,
+}
+
+/// When Slack clears a status, as the dialog offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClearAfter {
+    Never,
+    HalfHour,
+    Hour,
+    FourHours,
+    #[default]
+    Today,
+    Week,
+}
+
+/// The form of Create a channel.
+#[derive(Clone, Debug, Default)]
+pub struct NewChannel {
+    pub name: String,
+    pub private: bool,
+    pub description: String,
+}
+
+/// The dialog over the window, if any.
+#[derive(Clone, Debug)]
+pub enum Modal {
+    BrowseChannels { query: String },
+    CreateChannel(NewChannel),
+    /// A channel's details: its about tab, or its members; and the name,
+    /// topic or description being edited, with its text.
+    ChannelDetails {
+        channel: String,
+        members: bool,
+        editing: Option<(crate::backend::ChannelField, String)>,
+    },
+}
+
+/// The New message view: who it goes to, the recipient search, and the
+/// first message.
+#[derive(Clone, Debug, Default)]
+pub struct NewMessage {
+    pub recipients: Vec<String>,
+    pub query: String,
+    pub suggestion: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarMode {
+    #[default]
+    Home,
+    Dms,
+    /// The Activity page, over the sidebar and the main pane.
+    Activity,
+    Files,
+}
+
+/// The tab Drafts & sent shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftsTab {
+    #[default]
+    Drafts,
+    Scheduled,
+    Sent,
+}
+
+#[derive(Default)]
+pub struct ViewState {
+    pub drafts: HashMap<String, Draft>,
+    /// `pane:ts` → (message version, width, height).
+    pub heights: HashMap<String, (u32, f32, f32)>,
+    /// Channels whose history just grew at the top.
+    pub prepended: HashSet<String>,
+    /// Each channel's read mark as it was when opened, for the "New" line.
+    pub unread_from: HashMap<String, String>,
+    pub last_content_height: HashMap<String, f32>,
+    pub last_offset: HashMap<String, f32>,
+    pub forced_offset: HashMap<String, f32>,
+    /// A conversation scrolling to its first message at or after a time
+    /// (Unix seconds), loading older pages until it gets there.
+    pub jump: HashMap<String, f64>,
+    /// The "Jump to a specific date" dialog: its conversation and date.
+    pub jump_picker: Option<(String, jiff::civil::Date)>,
+    pub editing: Option<(String, String, String)>,
+    pub confirm_delete: Option<(String, String)>,
+    pub picker: Option<(PickerTarget, egui::Pos2)>,
+    pub picker_query: String,
+    /// The picker's skin tone choices are showing in its footer.
+    pub picker_tones: bool,
+    pub collapsed: HashSet<String>,
+    pub sidebar: SidebarMode,
+    pub search: String,
+    pub search_index: usize,
+    pub last_typing: f64,
+    /// The draft key whose composer takes the keyboard next frame.
+    pub focus: Option<String>,
+    /// Whether the composers show the formatting bar ("Aa").
+    pub format_bar: bool,
+    /// The picture open in the full-window viewer.
+    pub viewer: Option<crate::model::FileInfo>,
+    /// Files opened this session, newest first, for the Files view.
+    pub recent_files: Vec<crate::model::FileInfo>,
+    /// The Files view's search field.
+    pub file_search: String,
+    pub modal: Option<Modal>,
+    pub new_message: NewMessage,
+    /// The person whose profile is open in the right-hand panel.
+    pub profile: Option<String>,
+    pub hover_card: Option<HoverCard>,
+    pub status: Option<StatusForm>,
+    pub drafts_tab: DraftsTab,
+    /// The Forward this message dialog.
+    pub forward: Option<ForwardForm>,
+    /// A message drawn as if the pointer were on it, toolbar and all (the
+    /// snapshot mode's `RLACK_HOVER`).
+    pub hover: Option<String>,
+}
+
+/// The Forward this message dialog: the message, where it goes, and the
+/// note above it.
+#[derive(Clone, Debug, Default)]
+pub struct ForwardForm {
+    pub channel: String,
+    pub ts: String,
+    pub query: String,
+    pub suggestion: usize,
+    pub to: Option<crate::backend::Recipient>,
+    pub text: String,
+    /// Waiting for Slack to share it.
+    pub sending: bool,
+}
+
+impl ForwardForm {
+    pub fn new(channel: &str, ts: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl ViewState {
+    pub fn draft(&mut self, key: &str) -> &mut Draft {
+        self.drafts.entry(key.to_owned()).or_default()
+    }
+}

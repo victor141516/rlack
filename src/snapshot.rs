@@ -1,0 +1,337 @@
+//! A development aid for checking the interface without touching it:
+//! `RLACK_SNAPSHOT=out.png` saves a picture of the window once the open
+//! conversation and its pictures have loaded, then quits.
+//!
+//! - `RLACK_CHANNEL=name` opens a channel (or DM) by its sidebar name.
+//! - `RLACK_THREAD=ts` opens that message's thread.
+//! - `RLACK_SIZE=1400x900` sets the window size.
+//! - `RLACK_ATTACH=a.png;b.txt` stages files (a path list) in the open
+//!   composer: the thread's when one is open, else the channel's.
+//! - `RLACK_VIEW=name.png` opens the newest file of that name in the
+//!   picture viewer.
+//! - `RLACK_DRAFT=text` types `text` (`\n` breaks lines) in that composer.
+//! - `RLACK_FORMAT_BAR=1` shows the composers' formatting bar.
+//! - `RLACK_SCROLL=top` shows the top of the conversation instead of
+//!   its end.
+//! - `RLACK_SHOW=view` opens a view over the conversation: `browse`,
+//!   `create`, `new-message[:query or user id]`, `profile[:user id]`
+//!   (the profile panel, yourself by default), `status[:text]` (your
+//!   profile with the Set a status dialog, `text` typed in it),
+//!   `search:query`, `details` or `members` (the
+//!   open channel's), `files[:query]` (the rail's Files view, searching
+//!   for `query`), `notifications`
+//!   (the open conversation's bell popup), `activity[:dms|mentions|threads]`
+//!   (the rail's Activity page, on that tab), `threads` (the sidebar's
+//!   Threads view), `drafts[:scheduled|sent]` (Drafts & sent, on that tab),
+//!   `picker[:query]` (the emoji picker over the composer), `me-menu` and
+//!   `team-menu` (the menus of your picture and of the workspace's name),
+//!   `jump-picker` (the day pill's "Jump to a specific date"),
+//!   `more:ts` (the More actions menu of the open conversation's message
+//!   at `ts`), `forward:ts[:query]` (the Forward dialog for that message,
+//!   `query` typed in its search).
+//! - `RLACK_HOVER=ts` draws the open conversation's message at `ts` as
+//!   if the pointer were on it, with its toolbar.
+//!
+//! The window opens without taking the keyboard focus.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::app::App;
+use crate::model::ActivityTab;
+use crate::ui::view::{DraftsTab, Modal, NewChannel, SidebarMode};
+use crate::ui::{self, Action};
+use crate::workspace::{Status, Workspace};
+
+pub struct Snapshot {
+    path: PathBuf,
+    channel: Option<String>,
+    thread: Option<String>,
+    attach: Option<Vec<PathBuf>>,
+    draft: Option<String>,
+    format_bar: bool,
+    scroll_top: bool,
+    /// Waiting for the staged files to arrive.
+    attaching: bool,
+    view: Option<String>,
+    show: Option<String>,
+    hover: Option<String>,
+    settled_since: Option<f64>,
+    requested: bool,
+    done: Arc<AtomicBool>,
+}
+
+pub fn size() -> Option<[f32; 2]> {
+    let value = std::env::var("RLACK_SIZE").ok()?;
+    let (w, h) = value.split_once('x')?;
+    Some([w.parse().ok()?, h.parse().ok()?])
+}
+
+pub fn enabled() -> bool {
+    std::env::var_os("RLACK_SNAPSHOT").is_some()
+}
+
+impl Snapshot {
+    pub fn from_env() -> Option<Self> {
+        let path = std::env::var_os("RLACK_SNAPSHOT")?;
+        Some(Self {
+            path: PathBuf::from(path),
+            channel: std::env::var("RLACK_CHANNEL").ok(),
+            thread: std::env::var("RLACK_THREAD").ok(),
+            attach: std::env::var_os("RLACK_ATTACH").map(|paths| std::env::split_paths(&paths).collect()),
+            draft: std::env::var("RLACK_DRAFT").ok().map(|text| text.replace("\\n", "\n")),
+            format_bar: std::env::var_os("RLACK_FORMAT_BAR").is_some(),
+            scroll_top: std::env::var("RLACK_SCROLL").is_ok_and(|value| value == "top"),
+            attaching: false,
+            view: std::env::var("RLACK_VIEW").ok(),
+            show: std::env::var("RLACK_SHOW").ok(),
+            hover: std::env::var("RLACK_HOVER").ok(),
+            settled_since: None,
+            requested: false,
+            done: Arc::default(),
+        })
+    }
+
+    /// Once per frame, after the interface is drawn.
+    pub fn tick(&mut self, app: &mut App, ctx: &egui::Context) {
+        if self.done.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        let now = ctx.input(|input| input.time);
+        if app.login.as_ref().is_some_and(crate::app::Login::busy) {
+            self.settled_since = None;
+            return;
+        }
+        let pending_images = app.images.pending();
+        let Some(ws) = app.workspaces.get_mut(app.active) else {
+            // The sign-in screen: picture it as it is.
+            self.settle(now, true, ctx);
+            return;
+        };
+        if ws.status != Status::Ready {
+            self.settled_since = None;
+            return;
+        }
+        if let Some(name) = self.channel.clone() {
+            let found = ws
+                .conversations
+                .iter()
+                .find(|c| c.name == name || ws.title(c) == name)
+                .map(|c| c.id.clone());
+            if let Some(id) = found
+                && ws.current.as_deref() != Some(id.as_str())
+            {
+                ws.open(&id);
+            }
+        }
+        let loaded = ws
+            .current
+            .as_ref()
+            .and_then(|c| ws.histories.get(c))
+            .is_some_and(|h| h.loaded && !h.loading);
+        if loaded
+            && let Some(ts) = self.thread.take()
+            && let Some(channel) = ws.current.clone()
+        {
+            ws.open_thread(&channel, &ts);
+        }
+        let thread_ready = ws
+            .thread
+            .as_ref()
+            .and_then(|key| ws.threads.get(key))
+            .is_none_or(|thread| !thread.loading);
+        if loaded
+            && thread_ready
+            && let Some(paths) = self.attach.take()
+            && let Some(channel) = ws.current.clone()
+        {
+            let key = match &ws.thread {
+                Some((thread_channel, ts)) => format!("{thread_channel}/{ts}"),
+                None => channel,
+            };
+            ws.backend.send(crate::backend::Command::StagePaths { key, paths });
+            self.attaching = true;
+        }
+        if self.format_bar {
+            ws.view.format_bar = true;
+        }
+        if loaded
+            && self.scroll_top
+            && let Some(channel) = ws.current.clone()
+        {
+            ws.view.forced_offset.insert(channel, 0.0);
+        }
+        if loaded
+            && thread_ready
+            && let Some(text) = self.draft.take()
+            && let Some(channel) = ws.current.clone()
+        {
+            let key = match &ws.thread {
+                Some((thread_channel, ts)) => format!("{thread_channel}/{ts}"),
+                None => channel,
+            };
+            ws.view.draft(&key).text = text;
+            // Focused, as after typing it: suggestions show for `@`, `#`, `:`.
+            ws.view.focus = Some(key);
+        }
+        if loaded
+            && let Some(name) = self.view.take()
+        {
+            ws.view.viewer = ws
+                .current
+                .as_ref()
+                .and_then(|c| ws.histories.get(c))
+                .and_then(|h| h.messages.iter().rev().flat_map(|m| &m.files).find(|f| f.name == name))
+                .cloned();
+        }
+        if loaded && let Some(ts) = self.hover.take() {
+            ws.view.hover = Some(ts);
+        }
+        if loaded
+            && thread_ready
+            && let Some(view) = self.show.take()
+        {
+            show(ws, &view, ctx);
+        }
+        if ws.directory.loading
+            || ws.results.loading
+            || ws.files.loading
+            || ws.activity.loading
+            || ws.followed.loading
+            || ws.outbox.loading
+            || ws.outbox.sent_loading
+        {
+            self.settled_since = None;
+            return;
+        }
+        let attached = !self.attaching || !ws.staged.is_empty();
+        self.settle(now, loaded && thread_ready && attached && !pending_images, ctx);
+    }
+
+    fn settle(&mut self, now: f64, ready: bool, ctx: &egui::Context) {
+        if !ready {
+            self.settled_since = None;
+            return;
+        }
+        let since = *self.settled_since.get_or_insert(now);
+        if self.requested || now - since < 1.5 {
+            return;
+        }
+        self.requested = true;
+        let path = self.path.clone();
+        let done = self.done.clone();
+        let repaint = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let [width, height] = image.resolution();
+            let pixels: Vec<u8> = image
+                .pixels()
+                .iter()
+                .flat_map(|pixel| pixel.to_srgba_unmultiplied())
+                .collect();
+            match image::RgbaImage::from_raw(width as u32, height as u32, pixels) {
+                Some(picture) => {
+                    if let Err(error) = picture.save(&path) {
+                        log::error!("snapshot: {error}");
+                    }
+                }
+                None => log::error!("snapshot: bad image size"),
+            }
+            done.store(true, Ordering::Release);
+            repaint.request_repaint();
+        });
+    }
+}
+
+/// Opens the view `RLACK_SHOW` names, as the interface would.
+fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
+    let (name, argument) = view.split_once(':').unwrap_or((view, ""));
+    let channel = ws.current.clone().unwrap_or_default();
+    match name {
+        "browse" => {
+            ws.view.modal = Some(Modal::BrowseChannels { query: String::new() });
+            ui::apply(ws, Action::BrowseChannels(String::new()), ctx);
+        }
+        "create" => ws.view.modal = Some(Modal::CreateChannel(NewChannel::default())),
+        "new-message" => {
+            ui::apply(ws, Action::NewMessage, ctx);
+            if ws.users.contains_key(argument) {
+                ws.view.new_message.recipients.push(argument.to_owned());
+            } else {
+                ws.view.new_message.query = argument.to_owned();
+                ui::apply(ws, Action::SearchPeople(argument.to_owned()), ctx);
+            }
+        }
+        "profile" => {
+            let user = if argument.is_empty() { ws.self_id.clone() } else { argument.to_owned() };
+            ui::apply(ws, Action::ShowProfile(user), ctx);
+        }
+        "status" => {
+            let me = ws.self_id.clone();
+            ui::apply(ws, Action::ShowProfile(me.clone()), ctx);
+            let mut form = ui::profile::status_form(ws.user(&me));
+            if !argument.is_empty() {
+                argument.clone_into(&mut form.text);
+            }
+            ws.view.status = Some(form);
+        }
+        "search" => ui::apply(ws, Action::Search(argument.to_owned()), ctx),
+        "threads" => ui::apply(ws, Action::ShowThreads, ctx),
+        "drafts" => {
+            ws.view.drafts_tab = match argument {
+                "scheduled" => DraftsTab::Scheduled,
+                "sent" => DraftsTab::Sent,
+                _ => DraftsTab::Drafts,
+            };
+            ui::apply(ws, Action::ShowDrafts, ctx);
+        }
+        "details" | "members" => ui::apply(
+            ws,
+            Action::ChannelDetails {
+                channel,
+                members: name == "members",
+            },
+            ctx,
+        ),
+        "files" => {
+            ws.view.sidebar = SidebarMode::Files;
+            ws.view.file_search = argument.to_owned();
+            ws.files.query.text = argument.to_owned();
+            ws.open_files();
+        }
+        "notifications" => egui::Popup::open_id(ctx, ui::channel::notify_popup_id(&channel)),
+        "jump-picker" => ws.view.jump_picker = Some((channel, jiff::civil::date(2026, 12, 1))),
+        "me-menu" => egui::Popup::open_id(ctx, ui::rail::me_menu_id()),
+        "team-menu" => egui::Popup::open_id(ctx, ui::sidebar::team_menu_id()),
+        "more" => {
+            ws.view.hover = Some(argument.to_owned());
+            egui::Popup::open_id(ctx, ui::message::more_menu_id("main", argument));
+        }
+        "forward" => {
+            let (ts, query) = argument.split_once(':').unwrap_or((argument, ""));
+            let mut form = ui::view::ForwardForm::new(&channel, ts);
+            query.clone_into(&mut form.query);
+            ws.view.forward = Some(form);
+        }
+        "picker" => {
+            ws.view.picker = Some((
+                ui::view::PickerTarget::Composer { key: channel },
+                egui::pos2(460.0, 360.0),
+            ));
+            ws.view.picker_query = argument.to_owned();
+        }
+        "activity" => {
+            let tab = match argument {
+                "dms" => ActivityTab::Dms,
+                "mentions" => ActivityTab::Mentions,
+                "threads" => ActivityTab::Threads,
+                _ => ActivityTab::All,
+            };
+            ws.view.sidebar = SidebarMode::Activity;
+            ws.load_activity(tab, false);
+        }
+        _ => log::warn!("RLACK_SHOW: unknown view {view}"),
+    }
+}

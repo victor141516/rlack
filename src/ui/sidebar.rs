@@ -1,0 +1,521 @@
+//! The channel sidebar: the workspace's name, then the sections Slack
+//! shows (Starred, the user's own sections, Channels, Direct messages,
+//! Apps) with unread names in bold and mention badges.
+
+use std::collections::HashSet;
+
+use egui::{Align2, CornerRadius, CursorIcon, Id, Popup, Rect, Sense, Ui, Vec2, pos2, vec2};
+
+use super::view::{Modal, NewChannel, SidebarMode, ViewState};
+use super::{Action, widgets};
+use crate::app::AppAction;
+use crate::model::{ConvKind, Conversation};
+use crate::theme::{self, Icon};
+use crate::workspace::{Pane, Workspace};
+
+struct Section<'a> {
+    id: String,
+    title: String,
+    icon: Icon,
+    items: Vec<&'a Conversation>,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    ws: &Workspace,
+    view: &mut ViewState,
+    actions: &mut Vec<Action>,
+    app_actions: &mut Vec<AppAction>,
+) {
+    header(ui, ws, actions, app_actions);
+    let sections = sections(ws, view.sidebar);
+    egui::ScrollArea::vertical()
+        .id_salt("sidebar-scroll")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(6.0);
+            if view.sidebar == SidebarMode::Home {
+                static_rows(ui, ws, actions);
+            }
+            for section in sections {
+                let collapsed = view.collapsed.contains(&section.id);
+                let dms = section.id == "dms" || section.id == "dms-only";
+                let (heading, plus) =
+                    section_heading(ui, &section.title, section.icon, collapsed, dms.then_some("New message"));
+                if plus {
+                    actions.push(Action::NewMessage);
+                } else if heading.clicked() {
+                    if collapsed {
+                        view.collapsed.remove(&section.id);
+                    } else {
+                        view.collapsed.insert(section.id.clone());
+                    }
+                }
+                for conversation in section.items {
+                    let selected =
+                        ws.pane == Pane::Conversation && ws.current.as_deref() == Some(conversation.id.as_str());
+                    if collapsed && !selected && !conversation.has_unreads && conversation.mentions == 0 {
+                        continue;
+                    }
+                    if item(ui, ws, conversation, selected).clicked() {
+                        actions.push(Action::Open(conversation.id.clone()));
+                    }
+                }
+                if section.id == "channels" && !collapsed {
+                    add_channels(ui, view, actions);
+                }
+                if section.id == "apps"
+                    && !collapsed
+                    && add_row(ui, "Connect apps").clicked()
+                {
+                    actions.push(Action::OpenUrl(format!("https://{}.slack.com/apps", ws.team.domain)));
+                }
+                ui.add_space(10.0);
+            }
+            ui.add_space(12.0);
+        });
+}
+
+/// The rows above the sections (Threads, Drafts & sent), then a divider.
+fn static_rows(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>) {
+    let unread = ws.followed.unread;
+    if static_row(ui, Icon::Thread, "Threads", ws.pane == Pane::Threads, unread).clicked() {
+        actions.push(Action::ShowThreads);
+    }
+    if static_row(ui, Icon::Send, "Drafts & sent", ws.pane == Pane::Drafts, 0).clicked() {
+        actions.push(Action::ShowDrafts);
+    }
+    let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().hline(
+        (gap.left() + 16.0)..=(gap.right() - 16.0),
+        gap.center().y,
+        egui::Stroke::new(1.0, theme::SIDEBAR_DIVIDER),
+    );
+}
+
+/// A top row: bold with a badge while `unread` is not zero.
+fn static_row(ui: &mut Ui, icon: Icon, label: &str, selected: bool, unread: u32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let row = rect.shrink2(vec2(8.0, 0.0));
+    if selected {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_SELECTED);
+    } else if response.hovered() {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
+    }
+    let bold = unread > 0 && !selected;
+    let color = if selected {
+        theme::SIDEBAR_SELECTED_TEXT
+    } else if bold {
+        theme::SIDEBAR_TEXT_STRONG
+    } else {
+        theme::SIDEBAR_TEXT
+    };
+    widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, color);
+    ui.painter().text(
+        pos2(row.left() + 32.0, row.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        if bold { theme::black(15.0) } else { theme::regular(15.0) },
+        color,
+    );
+    if unread > 0 {
+        widgets::badge(
+            ui,
+            pos2(row.right() - 6.0, row.center().y),
+            unread,
+            theme::SIDEBAR_BADGE,
+            theme::SIDEBAR_BADGE_TEXT,
+        );
+    }
+    widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn header(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>, app_actions: &mut Vec<AppAction>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+    let name = if ws.team.name.is_empty() { &ws.creds.team_name } else { &ws.team.name };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(name.clone(), theme::black(18.0), theme::SIDEBAR_TEXT_STRONG);
+    let name_rect = Rect::from_min_size(
+        pos2(rect.left() + 16.0, rect.center().y - 14.0),
+        vec2(galley.size().x + 30.0, 28.0),
+    );
+    let response = ui.interact(name_rect, Id::unique("team-menu-button"), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(name_rect.expand2(vec2(6.0, 0.0)), CornerRadius::same(6), theme::SIDEBAR_HOVER);
+    }
+    ui.painter().galley(
+        pos2(name_rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        theme::SIDEBAR_TEXT_STRONG,
+    );
+    widgets::paint_icon(
+        ui,
+        Icon::ChevronDown,
+        pos2(name_rect.right() - 10.0, rect.center().y + 1.0),
+        14.0,
+        theme::SIDEBAR_TEXT_STRONG,
+    );
+    let response = widgets::named(response, name).on_hover_cursor(CursorIcon::PointingHand);
+    Popup::menu(&response).id(team_menu_id()).width(300.0).show(|ui| {
+        // The workspace's tile, name and address, as Slack heads the menu.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let (tile, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            widgets::paint_avatar(ui, tile, ws.team.icon.as_deref(), name, name, 8.0);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(name).font(theme::black(15.0)).color(theme::TEXT_STRONG));
+                ui.label(
+                    egui::RichText::new(format!("{}.slack.com", ws.team.domain))
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        let tools = widgets::menu_item(ui, "Tools & settings", "›", theme::TEXT);
+        egui::containers::menu::SubMenu::new().show(ui, &tools, |ui| {
+            ui.set_width(220.0);
+            for (label, path) in [
+                ("Workspace settings", "admin/settings"),
+                ("Manage apps", "apps/manage"),
+                ("Customize emoji", "customize/emoji"),
+            ] {
+                if widgets::menu_item(ui, label, "↗", theme::TEXT).clicked() {
+                    actions.push(Action::OpenUrl(format!("https://{}.slack.com/{path}", ws.team.domain)));
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        if widgets::menu_item(ui, "Add a workspace…", "", theme::TEXT).clicked() {
+            app_actions.push(AppAction::AddWorkspace);
+            ui.close();
+        }
+        ui.separator();
+        if widgets::menu_item(ui, &format!("Sign out of {name}"), "", theme::TEXT).clicked() {
+            app_actions.push(AppAction::SignOutTeam(ws.creds.team_id.clone()));
+            ui.close();
+        }
+    });
+
+    let compose = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(30.0));
+    let response = ui.interact(compose, Id::unique("compose"), Sense::click());
+    widgets::paint_icon_button(ui, compose, &response, Icon::Compose, 18.0, theme::SIDEBAR_TEXT_STRONG);
+    if widgets::named(response, "New message")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("New message")
+        .clicked()
+    {
+        actions.push(Action::NewMessage);
+    }
+}
+
+/// The workspace name's menu (opened by the snapshot mode too).
+pub fn team_menu_id() -> Id {
+    Id::unique("team-menu")
+}
+
+/// Where an item's icon is centred and its name starts, from the row's left
+/// edge: items sit indented under their section's heading.
+const ITEM_ICON: f32 = 32.0;
+const ITEM_LABEL: f32 = 48.0;
+
+/// A "+ Add …" row at the end of a section.
+fn add_row(ui: &mut Ui, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let row = rect.shrink2(vec2(8.0, 0.0));
+    if response.hovered() {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
+    }
+    widgets::paint_icon(ui, Icon::Plus, pos2(row.left() + ITEM_ICON, row.center().y), 14.0, theme::SIDEBAR_TEXT);
+    ui.painter().text(
+        pos2(row.left() + ITEM_LABEL, row.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::regular(15.0),
+        theme::SIDEBAR_TEXT,
+    );
+    widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// The row under the channels that adds more: browse the workspace's
+/// channels, or create one.
+fn add_channels(ui: &mut Ui, view: &mut ViewState, actions: &mut Vec<Action>) {
+    let response = add_row(ui, "Add channels");
+    Popup::menu(&response).width(220.0).show(|ui| {
+        if ui.button("Browse channels").clicked() {
+            view.modal = Some(Modal::BrowseChannels { query: String::new() });
+            actions.push(Action::BrowseChannels(String::new()));
+            ui.close();
+        }
+        if ui.button("Create a new channel").clicked() {
+            view.modal = Some(Modal::CreateChannel(NewChannel::default()));
+            ui.close();
+        }
+    });
+}
+
+fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
+    let visible = |c: &&Conversation| match &c.kind {
+        ConvKind::Channel { .. } => c.is_member && !c.is_archived,
+        _ => (c.is_open || c.has_unreads) && !c.is_archived,
+    };
+    let is_app = |c: &Conversation| {
+        c.im_user()
+            .and_then(|user| ws.users.get(user))
+            .is_some_and(|user| user.is_app() && user.id != ws.self_id)
+            || c.im_user().is_some_and(|user| user == "USLACKBOT" || user == "USLACK")
+    };
+    let by_id = |id: &str| ws.conversations.iter().find(|c| c.id == id);
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+
+    if mode == SidebarMode::Dms {
+        let mut dms: Vec<&Conversation> = ws.conversations.iter().filter(|c| c.is_dm()).filter(visible).collect();
+        dms.sort_by(|a, b| b.latest.cmp(&a.latest));
+        out.push(Section {
+            id: "dms-only".into(),
+            title: "Direct messages".into(),
+            icon: Icon::Messages,
+            items: dms,
+        });
+        return out;
+    }
+
+    let mut starred: Vec<&Conversation> = ws.starred.iter().filter_map(|id| by_id(id)).filter(visible).collect();
+    for section in ws.sections.iter().filter(|s| s.kind == "stars") {
+        starred.extend(section.channel_ids.iter().filter_map(|id| by_id(id)).filter(visible));
+    }
+    starred.dedup_by(|a, b| a.id == b.id);
+    if !starred.is_empty() {
+        placed.extend(starred.iter().map(|c| c.id.as_str()));
+        out.push(Section {
+            id: "starred".into(),
+            title: "Starred".into(),
+            icon: Icon::Star,
+            items: starred,
+        });
+    }
+
+    for section in ws.sections.iter().filter(|s| s.kind == "standard") {
+        let mut items: Vec<&Conversation> = section
+            .channel_ids
+            .iter()
+            .filter_map(|id| by_id(id))
+            .filter(visible)
+            .filter(|c| !placed.contains(c.id.as_str()))
+            .collect();
+        items.sort_by_key(|c| ws.title(c).to_lowercase());
+        placed.extend(items.iter().map(|c| c.id.as_str()));
+        let title = if section.emoji.is_empty() {
+            section.name.clone()
+        } else {
+            match ws.emoji_text(&section.emoji) {
+                Some(emoji) => format!("{emoji} {}", section.name),
+                None => section.name.clone(),
+            }
+        };
+        out.push(Section {
+            id: section.id.clone(),
+            title,
+            icon: Icon::ChannelsSection,
+            items,
+        });
+    }
+
+    let mut channels: Vec<&Conversation> = ws
+        .conversations
+        .iter()
+        .filter(|c| c.is_channel())
+        .filter(visible)
+        .filter(|c| !placed.contains(c.id.as_str()))
+        .collect();
+    channels.sort_by_key(|c| c.name.to_lowercase());
+    out.push(Section {
+        id: "channels".into(),
+        title: "Channels".into(),
+        icon: Icon::ChannelsSection,
+        items: channels,
+    });
+
+    let mut dms: Vec<&Conversation> = ws
+        .conversations
+        .iter()
+        .filter(|c| c.is_dm() && !is_app(c))
+        .filter(visible)
+        .filter(|c| !placed.contains(c.id.as_str()))
+        .collect();
+    dms.sort_by(|a, b| {
+        let me = |c: &Conversation| c.im_user() == Some(ws.self_id.as_str());
+        me(b).cmp(&me(a)).then_with(|| b.latest.cmp(&a.latest))
+    });
+    out.push(Section {
+        id: "dms".into(),
+        title: "Direct messages".into(),
+        icon: Icon::Messages,
+        items: dms,
+    });
+
+    let mut apps: Vec<&Conversation> = ws
+        .conversations
+        .iter()
+        .filter(|c| c.is_dm() && is_app(c))
+        .filter(visible)
+        .filter(|c| !placed.contains(c.id.as_str()))
+        .collect();
+    apps.sort_by_key(|c| ws.title(c).to_lowercase());
+    // Always there, like Slack's, as the home of "Connect apps".
+    out.push(Section {
+        id: "apps".into(),
+        title: "Apps".into(),
+        icon: Icon::AppsSection,
+        items: apps,
+    });
+    out
+}
+
+/// A section's heading: its icon, which turns into the collapse chevron on
+/// hover, and a "+" button named `plus` on hover; the heading's response and
+/// whether the "+" was clicked.
+fn section_heading(
+    ui: &mut Ui,
+    title: &str,
+    icon: Icon,
+    collapsed: bool,
+    plus: Option<&str>,
+) -> (egui::Response, bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let row = rect.shrink2(vec2(8.0, 0.0));
+    let hovered = ui.rect_contains_pointer(row);
+    if hovered {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
+    }
+    let mut plus_clicked = false;
+    if let Some(label) = plus
+        && hovered
+    {
+        let button = Rect::from_center_size(pos2(row.right() - 16.0, row.center().y), Vec2::splat(24.0));
+        let plus_response = ui.interact(button, Id::unique(("section-plus", title)), Sense::click());
+        widgets::paint_icon_button(ui, button, &plus_response, Icon::Plus, 15.0, theme::SIDEBAR_TEXT);
+        plus_clicked = widgets::named(plus_response, label)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked();
+    }
+    let icon = match (hovered, collapsed) {
+        (true, true) => Icon::ChevronRight,
+        (true, false) => Icon::ChevronDown,
+        (false, _) => icon,
+    };
+    widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, theme::SIDEBAR_TEXT);
+    ui.painter().text(
+        pos2(row.left() + 32.0, row.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        theme::regular(15.0),
+        theme::SIDEBAR_TEXT,
+    );
+    (widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand), plus_clicked)
+}
+
+fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let row = rect.shrink2(vec2(8.0, 0.0));
+    // Muted conversations are dimmed, and only mentions make them stand out.
+    let muted = ws.notify.muted(&conversation.id);
+    let unread = (conversation.has_unreads && !muted) || conversation.mentions > 0;
+    if selected {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_SELECTED);
+    } else if response.hovered() {
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
+    }
+    let color = if selected {
+        theme::SIDEBAR_SELECTED_TEXT
+    } else if muted {
+        theme::SIDEBAR_TEXT.gamma_multiply(0.5)
+    } else if unread {
+        theme::SIDEBAR_TEXT_STRONG
+    } else {
+        theme::SIDEBAR_TEXT
+    };
+    let font = if unread && !selected {
+        theme::black(15.0)
+    } else {
+        theme::regular(15.0)
+    };
+    let icon_center = pos2(row.left() + ITEM_ICON, row.center().y);
+    let background = if selected { theme::SIDEBAR_SELECTED } else { theme::SIDEBAR_TOP };
+    let mut suffix = None;
+    match &conversation.kind {
+        ConvKind::Channel { private } => {
+            let icon = if *private { Icon::Lock } else { Icon::Hash };
+            widgets::paint_icon(ui, icon, icon_center, 15.0, color);
+        }
+        ConvKind::Im { user } => {
+            let found = ws.user(user);
+            let avatar = Rect::from_center_size(icon_center, Vec2::splat(20.0));
+            widgets::paint_avatar(
+                ui,
+                avatar,
+                found.and_then(|u| u.avatar.as_deref()),
+                user,
+                found.map_or("?", |u| u.label()),
+                5.0,
+            );
+            if found.is_none_or(|u| !u.is_app()) {
+                widgets::presence_dot(ui, avatar.right_bottom() - vec2(1.0, 1.0), 3.5, ws.is_active(user), background);
+            }
+            if *user == ws.self_id {
+                suffix = Some("you");
+            }
+        }
+        ConvKind::Mpim => {
+            let others = conversation.members.iter().filter(|m| **m != ws.self_id).count().max(2);
+            let tile = Rect::from_center_size(icon_center, Vec2::splat(20.0));
+            ui.painter()
+                .rect_filled(tile, CornerRadius::same(5), egui::Color32::from_white_alpha(30));
+            ui.painter().text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                others.to_string(),
+                theme::bold(12.0),
+                color,
+            );
+        }
+    }
+    let label_left = row.left() + ITEM_LABEL;
+    let badge_room = if conversation.mentions > 0 { 36.0 } else { 8.0 };
+    let clip = Rect::from_min_max(pos2(label_left, row.top()), pos2(row.right() - badge_room, row.bottom()));
+    let title = ws.title(conversation);
+    let response = widgets::named(response, &title);
+    let galley = ui.painter().layout_no_wrap(title, font, color);
+    let title_width = galley.size().x;
+    ui.painter()
+        .with_clip_rect(clip)
+        .galley(pos2(label_left, row.center().y - galley.size().y / 2.0), galley, color);
+    if let Some(suffix) = suffix {
+        ui.painter().with_clip_rect(clip).text(
+            pos2(label_left + title_width + 6.0, row.center().y),
+            Align2::LEFT_CENTER,
+            suffix,
+            theme::regular(15.0),
+            theme::SIDEBAR_TEXT.gamma_multiply(0.75),
+        );
+    }
+    if conversation.mentions > 0 {
+        widgets::badge(
+            ui,
+            pos2(row.right() - 6.0, row.center().y),
+            conversation.mentions,
+            theme::SIDEBAR_BADGE,
+            theme::SIDEBAR_BADGE_TEXT,
+        );
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}

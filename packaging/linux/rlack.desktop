@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rlack
+Comment=A fast, native Slack client
+Exec=rlack
+Icon=rlack
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=rlack

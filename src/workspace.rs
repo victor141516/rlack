@@ -1,0 +1,2062 @@
+//! One signed-in workspace: its backend, everything Slack told us about
+//! it, and the view state of its window.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use crate::auth::Credentials;
+use crate::backend::{Backend, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload};
+use crate::model::{
+    ActivityItem, ActivityTab, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
+    Profile, SearchHit, Section, ServerDraft, Team, User,
+};
+use crate::richtext::{Block, Inline};
+use crate::ui::view::ViewState;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Booting,
+    Ready,
+    Failed { error: String, auth: bool },
+}
+
+#[derive(Default)]
+pub struct History {
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Thread {
+    /// The parent first, then the replies, oldest first.
+    pub messages: Vec<Message>,
+    pub loading: bool,
+}
+
+/// A message whose files are on their way to Slack.
+pub struct Sending {
+    pub channel: String,
+    /// The composer it came from, which gets the files back on failure.
+    pub key: String,
+    pub text: String,
+    pub files: Vec<StagedFile>,
+    pub sent: u64,
+    pub total: u64,
+    /// Slack's ids for the files once shared; the message that carries
+    /// them replaces our greyed copy.
+    pub file_ids: Vec<String>,
+}
+
+pub struct Typist {
+    pub user: String,
+    pub thread_ts: Option<String>,
+    pub until: f64,
+}
+
+/// What the main pane shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pane {
+    #[default]
+    Conversation,
+    NewMessage,
+    Search,
+    Files,
+    Threads,
+    /// Drafts & sent.
+    Drafts,
+}
+
+/// A place the window has shown, for the history arrows and the search
+/// box's recent places.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    Conversation(String),
+    Threads,
+    Drafts,
+    Files,
+    Search,
+}
+
+/// Where the window has been: the history arrows' stacks and the recent
+/// places, most recent first.
+#[derive(Default)]
+pub struct Places {
+    pub back: Vec<Place>,
+    pub forward: Vec<Place>,
+    pub recent: Vec<Place>,
+    shown: Option<Place>,
+    /// The next place comes from the arrows, not from going somewhere new.
+    travelling: bool,
+}
+
+/// How many places each history stack keeps.
+const PLACES: usize = 50;
+
+/// The channel browser's results, page by page.
+#[derive(Default)]
+pub struct Directory {
+    pub query: String,
+    pub items: Vec<ChannelInfo>,
+    pub page: u32,
+    pub pages: u32,
+    pub loading: bool,
+}
+
+/// A message search and the pages of it loaded so far.
+#[derive(Default)]
+pub struct Results {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub total: u32,
+    pub page: u32,
+    pub pages: u32,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// The Activity view: the tab shown, whether only unread entries, and
+/// what the feed returned for them.
+#[derive(Default)]
+pub struct Activity {
+    pub tab: ActivityTab,
+    pub unread_only: bool,
+    pub items: Vec<ActivityItem>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The messages entries pointed at so far, by `(channel, ts)`, so that
+    /// switching tabs fetches only new ones.
+    messages: HashMap<(String, String), Message>,
+}
+
+/// The Files view's list, page by page.
+#[derive(Default)]
+pub struct FileList {
+    pub query: FileQuery,
+    pub files: Vec<FileInfo>,
+    pub page: u32,
+    pub pages: u32,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Starred files; `None` until `stars.list` answers (or if it can't).
+    pub starred: Option<Vec<FileInfo>>,
+}
+
+/// A channel's member count and its first members.
+pub struct Members {
+    pub count: u32,
+    pub ids: Vec<String>,
+}
+
+/// A thread in the Threads view; its messages live in `Workspace::threads`
+/// like an open thread's, so sending, edits and reactions keep it current.
+pub struct Followed {
+    pub channel: String,
+    pub ts: String,
+    /// Replies unread when the view opened, or since.
+    pub unread: u32,
+}
+
+/// The threads the user follows, newest activity first.
+#[derive(Default)]
+pub struct FollowedThreads {
+    pub items: Vec<Followed>,
+    /// Unread replies across them, for the sidebar's Threads row.
+    pub unread: u32,
+    pub loading: bool,
+    pub loaded: bool,
+}
+
+/// Drafts & sent: what Slack keeps to send later, and what was sent.
+#[derive(Default)]
+pub struct Outbox {
+    /// Drafts and scheduled messages saved on Slack.
+    pub drafts: Vec<ServerDraft>,
+    pub sent: Vec<SearchHit>,
+    pub loading: bool,
+    pub sent_loading: bool,
+}
+
+/// The Create a channel request in flight, or why Slack refused it.
+#[derive(Default)]
+pub struct Creating {
+    pub busy: bool,
+    /// The name asked for, which the error is about.
+    pub name: String,
+    pub error: Option<String>,
+}
+
+pub struct Workspace {
+    pub creds: Credentials,
+    pub backend: Backend,
+    pub status: Status,
+    pub conn: ConnState,
+    was_offline: bool,
+    pub self_id: String,
+    pub team: Team,
+    pub conversations: Vec<Conversation>,
+    pub users: HashMap<String, User>,
+    /// Full profiles fetched for the profile panel.
+    pub profiles: HashMap<String, Profile>,
+    pub bots: HashMap<String, BotIdentity>,
+    pub active: HashSet<String>,
+    pub emoji: HashMap<String, CustomEmoji>,
+    pub sections: Vec<Section>,
+    pub starred: Vec<String>,
+    /// Each conversation's notifications (mutes, mentions only).
+    pub notify: NotifyPrefs,
+    pub emoji_prefs: EmojiPrefs,
+    pub dnd: Dnd,
+    pub places: Places,
+    pub histories: HashMap<String, History>,
+    pub threads: HashMap<(String, String), Thread>,
+    pub current: Option<String>,
+    pub thread: Option<(String, String)>,
+    pub typing: HashMap<String, Vec<Typist>>,
+    pub view: ViewState,
+    pub toast: Option<(String, f64)>,
+    pub pane: Pane,
+    pub directory: Directory,
+    pub results: Results,
+    pub activity: Activity,
+    pub files: FileList,
+    pub creating: Creating,
+    pub followed: FollowedThreads,
+    pub outbox: Outbox,
+    /// Slack drafts opened in a composer: draft key → draft id, deleted
+    /// from Slack once that composer sends.
+    adopted: HashMap<String, String>,
+    /// The recipient search's query and the people Slack found for it.
+    pub people: (String, Vec<String>),
+    members: HashMap<String, Members>,
+    wanted_members: RefCell<HashSet<String>>,
+    requested_members: HashSet<String>,
+    /// A first message for people whose conversation is being opened.
+    pending_message: Option<(Vec<String>, String)>,
+    wanted_users: RefCell<HashSet<String>>,
+    wanted_bots: RefCell<HashSet<String>>,
+    /// Files waiting in each composer (by draft key) for the next message.
+    pub staged: HashMap<String, Vec<StagedFile>>,
+    /// Messages with files being uploaded, by `client_msg_id`.
+    pub uploads: HashMap<String, Sending>,
+    requested_users: HashSet<String>,
+    requested_bots: HashSet<String>,
+    subscribed: HashSet<String>,
+    marked: HashMap<String, String>,
+    /// Your Saved list: `(channel, ts)` → reminder (Unix seconds, 0 for none).
+    pub saved: HashMap<(String, String), i64>,
+    /// The open conversation you marked unread: it stays unread until you
+    /// open a conversation again, as in Slack.
+    held_unread: Option<String>,
+}
+
+impl Workspace {
+    pub fn new(creds: Credentials, ctx: &egui::Context) -> Self {
+        let backend = Backend::start(creds.clone(), ctx.clone());
+        let team = Team {
+            id: creds.team_id.clone(),
+            name: creds.team_name.clone(),
+            domain: creds.domain.clone(),
+            icon: creds.icon.clone(),
+        };
+        Self {
+            creds,
+            backend,
+            status: Status::Booting,
+            conn: ConnState::Connecting,
+            was_offline: false,
+            self_id: String::new(),
+            team,
+            conversations: Vec::new(),
+            users: HashMap::new(),
+            profiles: HashMap::new(),
+            bots: HashMap::new(),
+            active: HashSet::new(),
+            emoji: HashMap::new(),
+            sections: Vec::new(),
+            starred: Vec::new(),
+            notify: NotifyPrefs::default(),
+            emoji_prefs: EmojiPrefs::default(),
+            dnd: Dnd::default(),
+            places: Places::default(),
+            histories: HashMap::new(),
+            threads: HashMap::new(),
+            current: None,
+            thread: None,
+            typing: HashMap::new(),
+            view: ViewState::default(),
+            toast: None,
+            pane: Pane::default(),
+            directory: Directory::default(),
+            results: Results::default(),
+            activity: Activity::default(),
+            files: FileList::default(),
+            creating: Creating::default(),
+            followed: FollowedThreads::default(),
+            outbox: Outbox::default(),
+            adopted: HashMap::new(),
+            people: (String::new(), Vec::new()),
+            members: HashMap::new(),
+            wanted_members: RefCell::default(),
+            requested_members: HashSet::new(),
+            pending_message: None,
+            wanted_users: RefCell::default(),
+            wanted_bots: RefCell::default(),
+            staged: HashMap::new(),
+            uploads: HashMap::new(),
+            requested_users: HashSet::new(),
+            requested_bots: HashSet::new(),
+            subscribed: HashSet::new(),
+            marked: HashMap::new(),
+            saved: HashMap::new(),
+            held_unread: None,
+        }
+    }
+
+    // --- Lookups the views use. They note what is missing, and `tick`
+    // asks the backend for it once.
+
+    pub fn user(&self, id: &str) -> Option<&User> {
+        let user = self.users.get(id);
+        if user.is_none() && !id.is_empty() {
+            self.wanted_users.borrow_mut().insert(id.to_owned());
+        }
+        user
+    }
+
+    pub fn user_label(&self, id: &str) -> String {
+        self.user(id)
+            .map(|user| user.label().to_owned())
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    pub fn conversation(&self, id: &str) -> Option<&Conversation> {
+        self.conversations.iter().find(|c| c.id == id)
+    }
+
+    fn conversation_mut(&mut self, id: &str) -> Option<&mut Conversation> {
+        self.conversations.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn channel_label(&self, id: &str) -> String {
+        match self.conversation(id) {
+            Some(conversation) if conversation.is_channel() => conversation.name.clone(),
+            Some(conversation) => self.title(conversation),
+            None => id.to_owned(),
+        }
+    }
+
+    /// The name the sidebar and header show.
+    pub fn title(&self, conversation: &Conversation) -> String {
+        match &conversation.kind {
+            ConvKind::Channel { .. } => conversation.name.clone(),
+            ConvKind::Im { user } => self.user_label(user),
+            ConvKind::Mpim => {
+                let names: Vec<String> = if conversation.members.is_empty() {
+                    // `mpdm-alice--bob--carol-1`: usernames.
+                    conversation
+                        .name
+                        .trim_start_matches("mpdm-")
+                        .rsplit_once('-')
+                        .map(|(names, _)| names)
+                        .unwrap_or(&conversation.name)
+                        .split("--")
+                        .filter(|name| {
+                            self.users
+                                .get(&self.self_id)
+                                .is_none_or(|me| me.name != *name)
+                        })
+                        .map(|name| {
+                            self.users
+                                .values()
+                                .find(|user| user.name == name)
+                                .map(|user| user.label().to_owned())
+                                .unwrap_or_else(|| name.to_owned())
+                        })
+                        .collect()
+                } else {
+                    conversation
+                        .members
+                        .iter()
+                        .filter(|member| **member != self.self_id)
+                        .map(|member| self.user_label(member))
+                        .collect()
+                };
+                names.join(", ")
+            }
+        }
+    }
+
+    /// A channel's member count and first members.
+    pub fn members(&self, channel: &str) -> Option<&Members> {
+        let members = self.members.get(channel);
+        if members.is_none() && !channel.is_empty() {
+            self.wanted_members.borrow_mut().insert(channel.to_owned());
+        }
+        members
+    }
+
+    /// The DM or group DM with exactly `users` (and us).
+    pub fn conversation_with(&self, users: &[String]) -> Option<&Conversation> {
+        let mut wanted: Vec<&str> = users.iter().map(String::as_str).filter(|u| *u != self.self_id).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        self.conversations.iter().find(|c| match &c.kind {
+            ConvKind::Im { user } => match wanted.as_slice() {
+                [] => *user == self.self_id,
+                [only] => user == only,
+                _ => false,
+            },
+            ConvKind::Mpim if wanted.len() > 1 => {
+                let mut members: Vec<&str> =
+                    c.members.iter().map(String::as_str).filter(|m| *m != self.self_id).collect();
+                members.sort_unstable();
+                members == wanted
+            }
+            _ => false,
+        })
+    }
+
+    pub fn bot(&self, id: &str) -> Option<&BotIdentity> {
+        let bot = self.bots.get(id);
+        if bot.is_none() && !id.is_empty() {
+            self.wanted_bots.borrow_mut().insert(id.to_owned());
+        }
+        bot
+    }
+
+    /// Who wrote `message` and their picture.
+    pub fn author(&self, message: &Message) -> (String, Option<String>, bool) {
+        if let Some(bot) = &message.bot
+            && (message.user.is_none() || message.subtype.as_deref() == Some("bot_message"))
+        {
+            return (bot.name.clone(), bot.icon.clone(), true);
+        }
+        if let Some(user) = message.user.as_deref() {
+            return match self.user(user) {
+                Some(found) => (found.label().to_owned(), found.avatar.clone(), found.is_bot),
+                None => (message.bot.as_ref().map(|bot| bot.name.clone()).unwrap_or_default(), None, false),
+            };
+        }
+        if let Some(bot_id) = message.bot_id.as_deref()
+            && let Some(bot) = self.bot(bot_id)
+        {
+            return (bot.name.clone(), bot.icon.clone(), true);
+        }
+        (String::from("Unknown"), None, true)
+    }
+
+    pub fn custom_emoji_url(&self, name: &str) -> Option<&str> {
+        match self.emoji.get(name)? {
+            CustomEmoji::Url(url) => Some(url),
+            CustomEmoji::Unicode(_) => None,
+        }
+    }
+
+    /// An emoji by name as text (standard or an alias of one).
+    pub fn emoji_text(&self, name: &str) -> Option<String> {
+        crate::richtext::emoji_by_name(name, None).or_else(|| match self.emoji.get(name)? {
+            CustomEmoji::Unicode(text) => Some(text.clone()),
+            CustomEmoji::Url(_) => None,
+        })
+    }
+
+    pub fn is_active(&self, user: &str) -> bool {
+        self.active.contains(user) || self.users.get(user).is_some_and(|u| u.always_active)
+    }
+
+    pub fn typists(&self, channel: &str, thread_ts: Option<&str>, now: f64) -> Vec<String> {
+        self.typing
+            .get(channel)
+            .map(|typists| {
+                typists
+                    .iter()
+                    .filter(|t| t.until > now && t.thread_ts.as_deref() == thread_ts && t.user != self.self_id)
+                    .map(|t| self.user_label(&t.user))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn mentions_me(&self, message: &Message) -> bool {
+        fn walk(inlines: &[Inline], me: &str) -> bool {
+            inlines.iter().any(|inline| match inline {
+                Inline::User { id } => id == me,
+                Inline::Broadcast(_) => true,
+                _ => false,
+            })
+        }
+        message.blocks.iter().any(|block| match block {
+            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
+                walk(inlines, &self.self_id)
+            }
+            Block::List { items, .. } => items.iter().any(|item| walk(item, &self.self_id)),
+            _ => false,
+        })
+    }
+
+    // --- Actions
+
+    pub fn open(&mut self, channel: &str) {
+        self.held_unread = None;
+        self.current = Some(channel.to_owned());
+        self.pane = Pane::Conversation;
+        if let Some(conversation) = self.conversation_mut(channel)
+            && conversation.is_dm()
+        {
+            conversation.is_open = true;
+        }
+        let history = self.histories.entry(channel.to_owned()).or_default();
+        if !history.loaded && !history.loading {
+            history.loading = true;
+            self.backend.send(Command::LoadHistory {
+                channel: channel.to_owned(),
+                before: None,
+            });
+        }
+        if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
+            self.thread = None;
+        }
+    }
+
+    /// The place the main pane shows (the New message pane is not one).
+    pub fn place(&self) -> Option<Place> {
+        match self.pane {
+            Pane::Conversation => self.current.clone().map(Place::Conversation),
+            Pane::Threads => Some(Place::Threads),
+            Pane::Drafts => Some(Place::Drafts),
+            Pane::Files => Some(Place::Files),
+            Pane::Search => Some(Place::Search),
+            Pane::NewMessage => None,
+        }
+    }
+
+    /// Notes where the window is, once per frame after the actions ran: a
+    /// new place goes on the back stack and the recent places.
+    pub fn track_place(&mut self) {
+        let Some(place) = self.place() else { return };
+        if self.places.shown.as_ref() == Some(&place) {
+            return;
+        }
+        if let Some(previous) = self.places.shown.replace(place.clone())
+            && !self.places.travelling
+        {
+            self.places.back.push(previous);
+            if self.places.back.len() > PLACES {
+                self.places.back.remove(0);
+            }
+            self.places.forward.clear();
+        }
+        self.places.travelling = false;
+        self.places.recent.retain(|known| *known != place);
+        self.places.recent.insert(0, place);
+        self.places.recent.truncate(PLACES);
+    }
+
+    /// The place before this one, to go to; this one becomes forward.
+    pub fn go_back(&mut self) -> Option<Place> {
+        let place = self.places.back.pop()?;
+        if let Some(shown) = self.places.shown.clone() {
+            self.places.forward.push(shown);
+        }
+        self.places.travelling = true;
+        Some(place)
+    }
+
+    /// The place gone back from, to go to again.
+    pub fn go_forward(&mut self) -> Option<Place> {
+        let place = self.places.forward.pop()?;
+        if let Some(shown) = self.places.shown.clone() {
+            self.places.back.push(shown);
+        }
+        self.places.travelling = true;
+        Some(place)
+    }
+
+    pub fn load_older(&mut self, channel: &str) {
+        let Some(history) = self.histories.get_mut(channel) else { return };
+        if history.loading || !history.has_more {
+            return;
+        }
+        let Some(oldest) = history.messages.first().map(|m| m.ts.clone()) else { return };
+        history.loading = true;
+        self.backend.send(Command::LoadHistory {
+            channel: channel.to_owned(),
+            before: Some(oldest),
+        });
+    }
+
+    pub fn open_thread(&mut self, channel: &str, ts: &str) {
+        let key = (channel.to_owned(), ts.to_owned());
+        let thread = self.threads.entry(key.clone()).or_default();
+        if thread.messages.is_empty()
+            && let Some(parent) = self
+                .histories
+                .get(channel)
+                .and_then(|h| h.messages.iter().find(|m| m.ts == ts))
+        {
+            thread.messages.push(parent.clone());
+        }
+        thread.loading = true;
+        self.backend.send(Command::LoadReplies {
+            channel: channel.to_owned(),
+            thread_ts: ts.to_owned(),
+        });
+        // The thread takes the right-hand slot from a profile.
+        self.view.profile = None;
+        self.thread = Some(key);
+    }
+
+    /// Sends `text`, showing it at once (greyed until Slack confirms).
+    pub fn send(&mut self, channel: &str, thread_ts: Option<String>, text: &str, broadcast: bool, mentions: &[(String, String)]) {
+        let emoji = &self.emoji;
+        let is_custom = |name: &str| emoji.contains_key(name);
+        let blocks = crate::richtext::to_blocks(text, mentions, &is_custom);
+        let client_msg_id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Utc::now();
+        let ts = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
+        let mut local = Message::from_json(&serde_json::json!({
+            "ts": ts,
+            "user": self.self_id,
+            "text": text,
+            "blocks": blocks,
+            "client_msg_id": client_msg_id,
+            "thread_ts": thread_ts,
+        }))
+        .expect("local message");
+        local.pending = true;
+        self.place_local(channel, thread_ts.as_deref(), broadcast, local);
+        self.backend.send(Command::Send {
+            channel: channel.to_owned(),
+            thread_ts,
+            broadcast,
+            blocks,
+            client_msg_id,
+        });
+    }
+
+    /// A composer's send: the text alone, or with the files staged in that
+    /// composer, uploaded and then shared in one message (which Slack can't
+    /// also send to the channel from a thread, so `broadcast` is text-only).
+    pub fn submit(&mut self, channel: &str, thread_ts: Option<String>, text: &str, broadcast: bool, mentions: &[(String, String)]) {
+        let key = match &thread_ts {
+            Some(ts) => format!("{channel}/{ts}"),
+            None => channel.to_owned(),
+        };
+        if let Some(id) = self.adopted.remove(&key) {
+            self.outbox.drafts.retain(|draft| draft.id != id);
+            self.backend.send(Command::DeleteDraft(id));
+        }
+        let Some(files) = self.staged.remove(&key).filter(|files| !files.is_empty()) else {
+            self.send(channel, thread_ts, text, broadcast, mentions);
+            return;
+        };
+        let emoji = &self.emoji;
+        let is_custom = |name: &str| emoji.contains_key(name);
+        let blocks = (!text.is_empty()).then(|| crate::richtext::to_blocks(text, mentions, &is_custom));
+        let client_msg_id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Utc::now();
+        let ts = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
+        let local_files: Vec<serde_json::Value> = files.iter().map(local_file).collect();
+        let mut local = Message::from_json(&serde_json::json!({
+            "ts": ts,
+            "user": self.self_id,
+            "text": text,
+            "blocks": blocks,
+            "files": local_files,
+            "client_msg_id": client_msg_id,
+            "thread_ts": thread_ts,
+        }))
+        .expect("local message");
+        local.pending = true;
+        self.place_local(channel, thread_ts.as_deref(), false, local);
+        self.uploads.insert(
+            client_msg_id.clone(),
+            Sending {
+                channel: channel.to_owned(),
+                key,
+                text: text.to_owned(),
+                files: files.clone(),
+                sent: 0,
+                total: files.iter().map(|file| file.bytes.len() as u64).sum(),
+                file_ids: Vec::new(),
+            },
+        );
+        self.backend.send(Command::Upload(Upload {
+            channel: channel.to_owned(),
+            thread_ts,
+            blocks,
+            files,
+            client_msg_id,
+        }));
+    }
+
+    /// Shows our greyed copy of a message being sent where it will land.
+    fn place_local(&mut self, channel: &str, thread_ts: Option<&str>, broadcast: bool, local: Message) {
+        if let Some(thread_ts) = thread_ts {
+            if let Some(thread) = self.threads.get_mut(&(channel.to_owned(), thread_ts.to_owned())) {
+                thread.messages.push(local.clone());
+            }
+            if broadcast && let Some(history) = self.histories.get_mut(channel) {
+                history.messages.push(local);
+            }
+        } else if let Some(history) = self.histories.get_mut(channel) {
+            history.messages.push(local);
+        }
+    }
+
+    /// Takes a file back out of a composer.
+    pub fn unstage(&mut self, key: &str, id: &str, ctx: &egui::Context) {
+        if let Some(files) = self.staged.get_mut(key) {
+            files.retain(|file| {
+                let keep = file.id != id;
+                if !keep && file.image.is_some() {
+                    ctx.forget_image(&file.preview_uri());
+                }
+                keep
+            });
+        }
+    }
+
+    /// Drops our greyed copies of uploads whose message Slack delivered.
+    fn finish_uploads(&mut self, ctx: &egui::Context) {
+        let done: Vec<String> = self
+            .uploads
+            .iter()
+            .filter(|(_, sending)| {
+                !sending.file_ids.is_empty() && self.delivered(&sending.channel, &sending.file_ids)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in done {
+            if let Some(sending) = self.uploads.remove(&id) {
+                self.remove_local(&sending.channel, &id);
+                forget_previews(&sending.files, ctx);
+            }
+        }
+    }
+
+    /// Whether a confirmed message in `channel` carries any of `file_ids`.
+    fn delivered(&self, channel: &str, file_ids: &[String]) -> bool {
+        let carries = |messages: &[Message]| {
+            messages
+                .iter()
+                .any(|m| !m.pending && m.files.iter().any(|file| file_ids.contains(&file.id)))
+        };
+        self.histories.get(channel).is_some_and(|h| carries(&h.messages))
+            || self
+                .threads
+                .iter()
+                .any(|((thread_channel, _), thread)| thread_channel == channel && carries(&thread.messages))
+    }
+
+    fn remove_local(&mut self, channel: &str, client_msg_id: &str) {
+        let mine = |m: &Message| m.pending && m.client_msg_id.as_deref() == Some(client_msg_id);
+        if let Some(history) = self.histories.get_mut(channel) {
+            history.messages.retain(|m| !mine(m));
+        }
+        for ((thread_channel, _), thread) in &mut self.threads {
+            if thread_channel == channel {
+                thread.messages.retain(|m| !mine(m));
+            }
+        }
+    }
+
+    /// Sends a message that failed again, in its place.
+    pub fn resend(&mut self, channel: &str, ts: &str) {
+        let mut found: Option<Message> = None;
+        if let Some(history) = self.histories.get_mut(channel)
+            && let Some(index) = history.messages.iter().position(|m| m.ts == ts && m.failed)
+        {
+            found = Some(history.messages.remove(index));
+        }
+        for ((thread_channel, _), thread) in &mut self.threads {
+            if thread_channel == channel
+                && let Some(index) = thread.messages.iter().position(|m| m.ts == ts && m.failed)
+            {
+                found = Some(thread.messages.remove(index));
+            }
+        }
+        if let Some(message) = found {
+            let broadcast = message.subtype.as_deref() == Some("thread_broadcast");
+            self.send(channel, message.thread_ts.clone(), &message.text, broadcast, &[]);
+        }
+    }
+
+    pub fn edit(&mut self, channel: &str, ts: &str, text: &str) {
+        let emoji = &self.emoji;
+        let is_custom = |name: &str| emoji.contains_key(name);
+        let blocks = crate::richtext::to_blocks(text, &[], &is_custom);
+        self.backend.send(Command::Edit {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            blocks,
+        });
+    }
+
+    pub fn delete(&mut self, channel: &str, ts: &str) {
+        self.backend.send(Command::Delete {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+        });
+    }
+
+    /// Adds our reaction, or takes it back when it is already there.
+    pub fn toggle_reaction(&mut self, channel: &str, ts: &str, name: &str) {
+        let me = self.self_id.clone();
+        let mut add = true;
+        self.for_message(channel, ts, |message| {
+            if let Some(reaction) = message.reactions.iter().find(|r| r.name == name) {
+                add = !reaction.users.contains(&me);
+            }
+        });
+        self.apply_reaction(channel, ts, name, &me, add);
+        self.backend.send(Command::React {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            name: name.to_owned(),
+            add,
+        });
+    }
+
+    pub fn typing(&self, channel: &str, thread_ts: Option<String>) {
+        self.backend.send(Command::Typing {
+            channel: channel.to_owned(),
+            thread_ts,
+        });
+    }
+
+    /// Opens the conversation with `users` (one person, or several for a
+    /// group DM), creating it when there is none, and sends `text` there
+    /// when given.
+    pub fn message_people(&mut self, users: &[String], text: Option<String>) {
+        match self.conversation_with(users).map(|c| c.id.clone()) {
+            Some(channel) => {
+                self.open(&channel);
+                if let Some(text) = text {
+                    self.send(&channel, None, &text, false, &[]);
+                }
+                self.view.focus = Some(channel);
+            }
+            None => {
+                self.pending_message = text.map(|text| (users.to_vec(), text));
+                self.backend.send(Command::OpenDm(users.to_vec()));
+            }
+        }
+    }
+
+    /// Starts the channel browser over for `query`.
+    pub fn browse_channels(&mut self, query: &str) {
+        // The previous results stay up until the new ones arrive.
+        self.directory.query = query.to_owned();
+        self.directory.loading = true;
+        self.backend.send(Command::BrowseChannels {
+            query: query.to_owned(),
+            page: 1,
+        });
+    }
+
+    pub fn more_channels(&mut self) {
+        let directory = &mut self.directory;
+        if directory.loading || directory.page >= directory.pages {
+            return;
+        }
+        directory.loading = true;
+        self.backend.send(Command::BrowseChannels {
+            query: directory.query.clone(),
+            page: directory.page + 1,
+        });
+    }
+
+    /// The emoji picker's skin tone, kept on Slack.
+    pub fn set_skin_tone(&mut self, tone: Option<u8>) {
+        self.emoji_prefs.skin_tone = tone;
+        self.backend.send(Command::SetSkinTone(tone));
+    }
+
+    /// Stars or unstars a conversation; the sidebar's Starred section
+    /// follows at once.
+    pub fn toggle_star(&mut self, channel: &str) {
+        let on = !self.starred.iter().any(|id| id == channel);
+        if on {
+            self.starred.push(channel.to_owned());
+        } else {
+            self.starred.retain(|id| id != channel);
+        }
+        self.backend.send(Command::Star {
+            channel: channel.to_owned(),
+            on,
+        });
+    }
+
+    /// Chooses what `channel` notifies about; shown at once.
+    pub fn set_notify(&mut self, channel: &str, notify: Notify) {
+        self.notify.set(channel, notify);
+        self.backend.send(Command::SetNotify {
+            channel: channel.to_owned(),
+            notify,
+        });
+    }
+
+    pub fn set_membership(&mut self, channel: &str, join: bool) {
+        let channel = channel.to_owned();
+        self.backend.send(if join { Command::Join(channel) } else { Command::Leave(channel) });
+    }
+
+    pub fn create_channel(&mut self, name: &str, private: bool, description: &str) {
+        self.creating = Creating {
+            busy: true,
+            name: name.to_owned(),
+            error: None,
+        };
+        self.backend.send(Command::CreateChannel {
+            name: name.to_owned(),
+            private,
+            description: description.trim().to_owned(),
+        });
+    }
+
+    /// Asks Slack for the people matching `query` (the New message field).
+    pub fn search_people(&mut self, query: &str) {
+        if self.people.0 == query {
+            return;
+        }
+        self.people.0 = query.to_owned();
+        if !query.is_empty() {
+            self.backend.send(Command::SearchPeople(query.to_owned()));
+        }
+    }
+
+    /// Searches messages for `query` and shows the results.
+    pub fn search_messages(&mut self, query: &str) {
+        self.pane = Pane::Search;
+        self.results = Results {
+            query: query.to_owned(),
+            loading: true,
+            ..Results::default()
+        };
+        self.backend.send(Command::SearchMessages {
+            query: query.to_owned(),
+            page: 1,
+        });
+    }
+
+    /// Shows the Files view, listing afresh what it last listed.
+    pub fn open_files(&mut self) {
+        self.list_files(self.files.query.clone());
+        self.backend.send(Command::StarredFiles);
+    }
+
+    /// Lists the files `query` asks for in the Files view.
+    pub fn list_files(&mut self, query: FileQuery) {
+        self.pane = Pane::Files;
+        // The previous files stay up until the new ones arrive.
+        let files = &mut self.files;
+        files.query = query.clone();
+        files.loading = true;
+        files.error = None;
+        self.backend.send(Command::ListFiles {
+            query,
+            page: 1,
+            me: self.self_id.clone(),
+        });
+    }
+
+    pub fn more_files(&mut self) {
+        let files = &mut self.files;
+        if files.loading || files.page >= files.pages {
+            return;
+        }
+        files.loading = true;
+        self.backend.send(Command::ListFiles {
+            query: files.query.clone(),
+            page: files.page + 1,
+            me: self.self_id.clone(),
+        });
+    }
+
+    pub fn more_results(&mut self) {
+        let results = &mut self.results;
+        if results.loading || results.page >= results.pages {
+            return;
+        }
+        results.loading = true;
+        self.backend.send(Command::SearchMessages {
+            query: results.query.clone(),
+            page: results.page + 1,
+        });
+    }
+
+    /// Shows the threads the user follows, fetched afresh.
+    pub fn show_threads(&mut self) {
+        self.pane = Pane::Threads;
+        self.thread = None;
+        self.followed.loading = true;
+        self.backend.send(Command::LoadThreads);
+    }
+
+    /// Marks every followed thread read, as looking at the Threads view
+    /// does; their unread marks stay until the view is opened again.
+    fn read_followed(&mut self) {
+        self.followed.unread = 0;
+        for item in self.followed.items.iter().filter(|item| item.unread > 0) {
+            let Some(latest) = self
+                .threads
+                .get(&(item.channel.clone(), item.ts.clone()))
+                .and_then(|thread| thread.messages.iter().rev().find(|m| !m.pending))
+            else {
+                continue;
+            };
+            self.backend.send(Command::MarkThread {
+                channel: item.channel.clone(),
+                thread_ts: item.ts.clone(),
+                ts: latest.ts.clone(),
+            });
+        }
+    }
+
+    /// Shows Drafts & sent, fetched afresh.
+    pub fn show_drafts(&mut self) {
+        self.pane = Pane::Drafts;
+        self.outbox.loading = true;
+        self.outbox.sent_loading = true;
+        self.backend.send(Command::LoadDrafts);
+        self.backend.send(Command::LoadSent { user: self.self_id.clone() });
+    }
+
+    /// Opens the conversation (and thread) a draft is for; a Slack draft's
+    /// `(id, text)` moves into that composer unless it holds text already.
+    pub fn open_draft(&mut self, channel: &str, thread_ts: Option<&str>, saved: Option<(String, String)>) {
+        let key = match thread_ts {
+            Some(ts) => format!("{channel}/{ts}"),
+            None => channel.to_owned(),
+        };
+        if let Some((id, text)) = saved
+            && self.outbox.drafts.iter().any(|draft| draft.id == id)
+        {
+            self.adopted.insert(key.clone(), id);
+            let composer = self.view.draft(&key);
+            if composer.text.trim().is_empty() {
+                composer.text = text;
+            }
+        }
+        if let Some(ts) = thread_ts {
+            self.open_thread(channel, ts);
+        }
+        self.view.focus = Some(key);
+    }
+
+    /// Deletes a Slack draft or scheduled message.
+    pub fn delete_draft(&mut self, id: &str) {
+        self.outbox.drafts.retain(|draft| draft.id != id);
+        self.adopted.retain(|_, adopted| adopted != id);
+        self.backend.send(Command::DeleteDraft(id.to_owned()));
+    }
+
+    /// Loads the Activity feed's `tab`, only unread entries if `unread_only`.
+    pub fn load_activity(&mut self, tab: ActivityTab, unread_only: bool) {
+        let activity = &mut self.activity;
+        if activity.tab != tab || activity.unread_only != unread_only {
+            activity.items.clear();
+        }
+        activity.tab = tab;
+        activity.unread_only = unread_only;
+        activity.loading = true;
+        activity.error = None;
+        let known = activity.messages.keys().cloned().collect();
+        self.backend.send(Command::LoadActivity { tab, unread_only, known });
+    }
+
+    /// Opens an Activity entry's conversation (and thread) at its message,
+    /// marking it read.
+    pub fn open_activity(&mut self, key: &str) -> Option<(String, String, Option<String>)> {
+        let item = self.activity.items.iter_mut().find(|item| item.key == key)?;
+        if item.unread {
+            item.unread = false;
+            self.backend.send(Command::MarkActivityRead {
+                key: item.key.clone(),
+                kind: item.kind.clone(),
+                feed_ts: item.feed_ts.clone(),
+            });
+        }
+        Some((item.channel.clone(), item.ts.clone(), item.reply_thread().map(str::to_owned)))
+    }
+
+    /// Fetches a person's full profile for their card.
+    pub fn refresh_profile(&self, user: &str) {
+        self.backend.send(Command::FetchProfile(user.to_owned()));
+    }
+
+    /// Sets your status (`emoji` as `:name:`) until `expiration` (Unix
+    /// seconds, 0 for never); empty text and emoji clear it.
+    pub fn set_status(&self, text: &str, emoji: &str, expiration: i64) {
+        self.backend.send(Command::SetStatus {
+            me: self.self_id.clone(),
+            text: text.to_owned(),
+            emoji: emoji.to_owned(),
+            expiration,
+        });
+    }
+
+    /// The message's reminder (0 for none) when it is in your Saved list.
+    pub fn saved_due(&self, channel: &str, ts: &str) -> Option<i64> {
+        self.saved.get(&(channel.to_owned(), ts.to_owned())).copied()
+    }
+
+    /// Adds a message to your Saved list or takes it out; shown at once.
+    pub fn set_saved(&mut self, channel: &str, ts: &str, on: bool) {
+        let key = (channel.to_owned(), ts.to_owned());
+        if on {
+            self.saved.entry(key).or_insert(0);
+        } else {
+            self.saved.remove(&key);
+        }
+        self.for_message(channel, ts, Message::touch);
+        self.backend.send(Command::Save {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            on,
+        });
+    }
+
+    /// Saves a message with a reminder at `due` (Unix seconds).
+    pub fn remind(&mut self, channel: &str, ts: &str, due: i64) {
+        self.saved.insert((channel.to_owned(), ts.to_owned()), due);
+        self.for_message(channel, ts, Message::touch);
+        self.backend.send(Command::Remind {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            due,
+        });
+    }
+
+    /// Marks `channel` read up to just before `ts`, so that message and
+    /// the ones after it are unread again, with the "New" line above it.
+    pub fn mark_unread(&mut self, channel: &str, ts: &str) {
+        let before = crate::model::ts_before(ts);
+        if let Some(conversation) = self.conversation_mut(channel) {
+            conversation.last_read = before.clone();
+            conversation.has_unreads = true;
+        }
+        self.view.unread_from.insert(channel.to_owned(), before.clone());
+        self.marked.insert(channel.to_owned(), before.clone());
+        if self.current.as_deref() == Some(channel) {
+            self.held_unread = Some(channel.to_owned());
+        }
+        self.backend.send(Command::Mark {
+            channel: channel.to_owned(),
+            ts: before,
+        });
+    }
+
+    /// Whether you are notified of the replies to the thread at
+    /// `thread_ts`, as its parent says.
+    pub fn thread_subscribed(&self, channel: &str, thread_ts: &str) -> bool {
+        let thread = self.threads.get(&(channel.to_owned(), thread_ts.to_owned()));
+        thread
+            .and_then(|thread| thread.messages.iter().find(|m| m.ts == thread_ts))
+            .or_else(|| self.histories.get(channel)?.messages.iter().find(|m| m.ts == thread_ts))
+            .and_then(|parent| parent.subscribed)
+            .unwrap_or(false)
+    }
+
+    /// Turns notifications for a thread's replies on or off; shown at once.
+    pub fn set_thread_subscription(&mut self, channel: &str, thread_ts: &str, on: bool) {
+        self.for_message(channel, thread_ts, |parent| parent.subscribed = Some(on));
+        self.backend.send(Command::SubscribeThread {
+            channel: channel.to_owned(),
+            thread_ts: thread_ts.to_owned(),
+            on,
+        });
+    }
+
+    /// Forwards a message; the Forward dialog waits for Slack's answer.
+    pub fn forward(&mut self, channel: &str, ts: &str, to: Recipient, text: &str) {
+        // A person's DM, when it is open already, is the conversation.
+        let to = match to {
+            Recipient::Person(user) => match self.conversation_with(std::slice::from_ref(&user)) {
+                Some(conversation) => Recipient::Conversation(conversation.id.clone()),
+                None => Recipient::Person(user),
+            },
+            to => to,
+        };
+        self.backend.send(Command::Forward {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+            to,
+            text: text.trim().to_owned(),
+        });
+    }
+
+    /// Fetches a channel's members again (its details were opened).
+    pub fn refresh_members(&mut self, channel: &str) {
+        self.requested_members.insert(channel.to_owned());
+        self.backend.send(Command::FetchMembers(channel.to_owned()));
+    }
+
+    fn for_message(&mut self, channel: &str, ts: &str, mut f: impl FnMut(&mut Message)) {
+        if let Some(history) = self.histories.get_mut(channel)
+            && let Some(message) = history.messages.iter_mut().find(|m| m.ts == ts)
+        {
+            f(message);
+        }
+        for ((thread_channel, _), thread) in &mut self.threads {
+            if thread_channel == channel
+                && let Some(message) = thread.messages.iter_mut().find(|m| m.ts == ts)
+            {
+                f(message);
+            }
+        }
+    }
+
+    fn apply_reaction(&mut self, channel: &str, ts: &str, name: &str, user: &str, added: bool) {
+        self.for_message(channel, ts, |message| {
+            match message.reactions.iter().position(|r| r.name == name) {
+                Some(index) => {
+                    let reaction = &mut message.reactions[index];
+                    let has = reaction.users.iter().any(|u| u == user);
+                    if added && !has {
+                        reaction.users.push(user.to_owned());
+                        reaction.count += 1;
+                    } else if !added && has {
+                        reaction.users.retain(|u| u != user);
+                        reaction.count = reaction.count.saturating_sub(1);
+                        if reaction.count == 0 {
+                            message.reactions.remove(index);
+                        }
+                    }
+                }
+                None if added => message.reactions.push(crate::model::Reaction {
+                    name: name.to_owned(),
+                    count: 1,
+                    users: vec![user.to_owned()],
+                }),
+                None => {}
+            }
+            message.touch();
+        });
+    }
+
+    // --- Events
+
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let events: Vec<Event> = self.backend.poll().collect();
+        let changed = !events.is_empty();
+        for event in events {
+            self.apply(event, ctx);
+        }
+        changed
+    }
+
+    fn apply(&mut self, event: Event, ctx: &egui::Context) {
+        match event {
+            Event::Booted(boot) => {
+                let boot = *boot;
+                self.self_id = boot.self_id;
+                self.team = boot.team;
+                self.conversations = boot.conversations;
+                for user in boot.users {
+                    self.users.insert(user.id.clone(), user);
+                }
+                for count in boot.counts {
+                    if let Some(conversation) = self.conversation_mut(&count.id) {
+                        conversation.last_read = count.last_read;
+                        conversation.latest = count.latest;
+                        conversation.has_unreads = count.has_unreads;
+                        conversation.mentions = count.mentions;
+                    }
+                }
+                self.sections = boot.sections;
+                self.starred = boot.starred;
+                self.followed.loading = true;
+                self.backend.send(Command::LoadThreads);
+                self.backend.send(Command::LoadSaved);
+                self.notify = boot.notify;
+                self.status = Status::Ready;
+                // Keep the saved credentials in step with the workspace.
+                let mut creds = self.creds.clone();
+                creds.team_id = self.team.id.clone();
+                creds.team_name = self.team.name.clone();
+                creds.domain = self.team.domain.clone();
+                creds.user_id = Some(self.self_id.clone());
+                creds.icon = self.team.icon.clone();
+                if creds != self.creds {
+                    self.creds = creds;
+                    if let Err(error) = crate::auth::upsert(std::slice::from_ref(&self.creds)) {
+                        log::warn!("saving workspace: {error:#}");
+                    }
+                }
+                if self.current.is_none() {
+                    let first = self
+                        .conversations
+                        .iter()
+                        .find(|c| c.is_general)
+                        .or_else(|| self.conversations.iter().find(|c| c.is_channel() && c.is_member))
+                        .map(|c| c.id.clone());
+                    if let Some(first) = first {
+                        self.open(&first);
+                    }
+                }
+            }
+            Event::BootFailed { error, auth } => self.status = Status::Failed { error, auth },
+            Event::Emoji(map) => self.emoji = map,
+            Event::EmojiPrefs(prefs) => self.emoji_prefs = prefs,
+            Event::History {
+                channel,
+                messages,
+                has_more,
+                older,
+            } => {
+                let history = self.histories.entry(channel.clone()).or_default();
+                history.loading = false;
+                history.error = None;
+                if older {
+                    let mut merged = messages;
+                    merged.retain(|m| !m.is_reply() || m.subtype.as_deref() == Some("thread_broadcast"));
+                    merged.extend(std::mem::take(&mut history.messages));
+                    history.messages = merged;
+                    history.has_more = has_more;
+                    self.view.prepended.insert(channel.clone());
+                } else {
+                    if !history.loaded {
+                        history.has_more = has_more;
+                    }
+                    history.loaded = true;
+                    for message in messages {
+                        match history.messages.iter().position(|m| m.ts == message.ts) {
+                            Some(index) => history.messages[index].replace_with(message),
+                            None => history.messages.push(message),
+                        }
+                    }
+                    history.messages.sort_by(|a, b| a.time().total_cmp(&b.time()));
+                }
+                self.note_people(&channel);
+            }
+            Event::HistoryFailed { channel, error } => {
+                let history = self.histories.entry(channel).or_default();
+                history.loading = false;
+                history.error = Some(error);
+            }
+            Event::Replies {
+                channel,
+                thread_ts,
+                messages,
+            } => {
+                let thread = self.threads.entry((channel.clone(), thread_ts.clone())).or_default();
+                thread.loading = false;
+                let pending: Vec<Message> = thread.messages.drain(..).filter(|m| m.pending).collect();
+                thread.messages = messages;
+                for message in pending {
+                    if !thread.messages.iter().any(|m| m.client_msg_id == message.client_msg_id) {
+                        thread.messages.push(message);
+                    }
+                }
+                let ids: Vec<String> = thread
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.user.clone())
+                    .collect();
+                for id in ids {
+                    self.user(&id);
+                }
+            }
+            Event::Users(users) => {
+                for user in users {
+                    self.users.insert(user.id.clone(), user);
+                }
+            }
+            Event::Profile { user, profile } => {
+                self.profiles.insert(user, profile);
+            }
+            Event::Bots(bots) => {
+                for (id, bot) in bots {
+                    self.bots.insert(id, bot);
+                }
+            }
+            Event::Conversation(conversation) => {
+                match self.conversation_mut(&conversation.id) {
+                    Some(existing) => {
+                        existing.name = conversation.name;
+                        existing.topic = conversation.topic;
+                        existing.purpose = conversation.purpose;
+                    }
+                    None => self.conversations.push(conversation),
+                }
+            }
+            Event::Opened(conversation) => {
+                let id = conversation.id.clone();
+                match self.conversation_mut(&id) {
+                    Some(existing) => existing.is_open = true,
+                    None => self.conversations.push(conversation),
+                }
+                self.open(&id);
+                if let Some((users, text)) = self.pending_message.take() {
+                    if self.conversation_with(&users).is_some_and(|c| c.id == id) {
+                        self.send(&id, None, &text, false, &[]);
+                    } else {
+                        self.pending_message = Some((users, text));
+                    }
+                }
+                self.view.focus = Some(id);
+            }
+            Event::Created(conversation) => {
+                let id = conversation.id.clone();
+                if self.conversation(&id).is_none() {
+                    self.conversations.push(conversation);
+                }
+                self.creating = Creating::default();
+                self.view.modal = None;
+                self.open(&id);
+                self.view.focus = Some(id);
+            }
+            Event::CreateFailed(error) => {
+                self.creating.busy = false;
+                self.creating.error = Some(error);
+            }
+            Event::Channels {
+                query,
+                page,
+                pages,
+                items,
+            } => {
+                let directory = &mut self.directory;
+                if query == directory.query {
+                    if page <= 1 {
+                        directory.items = items;
+                    } else {
+                        directory.items.extend(items);
+                    }
+                    directory.page = page;
+                    directory.pages = pages;
+                    directory.loading = false;
+                }
+            }
+            Event::People { query, users } => {
+                if query == self.people.0 {
+                    self.people.1 = users.iter().map(|user| user.id.clone()).collect();
+                }
+                for user in users {
+                    self.users.insert(user.id.clone(), user);
+                }
+            }
+            Event::SearchResults {
+                query,
+                page,
+                pages,
+                total,
+                hits,
+            } => {
+                let results = &mut self.results;
+                if query == results.query {
+                    for hit in &hits {
+                        if let Some(user) = hit.message.user.as_deref() {
+                            self.wanted_users.borrow_mut().insert(user.to_owned());
+                        }
+                    }
+                    results.hits.extend(hits);
+                    results.page = page;
+                    results.pages = pages;
+                    results.total = total;
+                    results.loading = false;
+                }
+            }
+            Event::Activity { tab, unread_only, items } => {
+                let activity = &mut self.activity;
+                if tab == activity.tab && unread_only == activity.unread_only {
+                    activity.items = items;
+                    for item in &mut activity.items {
+                        let key = (item.channel.clone(), item.ts.clone());
+                        match &item.message {
+                            Some(message) => {
+                                activity.messages.insert(key, message.clone());
+                            }
+                            None => item.message = activity.messages.get(&key).cloned(),
+                        }
+                    }
+                    activity.loading = false;
+                }
+            }
+            Event::ActivityFailed { tab, unread_only, error } => {
+                let activity = &mut self.activity;
+                if tab == activity.tab && unread_only == activity.unread_only {
+                    activity.loading = false;
+                    activity.error = Some(error);
+                }
+            }
+            Event::SearchFailed { query, error } => {
+                if query == self.results.query {
+                    self.results.loading = false;
+                    self.results.error = Some(error);
+                }
+            }
+            Event::Files { query, page, pages, files } => {
+                let list = &mut self.files;
+                if query == list.query {
+                    if page == 1 {
+                        list.files = files;
+                    } else {
+                        list.files.extend(files);
+                    }
+                    list.page = page;
+                    list.pages = pages;
+                    list.loading = false;
+                }
+            }
+            Event::FilesFailed { query, error } => {
+                if query == self.files.query {
+                    self.files.loading = false;
+                    self.files.error = Some(error);
+                }
+            }
+            Event::StarredFiles(files) => self.files.starred = Some(files),
+            Event::Members { channel, count, members } => {
+                self.members.insert(channel, Members { count, ids: members });
+            }
+            Event::Sent {
+                channel,
+                client_msg_id,
+                message,
+            } => self.confirm(&channel, &client_msg_id, message),
+            Event::SendFailed {
+                channel,
+                client_msg_id,
+                error,
+            } => {
+                let key = Some(client_msg_id);
+                if let Some(history) = self.histories.get_mut(&channel) {
+                    for message in history.messages.iter_mut().filter(|m| m.client_msg_id == key) {
+                        message.pending = false;
+                        message.failed = true;
+                        message.touch();
+                    }
+                }
+                for thread in self.threads.values_mut() {
+                    for message in thread.messages.iter_mut().filter(|m| m.client_msg_id == key) {
+                        message.pending = false;
+                        message.failed = true;
+                        message.touch();
+                    }
+                }
+                self.toast(format!("Message not sent: {error}"), ctx);
+            }
+            Event::Rtm(rtm) => self.apply_rtm(rtm, ctx),
+            Event::Connection(state) => {
+                if state == ConnState::Offline {
+                    self.was_offline = true;
+                }
+                if state == ConnState::Connected && self.was_offline {
+                    self.was_offline = false;
+                    // Catch up on what arrived while we were away.
+                    for (channel, history) in &mut self.histories {
+                        if history.loaded && Some(channel) == self.current.as_ref() {
+                            history.loading = true;
+                            self.backend.send(Command::LoadHistory {
+                                channel: channel.clone(),
+                                before: None,
+                            });
+                        }
+                    }
+                }
+                if state == ConnState::Connected {
+                    self.subscribed.clear();
+                }
+                self.conn = state;
+            }
+            Event::Error(error) => self.toast(error, ctx),
+            Event::Staged { key, files } => {
+                for file in files.iter().filter(|file| file.image.is_some()) {
+                    ctx.include_bytes(file.preview_uri(), egui::load::Bytes::Shared(file.bytes.clone()));
+                }
+                self.staged.entry(key.clone()).or_default().extend(files);
+                self.view.focus = Some(key);
+            }
+            Event::UploadProgress {
+                client_msg_id,
+                sent,
+                total,
+            } => {
+                if let Some(sending) = self.uploads.get_mut(&client_msg_id) {
+                    sending.sent = sent;
+                    sending.total = total;
+                }
+            }
+            Event::Uploaded { client_msg_id, file_ids } => {
+                if let Some(sending) = self.uploads.get_mut(&client_msg_id) {
+                    sending.sent = sending.total;
+                    sending.file_ids = file_ids;
+                }
+                // The socket may have brought the message already.
+                self.finish_uploads(ctx);
+            }
+            Event::UploadFailed { client_msg_id, error } => {
+                if let Some(sending) = self.uploads.remove(&client_msg_id) {
+                    self.remove_local(&sending.channel, &client_msg_id);
+                    // The files and the text go back to their composer.
+                    let staged = self.staged.entry(sending.key.clone()).or_default();
+                    let later = std::mem::replace(staged, sending.files);
+                    staged.extend(later);
+                    let draft = self.view.draft(&sending.key);
+                    if draft.text.trim().is_empty() {
+                        draft.text = sending.text;
+                    }
+                }
+                self.toast(format!("Upload failed: {error}"), ctx);
+            }
+            Event::Threads { threads, unread } => {
+                self.followed.loading = false;
+                self.followed.loaded = true;
+                self.followed.unread = unread;
+                let items = threads.into_iter().map(|thread| self.follow(thread)).collect();
+                self.followed.items = items;
+                if self.pane == Pane::Threads {
+                    self.read_followed();
+                }
+            }
+            Event::Drafts(drafts) => {
+                self.outbox.drafts = drafts;
+                self.outbox.loading = false;
+            }
+            Event::SentMessages(hits) => {
+                self.outbox.sent = hits;
+                self.outbox.sent_loading = false;
+            }
+            Event::ListingFailed { listing, error } => {
+                match listing {
+                    Listing::Threads => self.followed.loading = false,
+                    Listing::Drafts => self.outbox.loading = false,
+                    Listing::Sent => self.outbox.sent_loading = false,
+                }
+                self.toast(error, ctx);
+            }
+            Event::Saved(items) => {
+                let fresh: HashMap<(String, String), i64> =
+                    items.into_iter().map(|item| ((item.channel, item.ts), item.due)).collect();
+                // The messages whose marker comes or goes measure again.
+                let changed: Vec<(String, String)> = fresh
+                    .iter()
+                    .filter(|(key, due)| self.saved.get(*key) != Some(*due))
+                    .map(|(key, _)| key.clone())
+                    .chain(self.saved.keys().filter(|key| !fresh.contains_key(*key)).cloned())
+                    .collect();
+                self.saved = fresh;
+                for (channel, ts) in changed {
+                    self.for_message(&channel, &ts, Message::touch);
+                }
+            }
+            Event::Forwarded(channel) => {
+                self.view.forward = None;
+                let text = match self.conversation(&channel) {
+                    Some(conversation) if conversation.is_channel() => format!("Message forwarded to #{}", conversation.name),
+                    Some(conversation) => format!("Message forwarded to {}", self.title(conversation)),
+                    None => {
+                        self.backend.send(Command::FetchConversation(channel));
+                        "Message forwarded".to_owned()
+                    }
+                };
+                self.toast(text, ctx);
+            }
+            Event::ForwardFailed(error) => {
+                if let Some(form) = &mut self.view.forward {
+                    form.sending = false;
+                }
+                self.toast(format!("Couldn't forward the message: {error}"), ctx);
+            }
+        }
+    }
+
+    /// Keeps a followed thread's messages with the open threads', merged
+    /// into what is there already.
+    fn follow(&mut self, thread: FollowedThread) -> Followed {
+        for user in thread.root.reply_users.iter().chain(&thread.root.user) {
+            self.user(user);
+        }
+        let ts = thread.root.ts.clone();
+        let entry = self.threads.entry((thread.channel.clone(), ts.clone())).or_default();
+        for message in std::iter::once(thread.root).chain(thread.replies) {
+            insert(&mut entry.messages, message);
+        }
+        Followed {
+            channel: thread.channel,
+            ts,
+            unread: thread.unread,
+        }
+    }
+
+    /// A new reply: its followed thread moves to the top and counts it
+    /// unread, or the list is fetched again when the reply may have made
+    /// a thread followed (ours, or one under our message).
+    fn followed_reply(&mut self, channel: &str, thread_ts: &str, ts: &str, from_me: bool, focused: bool) {
+        let key = (channel.to_owned(), thread_ts.to_owned());
+        let Some(index) = self.followed.items.iter().position(|item| item.channel == channel && item.ts == thread_ts)
+        else {
+            let root_mine = self
+                .threads
+                .get(&key)
+                .and_then(|thread| thread.messages.first())
+                .or_else(|| self.histories.get(channel)?.messages.iter().find(|m| m.ts == thread_ts))
+                .is_some_and(|root| root.user.as_deref() == Some(self.self_id.as_str()));
+            if self.followed.loaded && !self.followed.loading && (from_me || root_mine) {
+                self.followed.loading = true;
+                self.backend.send(Command::LoadThreads);
+            }
+            return;
+        };
+        let item = self.followed.items.remove(index);
+        self.followed.items.insert(0, item);
+        if from_me {
+            return;
+        }
+        self.followed.items[0].unread += 1;
+        if self.pane == Pane::Threads && focused {
+            self.backend.send(Command::MarkThread {
+                channel: key.0,
+                thread_ts: key.1,
+                ts: ts.to_owned(),
+            });
+        } else {
+            self.followed.unread += 1;
+        }
+    }
+
+    /// Keeps the channel browser and the member counts in step with a join
+    /// or leave (ours arrives twice: as the answer and over the socket).
+    fn membership_changed(&mut self, channel: &str, member: bool) {
+        if let Some(item) = self.directory.items.iter_mut().find(|item| item.id == channel)
+            && item.is_member != member
+        {
+            item.is_member = member;
+            item.members = if member { item.members + 1 } else { item.members.saturating_sub(1) };
+        }
+        self.members.remove(channel);
+        self.requested_members.remove(channel);
+    }
+
+    fn toast(&mut self, text: String, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        self.toast = Some((text, now + 6.0));
+    }
+
+    /// Replaces our greyed copy with what Slack stored.
+    fn confirm(&mut self, channel: &str, client_msg_id: &str, message: Message) {
+        let key = Some(client_msg_id.to_owned());
+        let replace = |messages: &mut Vec<Message>, message: &Message| {
+            let duplicate = messages.iter().any(|m| m.ts == message.ts && !m.pending);
+            if let Some(index) = messages.iter().position(|m| m.client_msg_id == key && m.pending) {
+                if duplicate {
+                    messages.remove(index);
+                } else {
+                    messages[index].replace_with(message.clone());
+                }
+            }
+        };
+        if let Some(history) = self.histories.get_mut(channel) {
+            replace(&mut history.messages, &message);
+        }
+        if let Some(thread_ts) = message.thread_ts.as_deref()
+            && let Some(thread) = self.threads.get_mut(&(channel.to_owned(), thread_ts.to_owned()))
+        {
+            replace(&mut thread.messages, &message);
+        }
+    }
+
+    fn apply_rtm(&mut self, rtm: Rtm, ctx: &egui::Context) {
+        match rtm {
+            Rtm::Message { channel, message } => {
+                if let Some(typists) = self.typing.get_mut(&channel) {
+                    typists.retain(|t| Some(&t.user) != message.user.as_ref());
+                }
+                if let Some(user) = message.user.as_deref() {
+                    self.user(user);
+                }
+                let from_me = message.user.as_deref() == Some(self.self_id.as_str());
+                let reply = message.is_reply();
+                let broadcast = message.subtype.as_deref() == Some("thread_broadcast");
+                let viewing = self.current.as_deref() == Some(channel.as_str()) && ctx.input(|i| i.focused);
+                let mentions = self.mentions_me(&message);
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    if !reply || broadcast {
+                        conversation.latest = message.ts.clone();
+                        if !from_me && !viewing {
+                            conversation.has_unreads = true;
+                            if conversation.is_dm() || mentions {
+                                conversation.mentions += 1;
+                            }
+                        }
+                        if conversation.is_dm() {
+                            conversation.is_open = true;
+                        }
+                    }
+                } else {
+                    self.backend.send(Command::FetchConversation(channel.clone()));
+                }
+                if let Some(thread_ts) = message.thread_ts.as_deref()
+                    && let Some(thread) = self.threads.get_mut(&(channel.clone(), thread_ts.to_owned()))
+                {
+                    insert(&mut thread.messages, message.clone());
+                }
+                if reply && let Some(thread_ts) = message.thread_ts.clone() {
+                    let focused = ctx.input(|i| i.focused);
+                    self.followed_reply(&channel, &thread_ts, &message.ts, from_me, focused);
+                }
+                if (!reply || broadcast)
+                    && let Some(history) = self.histories.get_mut(&channel)
+                    && history.loaded
+                {
+                    insert(&mut history.messages, message);
+                }
+                if !self.uploads.is_empty() {
+                    self.finish_uploads(ctx);
+                }
+            }
+            Rtm::Changed { channel, message } => {
+                let ts = message.ts.clone();
+                self.for_message(&channel, &ts, |existing| existing.replace_with(message.clone()));
+            }
+            Rtm::Deleted { channel, ts } => {
+                if let Some(history) = self.histories.get_mut(&channel) {
+                    history.messages.retain(|m| m.ts != ts);
+                }
+                for ((thread_channel, _), thread) in &mut self.threads {
+                    if *thread_channel == channel {
+                        thread.messages.retain(|m| m.ts != ts);
+                    }
+                }
+            }
+            Rtm::Replied { channel, parent } => {
+                let ts = parent.ts.clone();
+                self.for_message(&channel, &ts, |existing| {
+                    existing.reply_count = parent.reply_count;
+                    existing.reply_users = parent.reply_users.clone();
+                    existing.latest_reply = parent.latest_reply.clone();
+                    existing.thread_ts = parent.thread_ts.clone();
+                    existing.touch();
+                });
+            }
+            Rtm::Reaction {
+                channel,
+                ts,
+                name,
+                user,
+                added,
+            } => {
+                // Our own reactions were applied when clicked.
+                if user != self.self_id {
+                    self.apply_reaction(&channel, &ts, &name, &user, added);
+                }
+            }
+            Rtm::Marked {
+                channel,
+                ts,
+                unread,
+                mentions,
+            } => {
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.last_read = ts;
+                    conversation.has_unreads = unread > 0;
+                    conversation.mentions = mentions;
+                }
+            }
+            Rtm::Typing {
+                channel,
+                thread_ts,
+                user,
+            } => {
+                let until = ctx.input(|i| i.time) + 6.0;
+                let typists = self.typing.entry(channel).or_default();
+                typists.retain(|t| t.user != user || t.thread_ts != thread_ts);
+                typists.push(Typist { user, thread_ts, until });
+                ctx.request_repaint_after(std::time::Duration::from_secs(7));
+            }
+            Rtm::Presence { users, active } => {
+                for user in users {
+                    if active {
+                        self.active.insert(user);
+                    } else {
+                        self.active.remove(&user);
+                    }
+                }
+            }
+            Rtm::UserChange(user) => {
+                self.users.insert(user.id.clone(), user);
+            }
+            Rtm::Joined(conversation) => {
+                self.membership_changed(&conversation.id, true);
+                match self.conversation_mut(&conversation.id) {
+                    Some(existing) => {
+                        existing.is_member = true;
+                        existing.is_open = true;
+                    }
+                    None => self.conversations.push(conversation),
+                }
+            }
+            Rtm::Left(channel) => {
+                self.membership_changed(&channel, false);
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.is_member = false;
+                    conversation.is_open = false;
+                }
+            }
+            Rtm::Renamed { channel, name } => {
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.name = name;
+                }
+            }
+            Rtm::Opened(channel) => {
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.is_open = true;
+                } else {
+                    self.backend.send(Command::FetchConversation(channel));
+                }
+            }
+            Rtm::Closed(channel) => {
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.is_open = false;
+                }
+            }
+            Rtm::NotifyPrefs(prefs) => self.notify = prefs,
+            Rtm::Dnd(dnd) => self.dnd = dnd,
+        }
+    }
+
+    /// Asks for the people a channel's messages name.
+    fn note_people(&self, channel: &str) {
+        let Some(history) = self.histories.get(channel) else { return };
+        for message in &history.messages {
+            if let Some(user) = message.user.as_deref() {
+                self.user(user);
+            } else if message.bot.is_none()
+                && let Some(bot) = message.bot_id.as_deref()
+            {
+                self.bot(bot);
+            }
+            for user in message.reply_users.iter().take(5) {
+                self.user(user);
+            }
+        }
+    }
+
+    /// Once per frame: marks the open channel read, and fetches the people
+    /// and bots the frame needed.
+    pub fn tick(&mut self, focused: bool) {
+        if self.status != Status::Ready {
+            return;
+        }
+        if focused
+            && let Some(channel) = self.current.clone()
+            && self.held_unread.as_ref() != Some(&channel)
+            && let Some(latest) = self
+                .histories
+                .get(&channel)
+                .filter(|h| h.loaded)
+                .and_then(|h| h.messages.iter().rev().find(|m| !m.pending))
+                .map(|m| m.ts.clone())
+            && let Some(conversation) = self.conversation_mut(&channel)
+        {
+            let behind = crate::model::ts_seconds(&conversation.last_read) < crate::model::ts_seconds(&latest);
+            if behind || conversation.has_unreads || conversation.mentions > 0 {
+                conversation.last_read = latest.clone();
+                conversation.has_unreads = false;
+                conversation.mentions = 0;
+                if self.marked.get(&channel) != Some(&latest) {
+                    self.marked.insert(channel.clone(), latest.clone());
+                    self.backend.send(Command::Mark { channel, ts: latest });
+                }
+            }
+        }
+
+        let wanted: Vec<String> = self
+            .wanted_users
+            .borrow_mut()
+            .drain()
+            .filter(|id| !self.users.contains_key(id) && !self.requested_users.contains(id))
+            .collect();
+        if !wanted.is_empty() {
+            self.requested_users.extend(wanted.iter().cloned());
+            self.backend.send(Command::FetchUsers(wanted));
+        }
+        let bots: Vec<String> = self
+            .wanted_bots
+            .borrow_mut()
+            .drain()
+            .filter(|id| !self.bots.contains_key(id) && !self.requested_bots.contains(id))
+            .collect();
+        if !bots.is_empty() {
+            self.requested_bots.extend(bots.iter().cloned());
+            self.backend.send(Command::FetchBots(bots));
+        }
+        let channels: Vec<String> = self
+            .wanted_members
+            .borrow_mut()
+            .drain()
+            .filter(|id| !self.members.contains_key(id) && !self.requested_members.contains(id))
+            .collect();
+        for channel in channels {
+            self.refresh_members(&channel);
+        }
+
+        // Presence for the people in view: DM partners and recent authors.
+        if self.conn == ConnState::Connected {
+            let mut people: Vec<String> = self
+                .conversations
+                .iter()
+                .filter(|c| c.is_open)
+                .filter_map(|c| c.im_user().map(str::to_owned))
+                .collect();
+            if let Some(history) = self.current.as_ref().and_then(|c| self.histories.get(c)) {
+                people.extend(history.messages.iter().rev().take(60).filter_map(|m| m.user.clone()));
+            }
+            people.sort();
+            people.dedup();
+            let fresh: Vec<String> = people.into_iter().filter(|p| !self.subscribed.contains(p)).collect();
+            if !fresh.is_empty() {
+                self.subscribed.extend(fresh);
+                self.backend
+                    .send(Command::SubscribePresence(self.subscribed.iter().cloned().collect()));
+            }
+        }
+    }
+}
+
+/// How a staged file shows in our greyed copy of its message: pictures
+/// draw from their registered preview.
+fn local_file(file: &StagedFile) -> serde_json::Value {
+    let extension = file.name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
+    let mut value = serde_json::json!({
+        "id": file.id,
+        "name": file.name,
+        "title": file.name,
+        "filetype": extension,
+        "size": file.bytes.len(),
+    });
+    if let Some((mime, [width, height])) = file.image {
+        value["mimetype"] = mime.into();
+        value["thumb_480"] = file.preview_uri().into();
+        value["thumb_480_w"] = width.into();
+        value["thumb_480_h"] = height.into();
+    }
+    value
+}
+
+fn forget_previews(files: &[StagedFile], ctx: &egui::Context) {
+    for file in files.iter().filter(|file| file.image.is_some()) {
+        ctx.forget_image(&file.preview_uri());
+    }
+}
+
+/// Inserts in time order, replacing a copy with the same ts or our own
+/// greyed copy with the same `client_msg_id`.
+fn insert(messages: &mut Vec<Message>, message: Message) {
+    if let Some(index) = messages.iter().position(|m| {
+        m.ts == message.ts || (m.pending && m.client_msg_id.is_some() && m.client_msg_id == message.client_msg_id)
+    }) {
+        messages[index].replace_with(message);
+        return;
+    }
+    let position = messages
+        .iter()
+        .rposition(|m| m.time() <= message.time())
+        .map_or(0, |index| index + 1);
+    messages.insert(position, message);
+}

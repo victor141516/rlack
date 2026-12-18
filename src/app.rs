@@ -1,0 +1,306 @@
+//! The process shell: the signed-in workspaces, which one is on screen,
+//! signing in and out, and the window's title.
+
+use std::sync::mpsc;
+
+use anyhow::Result;
+
+use crate::auth::{self, Credentials};
+use crate::images::RemoteImages;
+use crate::theme;
+use crate::ui::view::SidebarMode;
+use crate::workspace::{Pane, Workspace};
+
+pub enum AppAction {
+    Switch(usize),
+    AddWorkspace,
+    SignOut(usize),
+    SignOutTeam(String),
+    Restart(usize),
+    Sidebar(SidebarMode),
+    /// An action on the active workspace, from the rail.
+    Workspace(crate::ui::Action),
+}
+
+/// The sign-in screen's state.
+#[derive(Default)]
+pub struct Login {
+    /// The workspace address the person typed.
+    pub workspace: String,
+    /// The workspace host opened in the browser, while waiting for it to
+    /// hand the session back.
+    pub waiting: Option<String>,
+    /// A `slack://` link pasted by hand (when the browser can't open us).
+    pub link: String,
+    pub advanced: bool,
+    pub url: String,
+    pub token: String,
+    pub cookie: String,
+    pub error: Option<String>,
+    pub exchanging: Option<mpsc::Receiver<Result<Credentials>>>,
+    /// Being the `slack://` handler; dropping it puts the previous one back.
+    handler: Option<crate::protocol::Handler>,
+}
+
+impl Login {
+    pub fn busy(&self) -> bool {
+        self.exchanging.is_some()
+    }
+
+    /// Whether this platform could claim `slack://` for the sign-in.
+    pub fn handled(&self) -> bool {
+        self.handler.is_some()
+    }
+}
+
+pub struct App {
+    pub workspaces: Vec<Workspace>,
+    pub active: usize,
+    pub images: RemoteImages,
+    pub login: Option<Login>,
+    runtime: tokio::runtime::Runtime,
+    title: String,
+    snapshot: Option<crate::snapshot::Snapshot>,
+    /// Sign-in links from later launches started by the browser.
+    links: Option<mpsc::Receiver<String>>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, link: Option<String>) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("rlack-io")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let images = RemoteImages::new(runtime.handle().clone());
+        theme::install(&cc.egui_ctx, &images);
+        let mut app = Self {
+            workspaces: Vec::new(),
+            active: 0,
+            images,
+            login: None,
+            runtime,
+            title: String::new(),
+            snapshot: crate::snapshot::Snapshot::from_env(),
+            // A screenshot run must not take sign-in links from the real app.
+            links: (!crate::snapshot::enabled()).then(|| crate::protocol::listen(cc.egui_ctx.clone())).flatten(),
+        };
+        for creds in auth::load() {
+            app.add(creds, &cc.egui_ctx);
+        }
+        if app.workspaces.is_empty() {
+            app.login = Some(Login::default());
+        }
+        if let Some(link) = link {
+            app.submit_link(link, &cc.egui_ctx);
+        }
+        app
+    }
+
+    fn add(&mut self, creds: Credentials, ctx: &egui::Context) -> usize {
+        self.images
+            .set_cookie(&creds.team_id, crate::slack::api::cookie_header(&creds));
+        let workspace = Workspace::new(creds.clone(), ctx);
+        match self
+            .workspaces
+            .iter()
+            .position(|ws| !creds.team_id.is_empty() && ws.creds.team_id == creds.team_id)
+        {
+            Some(index) => {
+                self.workspaces[index] = workspace;
+                index
+            }
+            None => {
+                self.workspaces.push(workspace);
+                self.workspaces.len() - 1
+            }
+        }
+    }
+
+    /// Opens the workspace's sign-in page in the browser, with rlack
+    /// standing by as the `slack://` handler for the handoff.
+    pub fn start_browser_signin(&mut self) {
+        let Some(login) = self.login.as_mut() else { return };
+        let Some(host) = auth::workspace_host(&login.workspace) else {
+            login.error = Some("Type your workspace's address, like acme.slack.com".into());
+            return;
+        };
+        login.error = None;
+        if login.handler.is_none() {
+            login.handler = crate::protocol::Handler::register();
+        }
+        if let Err(error) = open::that_detached(auth::browser_signin_url(&host)) {
+            login.error = Some(format!("Couldn't open the browser: {error}"));
+            return;
+        }
+        login.waiting = Some(host);
+    }
+
+    pub fn cancel_browser_signin(&mut self) {
+        if let Some(login) = self.login.as_mut() {
+            login.waiting = None;
+            login.handler = None;
+            login.link.clear();
+        }
+    }
+
+    /// Exchanges a `slack://…/magic-login/…` link for a session.
+    pub fn submit_link(&mut self, link: String, ctx: &egui::Context) {
+        let login = self.login.get_or_insert_with(Login::default);
+        if login.busy() {
+            return;
+        }
+        login.error = None;
+        let (tx, rx) = mpsc::channel();
+        login.exchanging = Some(rx);
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = auth::exchange_magic_link(&link).await;
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn sign_in_manually(&mut self, ctx: &egui::Context) {
+        let Some(login) = self.login.as_mut() else { return };
+        match auth::manual(&login.url, &login.token, &login.cookie) {
+            Ok(creds) => {
+                let index = self.add(creds, ctx);
+                self.active = index;
+                self.login = None;
+            }
+            Err(error) => login.error = Some(error.to_string()),
+        }
+    }
+
+    fn poll_login(&mut self, ctx: &egui::Context) {
+        let incoming: Vec<String> = self.links.as_ref().map(|links| links.try_iter().collect()).unwrap_or_default();
+        for link in incoming {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.submit_link(link, ctx);
+        }
+        let Some(login) = self.login.as_mut() else { return };
+        let Some(receiver) = &login.exchanging else { return };
+        let Ok(result) = receiver.try_recv() else { return };
+        login.exchanging = None;
+        match result {
+            Ok(creds) => {
+                if let Err(error) = auth::upsert(std::slice::from_ref(&creds)) {
+                    log::warn!("saving workspace: {error:#}");
+                }
+                let index = self.add(creds, ctx);
+                self.active = index;
+                // Dropping the sign-in state gives `slack://` back.
+                self.login = None;
+            }
+            Err(error) => login.error = Some(format!("{error:#}")),
+        }
+    }
+
+    pub fn apply(&mut self, actions: Vec<AppAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                AppAction::Switch(index) => {
+                    if index < self.workspaces.len() {
+                        self.active = index;
+                    }
+                }
+                AppAction::AddWorkspace => self.login = Some(Login::default()),
+                AppAction::SignOut(index) => self.sign_out(index),
+                AppAction::SignOutTeam(team) => {
+                    if let Some(index) = self.workspaces.iter().position(|ws| ws.creds.team_id == team) {
+                        self.sign_out(index);
+                    }
+                }
+                AppAction::Restart(index) => {
+                    if let Some(ws) = self.workspaces.get(index) {
+                        let creds = ws.creds.clone();
+                        self.workspaces[index] = Workspace::new(creds, ctx);
+                    }
+                }
+                AppAction::Workspace(action) => {
+                    if let Some(ws) = self.workspaces.get_mut(self.active) {
+                        crate::ui::apply(ws, action, ctx);
+                    }
+                }
+                AppAction::Sidebar(mode) => {
+                    if let Some(ws) = self.workspaces.get_mut(self.active) {
+                        ws.view.sidebar = mode;
+                        if mode == SidebarMode::Activity {
+                            ws.load_activity(ws.activity.tab, ws.activity.unread_only);
+                        }
+                        if mode == SidebarMode::Files {
+                            ws.open_files();
+                        } else if ws.pane == Pane::Files {
+                            ws.pane = Pane::Conversation;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sign_out(&mut self, index: usize) {
+        if index >= self.workspaces.len() {
+            return;
+        }
+        let ws = self.workspaces.remove(index);
+        if let Err(error) = auth::remove(&ws.creds.team_id) {
+            log::warn!("removing workspace: {error:#}");
+        }
+        self.active = self.active.min(self.workspaces.len().saturating_sub(1));
+        if self.workspaces.is_empty() {
+            self.login = Some(Login::default());
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match self.workspaces.get(self.active) {
+            Some(ws) => {
+                let mentions: u32 = ws.conversations.iter().map(|c| c.mentions).sum();
+                let place = ws
+                    .current
+                    .as_deref()
+                    .and_then(|id| ws.conversation(id))
+                    .map(|c| if c.is_channel() { format!("#{}", c.name) } else { ws.title(c) })
+                    .unwrap_or_default();
+                let team = if ws.team.name.is_empty() { &ws.creds.team_name } else { &ws.team.name };
+                let prefix = if mentions > 0 { format!("({mentions}) ") } else { String::new() };
+                if place.is_empty() {
+                    format!("{prefix}{team} - rlack")
+                } else {
+                    format!("{prefix}{place} - {team} - rlack")
+                }
+            }
+            None => "rlack".to_owned(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for ws in &mut self.workspaces {
+            ws.poll(ctx);
+        }
+        self.poll_login(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::ui::show(self, ui);
+        let focused = ui.input(|input| input.focused);
+        for (index, ws) in self.workspaces.iter_mut().enumerate() {
+            ws.tick(focused && index == self.active);
+        }
+        let ctx = ui.ctx().clone();
+        self.update_title(&ctx);
+        if let Some(mut snapshot) = self.snapshot.take() {
+            snapshot.tick(self, &ctx);
+            self.snapshot = Some(snapshot);
+        }
+    }
+}

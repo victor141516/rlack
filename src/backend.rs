@@ -1,0 +1,1602 @@
+//! The interface's handle to one workspace's tokio runtime, on a thread of
+//! its own. The two sides talk only through [`Command`] (interface to
+//! runtime) and [`Event`] (runtime to interface); every event wakes the
+//! window.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::auth::Credentials;
+use crate::model::{
+    ActivityItem, ActivityTab, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
+    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User,
+};
+use crate::slack::api::{self, Client};
+
+pub enum Command {
+    LoadHistory { channel: String, before: Option<String> },
+    LoadReplies { channel: String, thread_ts: String },
+    Send {
+        channel: String,
+        thread_ts: Option<String>,
+        broadcast: bool,
+        blocks: Value,
+        client_msg_id: String,
+    },
+    Edit { channel: String, ts: String, blocks: Value },
+    Delete { channel: String, ts: String },
+    React { channel: String, ts: String, name: String, add: bool },
+    Mark { channel: String, ts: String },
+    FetchUsers(Vec<String>),
+    FetchBots(Vec<String>),
+    FetchConversation(String),
+    /// Opens the DM with one person, or the group DM with several.
+    OpenDm(Vec<String>),
+    /// A page of the channel browser's results for `query`.
+    BrowseChannels { query: String, page: u32 },
+    Join(String),
+    Leave(String),
+    /// Stars (`true`) or unstars a conversation.
+    Star { channel: String, on: bool },
+    /// Renames a channel or sets its topic or description.
+    SetChannelInfo { channel: String, field: ChannelField, value: String },
+    CreateChannel { name: String, private: bool, description: String },
+    /// People matching `query`, for the New message recipient field.
+    SearchPeople(String),
+    SearchMessages { query: String, page: u32 },
+    /// A tab of the Activity feed with the messages it points at, except
+    /// those in `known` (`(channel, ts)` the interface already has).
+    LoadActivity {
+        tab: ActivityTab,
+        unread_only: bool,
+        known: Vec<(String, String)>,
+    },
+    /// Marks an Activity entry read: its key, raw type and feed time.
+    MarkActivityRead { key: String, kind: String, feed_ts: String },
+    /// A page of the Files view's list; `me` is our user id, for the
+    /// owner filters.
+    ListFiles { query: FileQuery, page: u32, me: String },
+    StarredFiles,
+    /// The full profile of a person, for their profile card.
+    FetchProfile(String),
+    /// Sets your status (`emoji` as `:name:`), cleared by Slack at
+    /// `expiration` (Unix seconds, 0 for never); empty clears it.
+    SetStatus { me: String, text: String, emoji: String, expiration: i64 },
+    /// A channel's member count and members, for its header and details.
+    FetchMembers(String),
+    Typing { channel: String, thread_ts: Option<String> },
+    SubscribePresence(Vec<String>),
+    /// Opens the system file dialog; the picked files come back staged.
+    PickFiles { key: String },
+    /// Reads dropped files into the composer `key`.
+    StagePaths { key: String, paths: Vec<PathBuf> },
+    /// A pasted picture, staged as a PNG.
+    StageImage { key: String, image: Arc<egui::ColorImage> },
+    /// Uploads files and shares them in one message.
+    Upload(Upload),
+    /// Chooses a conversation's notifications (its header's bell).
+    SetNotify { channel: String, notify: Notify },
+    /// The emoji picker's skin tone (2 to 6; `None` for the default yellow).
+    SetSkinTone(Option<u8>),
+    /// Pauses notifications for some minutes, or resumes them (`None`).
+    Snooze(Option<u32>),
+    /// Sets yourself away (`true`) or back to automatic presence.
+    SetAway(bool),
+    /// The threads the user follows, for the Threads view.
+    LoadThreads,
+    /// Marks a followed thread read up to `ts`.
+    MarkThread { channel: String, thread_ts: String, ts: String },
+    /// The drafts and scheduled messages saved on Slack.
+    LoadDrafts,
+    DeleteDraft(String),
+    /// The recent messages of `user` (yourself), for the Sent tab.
+    LoadSent { user: String },
+    /// Every message in your Saved list.
+    LoadSaved,
+    /// Adds a message to your Saved list (`true`) or takes it out.
+    Save { channel: String, ts: String, on: bool },
+    /// Saves a message with a reminder at `due` (Unix seconds).
+    Remind { channel: String, ts: String, due: i64 },
+    /// Turns notifications for a thread's replies on or off.
+    SubscribeThread { channel: String, thread_ts: String, on: bool },
+    /// Shares the message at `ts` of `channel` in another conversation,
+    /// with `text` above it.
+    Forward { channel: String, ts: String, to: Recipient, text: String },
+}
+
+/// Where a message is forwarded: a conversation, or a person whose DM may
+/// not be open yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recipient {
+    Conversation(String),
+    Person(String),
+}
+
+/// How many files the Files view asks for at a time.
+const FILE_PAGE: usize = 50;
+
+/// Which kind of files the Files view lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileCategory {
+    #[default]
+    All,
+    Canvases,
+    Lists,
+}
+
+/// Whose files the Files view lists: its All / Created by you / Shared
+/// with you chips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileOwner {
+    #[default]
+    Anyone,
+    Me,
+    Others,
+}
+
+/// What the Files view asks for; searching when `text` isn't empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileQuery {
+    pub category: FileCategory,
+    pub owner: FileOwner,
+    pub text: String,
+}
+
+/// Files to share in one message, with its text as `blocks`.
+pub struct Upload {
+    pub channel: String,
+    /// A thread reply; `files.completeUploadExternal` cannot also send it to
+    /// the channel (it ignores `reply_broadcast`).
+    pub thread_ts: Option<String>,
+    pub blocks: Option<Value>,
+    pub files: Vec<StagedFile>,
+    pub client_msg_id: String,
+}
+
+/// A file waiting in a composer to go with the next message.
+#[derive(Clone)]
+pub struct StagedFile {
+    /// Local and unique: names the preview picture and the remove button.
+    pub id: String,
+    pub name: String,
+    pub bytes: Arc<[u8]>,
+    /// For pictures the interface can draw: their MIME type and size.
+    pub image: Option<(&'static str, [u32; 2])>,
+}
+
+impl StagedFile {
+    fn new(name: String, bytes: Arc<[u8]>) -> Self {
+        let image = image::ImageReader::new(std::io::Cursor::new(&bytes[..]))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| {
+                let mime = reader.format()?.to_mime_type();
+                let (width, height) = reader.into_dimensions().ok()?;
+                Some((mime, [width, height]))
+            });
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            name,
+            bytes,
+            image,
+        }
+    }
+
+    /// The `bytes://` URI its preview is registered under.
+    pub fn preview_uri(&self) -> String {
+        format!("bytes://staged/{}", self.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnState {
+    Connecting,
+    Connected,
+    Offline,
+}
+
+/// A custom emoji: its picture, or the standard emoji it aliases.
+#[derive(Clone, Debug)]
+pub enum CustomEmoji {
+    Url(String),
+    Unicode(String),
+}
+
+pub enum Event {
+    Booted(Box<Boot>),
+    BootFailed { error: String, auth: bool },
+    Emoji(HashMap<String, CustomEmoji>),
+    EmojiPrefs(EmojiPrefs),
+    History {
+        channel: String,
+        messages: Vec<Message>,
+        has_more: bool,
+        older: bool,
+    },
+    HistoryFailed { channel: String, error: String },
+    Replies {
+        channel: String,
+        thread_ts: String,
+        messages: Vec<Message>,
+    },
+    Users(Vec<User>),
+    /// A person's contact details and custom fields, for their profile.
+    Profile { user: String, profile: Profile },
+    Bots(Vec<(String, BotIdentity)>),
+    Conversation(Conversation),
+    /// A DM opened on request, to show at once.
+    Opened(Conversation),
+    /// A channel we created, to show at once.
+    Created(Conversation),
+    CreateFailed(String),
+    Channels {
+        query: String,
+        page: u32,
+        pages: u32,
+        items: Vec<ChannelInfo>,
+    },
+    People { query: String, users: Vec<User> },
+    SearchResults {
+        query: String,
+        page: u32,
+        pages: u32,
+        total: u32,
+        hits: Vec<SearchHit>,
+    },
+    SearchFailed { query: String, error: String },
+    Activity {
+        tab: ActivityTab,
+        unread_only: bool,
+        items: Vec<ActivityItem>,
+    },
+    ActivityFailed {
+        tab: ActivityTab,
+        unread_only: bool,
+        error: String,
+    },
+    Files {
+        query: FileQuery,
+        page: u32,
+        pages: u32,
+        files: Vec<FileInfo>,
+    },
+    FilesFailed { query: FileQuery, error: String },
+    StarredFiles(Vec<FileInfo>),
+    Members {
+        channel: String,
+        count: u32,
+        members: Vec<String>,
+    },
+    Sent {
+        channel: String,
+        client_msg_id: String,
+        message: Message,
+    },
+    SendFailed {
+        channel: String,
+        client_msg_id: String,
+        error: String,
+    },
+    Rtm(Rtm),
+    Connection(ConnState),
+    Error(String),
+    Staged { key: String, files: Vec<StagedFile> },
+    UploadProgress { client_msg_id: String, sent: u64, total: u64 },
+    /// The files are shared; the message itself arrives over the socket.
+    Uploaded { client_msg_id: String, file_ids: Vec<String> },
+    UploadFailed { client_msg_id: String, error: String },
+    /// The followed threads, and how many of their replies are unread.
+    Threads { threads: Vec<FollowedThread>, unread: u32 },
+    Drafts(Vec<ServerDraft>),
+    SentMessages(Vec<SearchHit>),
+    ListingFailed { listing: Listing, error: String },
+    /// Your whole Saved list, as Slack has it now.
+    Saved(Vec<SavedItem>),
+    /// A message was forwarded to this conversation.
+    Forwarded(String),
+    ForwardFailed(String),
+}
+
+/// The lists of the Threads and Drafts & sent views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    Threads,
+    Drafts,
+    Sent,
+}
+
+/// The editable parts of a channel's details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelField {
+    Name,
+    Topic,
+    Purpose,
+}
+
+pub enum Rtm {
+    Message { channel: String, message: Message },
+    Changed { channel: String, message: Message },
+    Deleted { channel: String, ts: String },
+    Replied { channel: String, parent: Message },
+    Reaction {
+        channel: String,
+        ts: String,
+        name: String,
+        user: String,
+        added: bool,
+    },
+    Marked {
+        channel: String,
+        ts: String,
+        unread: u32,
+        mentions: u32,
+    },
+    Typing {
+        channel: String,
+        thread_ts: Option<String>,
+        user: String,
+    },
+    Presence { users: Vec<String>, active: bool },
+    UserChange(User),
+    Joined(Conversation),
+    Left(String),
+    Renamed { channel: String, name: String },
+    Opened(String),
+    Closed(String),
+    /// Notification preferences changed (here or in another client).
+    NotifyPrefs(NotifyPrefs),
+    /// Your Do Not Disturb schedule or snooze changed.
+    Dnd(Dnd),
+}
+
+/// Sends events to the interface and wakes it.
+#[derive(Clone)]
+pub struct Events {
+    tx: std_mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Events {
+    pub fn emit(&self, event: Event) {
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+pub struct Backend {
+    commands: mpsc::UnboundedSender<Command>,
+    events: std_mpsc::Receiver<Event>,
+}
+
+impl Backend {
+    pub fn start(creds: Credentials, ctx: egui::Context) -> Self {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let events = Events { tx: event_tx, ctx };
+        std::thread::Builder::new()
+            .name(format!("slack-{}", creds.domain))
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                runtime.block_on(worker(creds, command_rx, events));
+            })
+            .expect("backend thread");
+        Self {
+            commands: command_tx,
+            events: event_rx,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn poll(&self) -> std_mpsc::TryIter<'_, Event> {
+        self.events.try_iter()
+    }
+}
+
+async fn worker(creds: Credentials, mut commands: mpsc::UnboundedReceiver<Command>, events: Events) {
+    let client = match Client::new(creds) {
+        Ok(client) => client,
+        Err(error) => {
+            events.emit(Event::BootFailed {
+                error: error.to_string(),
+                auth: false,
+            });
+            return;
+        }
+    };
+    match boot(&client).await {
+        Ok(boot) => events.emit(Event::Booted(Box::new(boot))),
+        Err(error) => {
+            log::error!("boot: {error:#}");
+            events.emit(Event::BootFailed {
+                auth: api::is_auth_error(&error),
+                error: format!("{error:#}"),
+            });
+            return;
+        }
+    }
+
+    {
+        let client = client.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            match emoji(&client).await {
+                Ok(map) => events.emit(Event::Emoji(map)),
+                Err(error) => log::warn!("emoji.list: {error:#}"),
+            }
+            // The picker's frequent emoji and skin tone (not in the boot).
+            match client.call("users.prefs.get", &[]).await {
+                Ok(value) => events.emit(Event::EmojiPrefs(EmojiPrefs::from_prefs(&value["prefs"]))),
+                Err(error) => log::warn!("users.prefs.get: {error:#}"),
+            }
+            match client.call("dnd.info", &[]).await {
+                Ok(value) => events.emit(Event::Rtm(Rtm::Dnd(Dnd::from_json(&value)))),
+                Err(error) => log::warn!("dnd.info: {error:#}"),
+            }
+        });
+    }
+
+    let (socket_tx, socket_rx) = mpsc::unbounded_channel();
+    tokio::spawn(crate::slack::rtm::run(client.clone(), events.clone(), socket_rx));
+
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Typing { channel, thread_ts } => {
+                let mut message = json!({"type": "user_typing", "channel": channel});
+                if let Some(thread_ts) = thread_ts {
+                    message["thread_ts"] = Value::String(thread_ts);
+                }
+                let _ = socket_tx.send(message);
+            }
+            Command::SubscribePresence(ids) => {
+                let _ = socket_tx.send(json!({"type": "presence_sub", "ids": ids}));
+            }
+            command => {
+                let client = client.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle(&client, &events, command).await {
+                        log::warn!("{error:#}");
+                        events.emit(Event::Error(format!("{error:#}")));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The message an Activity entry points at: a reply from its thread, any
+/// other from the conversation's history.
+async fn activity_message(client: &Client, item: &ActivityItem) -> Result<Option<Message>> {
+    let (method, mut params) = match item.reply_thread() {
+        Some(thread) => ("conversations.replies", vec![("ts", thread)]),
+        None => ("conversations.history", Vec::new()),
+    };
+    params.extend([
+        ("channel", item.channel.as_str()),
+        ("oldest", item.ts.as_str()),
+        ("latest", item.ts.as_str()),
+        ("inclusive", "true"),
+        ("limit", "1"),
+    ]);
+    let value = client.call(method, &params).await?;
+    // `conversations.replies` always leads with the thread's parent.
+    Ok(value["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["ts"].as_str() == Some(item.ts.as_str()))
+        .and_then(Message::from_json))
+}
+
+async fn handle(client: &Client, events: &Events, command: Command) -> Result<()> {
+    match command {
+        Command::LoadHistory { channel, before } => {
+            let older = before.is_some();
+            let mut params = vec![
+                ("channel", channel.as_str()),
+                ("limit", "42"),
+                ("include_pin_count", "true"),
+                ("no_user_profile", "true"),
+                ("include_free_team_extra_messages", "true"),
+                ("include_date_joined", "true"),
+                ("cached_latest_updates", "{}"),
+            ];
+            if let Some(before) = before.as_deref() {
+                params.push(("latest", before));
+                params.push(("inclusive", "false"));
+            } else {
+                params.push(("inclusive", "true"));
+            }
+            match client.call("conversations.history", &params).await {
+                Ok(value) => {
+                    let mut messages: Vec<Message> = value["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Message::from_json)
+                        .collect();
+                    messages.reverse();
+                    events.emit(Event::History {
+                        channel,
+                        messages,
+                        has_more: value["has_more"].as_bool().unwrap_or(false),
+                        older,
+                    });
+                }
+                Err(error) => events.emit(Event::HistoryFailed {
+                    channel,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Command::LoadReplies { channel, thread_ts } => {
+            let mut messages = Vec::new();
+            let mut cursor = String::new();
+            for _ in 0..10 {
+                let mut params = vec![
+                    ("channel", channel.as_str()),
+                    ("ts", thread_ts.as_str()),
+                    ("inclusive", "true"),
+                    ("limit", "200"),
+                ];
+                if !cursor.is_empty() {
+                    params.push(("cursor", cursor.as_str()));
+                }
+                let value = client.call("conversations.replies", &params).await?;
+                messages.extend(
+                    value["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Message::from_json),
+                );
+                cursor = value["response_metadata"]["next_cursor"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                if cursor.is_empty() || value["has_more"].as_bool() != Some(true) {
+                    break;
+                }
+            }
+            messages.sort_by(|a, b| a.time().total_cmp(&b.time()));
+            messages.dedup_by(|a, b| a.ts == b.ts);
+            events.emit(Event::Replies {
+                channel,
+                thread_ts,
+                messages,
+            });
+        }
+        Command::Send {
+            channel,
+            thread_ts,
+            broadcast,
+            blocks,
+            client_msg_id,
+        } => {
+            let blocks = blocks.to_string();
+            let mut params = vec![
+                ("channel", channel.as_str()),
+                ("type", "message"),
+                ("xArgs", "{}"),
+                ("unfurl", "[]"),
+                ("include_channel_perm_error", "true"),
+                ("client_msg_id", client_msg_id.as_str()),
+                ("blocks", blocks.as_str()),
+                ("client_context_team_id", client.creds.team_id.as_str()),
+            ];
+            if let Some(thread_ts) = thread_ts.as_deref() {
+                params.push(("thread_ts", thread_ts));
+                params.push(("reply_broadcast", if broadcast { "true" } else { "false" }));
+            }
+            match client.call("chat.postMessage", &params).await {
+                Ok(value) => {
+                    if let Some(message) = Message::from_json(&value["message"]) {
+                        events.emit(Event::Sent {
+                            channel,
+                            client_msg_id,
+                            message,
+                        });
+                    }
+                }
+                Err(error) => events.emit(Event::SendFailed {
+                    channel,
+                    client_msg_id,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Command::Edit { channel, ts, blocks } => {
+            let blocks = blocks.to_string();
+            client
+                .call(
+                    "chat.update",
+                    &[
+                        ("channel", channel.as_str()),
+                        ("ts", ts.as_str()),
+                        ("blocks", blocks.as_str()),
+                        ("parse", "none"),
+                    ],
+                )
+                .await?;
+        }
+        Command::Delete { channel, ts } => {
+            client
+                .call("chat.delete", &[("channel", channel.as_str()), ("ts", ts.as_str())])
+                .await?;
+        }
+        Command::React { channel, ts, name, add } => {
+            let method = if add { "reactions.add" } else { "reactions.remove" };
+            let result = client
+                .call(
+                    method,
+                    &[
+                        ("channel", channel.as_str()),
+                        ("timestamp", ts.as_str()),
+                        ("name", name.as_str()),
+                    ],
+                )
+                .await;
+            // Racing clicks answer already_reacted / no_reaction: harmless.
+            if let Err(error) = result
+                && !format!("{error}").contains("already_reacted")
+                && !format!("{error}").contains("no_reaction")
+            {
+                return Err(error);
+            }
+        }
+        Command::Mark { channel, ts } => {
+            client
+                .call("conversations.mark", &[("channel", channel.as_str()), ("ts", ts.as_str())])
+                .await?;
+        }
+        Command::FetchUsers(ids) => {
+            let users = fetch_users(client, &ids).await?;
+            events.emit(Event::Users(users));
+        }
+        Command::FetchBots(ids) => {
+            let mut bots = Vec::new();
+            for id in ids {
+                if let Ok(value) = client.call("bots.info", &[("bot", id.as_str())]).await {
+                    let bot = &value["bot"];
+                    bots.push((
+                        id,
+                        BotIdentity {
+                            name: bot["name"].as_str().unwrap_or_default().to_owned(),
+                            icon: bot["icons"]["image_72"]
+                                .as_str()
+                                .or_else(|| bot["icons"]["image_48"].as_str())
+                                .map(str::to_owned),
+                        },
+                    ));
+                }
+            }
+            events.emit(Event::Bots(bots));
+        }
+        Command::FetchConversation(id) => {
+            let value = client
+                .call("conversations.info", &[("channel", id.as_str())])
+                .await?;
+            if let Some(conversation) = Conversation::from_json(&value["channel"]) {
+                events.emit(Event::Conversation(conversation));
+            }
+        }
+        Command::OpenDm(users) => {
+            let joined = users.join(",");
+            let value = client
+                .call(
+                    "conversations.open",
+                    &[("users", joined.as_str()), ("return_im", "true")],
+                )
+                .await?;
+            if let Some(mut conversation) = Conversation::from_json(&value["channel"]) {
+                if conversation.im_user().is_some_and(str::is_empty)
+                    && let [user] = users.as_slice()
+                {
+                    conversation.kind = crate::model::ConvKind::Im { user: user.clone() };
+                }
+                if conversation.kind == crate::model::ConvKind::Mpim && conversation.members.is_empty() {
+                    conversation.members = users;
+                }
+                conversation.is_open = true;
+                events.emit(Event::Opened(conversation));
+            }
+        }
+        Command::BrowseChannels { query, page } => {
+            let page_text = page.to_string();
+            let value = client
+                .call(
+                    "search.modules.channels",
+                    &[
+                        ("module", "channels"),
+                        ("query", query.as_str()),
+                        ("page", page_text.as_str()),
+                        ("count", "50"),
+                        ("sort", "name"),
+                        ("sort_dir", "asc"),
+                        ("browse", "standard"),
+                        ("search_context", "desktop_channel_browser"),
+                        ("extracts", "1"),
+                    ],
+                )
+                .await?;
+            let items = value["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["is_archived"].as_bool() != Some(true))
+                .filter_map(ChannelInfo::from_json)
+                .collect();
+            events.emit(Event::Channels {
+                query,
+                page,
+                pages: value["pagination"]["page_count"].as_u64().unwrap_or(1) as u32,
+                items,
+            });
+        }
+        Command::Join(channel) => {
+            let value = client.call("conversations.join", &[("channel", channel.as_str())]).await?;
+            if let Some(conversation) = Conversation::from_json(&value["channel"]) {
+                events.emit(Event::Rtm(Rtm::Joined(conversation)));
+            }
+        }
+        Command::Leave(channel) => {
+            client.call("conversations.leave", &[("channel", channel.as_str())]).await?;
+            events.emit(Event::Rtm(Rtm::Left(channel)));
+        }
+        Command::SetNotify { channel, notify } => {
+            let (name, value) = notify.pref();
+            let mut params = vec![
+                ("name", name),
+                ("value", value),
+                ("channel_id", channel.as_str()),
+                ("global", "false"),
+            ];
+            // Makes mobile notifications match; Slack refuses it for `muted`.
+            if name == "desktop" {
+                params.push(("sync", "true"));
+            }
+            match client.call("users.prefs.setNotifications", &params).await {
+                Ok(answer) => events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
+                    &answer["all_notifications_prefs"],
+                )))),
+                Err(error) => {
+                    // Undo the interface's early change with what Slack has.
+                    if let Ok(prefs) = client.call("users.prefs.get", &[]).await {
+                        events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
+                            &prefs["prefs"]["all_notifications_prefs"],
+                        ))));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Command::Snooze(minutes) => {
+            match minutes {
+                Some(minutes) => {
+                    client
+                        .call("dnd.setSnooze", &[("num_minutes", minutes.to_string().as_str())])
+                        .await?;
+                }
+                None => {
+                    client.call("dnd.endSnooze", &[]).await?;
+                }
+            }
+            let value = client.call("dnd.info", &[]).await?;
+            events.emit(Event::Rtm(Rtm::Dnd(Dnd::from_json(&value))));
+        }
+        Command::SetAway(away) => {
+            client
+                .call("users.setPresence", &[("presence", if away { "away" } else { "auto" })])
+                .await?;
+        }
+        Command::SetSkinTone(tone) => {
+            let value = tone.map(|tone| tone.to_string()).unwrap_or_default();
+            client
+                .call("users.prefs.set", &[("name", "preferred_skin_tone"), ("value", value.as_str())])
+                .await?;
+        }
+        Command::Star { channel, on } => {
+            client
+                .call(if on { "stars.add" } else { "stars.remove" }, &[("channel", channel.as_str())])
+                .await?;
+        }
+        Command::SetChannelInfo { channel, field, value } => {
+            let (method, key) = match field {
+                ChannelField::Name => ("conversations.rename", "name"),
+                ChannelField::Topic => ("conversations.setTopic", "topic"),
+                ChannelField::Purpose => ("conversations.setPurpose", "purpose"),
+            };
+            client
+                .call(method, &[("channel", channel.as_str()), (key, value.as_str())])
+                .await?;
+            // The answers differ by method; the channel's info is the same.
+            let info = client.call("conversations.info", &[("channel", channel.as_str())]).await?;
+            if let Some(conversation) = Conversation::from_json(&info["channel"]) {
+                events.emit(Event::Conversation(conversation));
+            }
+        }
+        Command::CreateChannel {
+            name,
+            private,
+            description,
+        } => {
+            let created = client
+                .call(
+                    "conversations.create",
+                    &[
+                        ("name", name.as_str()),
+                        ("is_private", if private { "true" } else { "false" }),
+                    ],
+                )
+                .await;
+            let value = match created {
+                Ok(value) => value,
+                Err(error) => {
+                    events.emit(Event::CreateFailed(create_error(&error)));
+                    return Ok(());
+                }
+            };
+            let Some(mut conversation) = Conversation::from_json(&value["channel"]) else {
+                return Ok(());
+            };
+            if !description.is_empty() {
+                client
+                    .call(
+                        "conversations.setPurpose",
+                        &[("channel", conversation.id.as_str()), ("purpose", description.as_str())],
+                    )
+                    .await?;
+                conversation.purpose = description;
+            }
+            events.emit(Event::Created(conversation));
+        }
+        Command::SearchPeople(query) => {
+            let value = client
+                .edge(
+                    "users/search",
+                    json!({
+                        "query": query,
+                        "count": 25,
+                        "fuzz": 1,
+                        "uax29_tokenizer": false,
+                        "include_profile_only_users": true,
+                        "enable_workspace_ranking": true,
+                        "filter": "NOT deactivated",
+                    }),
+                )
+                .await?;
+            let users = value["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(User::from_json)
+                .collect();
+            events.emit(Event::People { query, users });
+        }
+        Command::SearchMessages { query, page } => {
+            let page_text = page.to_string();
+            let result = client
+                .call(
+                    "search.messages",
+                    &[
+                        ("query", query.as_str()),
+                        ("page", page_text.as_str()),
+                        ("count", "20"),
+                        ("highlight", "true"),
+                        ("sort", "score"),
+                        ("sort_dir", "desc"),
+                    ],
+                )
+                .await;
+            match result {
+                Ok(value) => {
+                    let messages = &value["messages"];
+                    events.emit(Event::SearchResults {
+                        query,
+                        page,
+                        pages: messages["pagination"]["page_count"].as_u64().unwrap_or(0) as u32,
+                        total: messages["total"].as_u64().unwrap_or(0) as u32,
+                        hits: messages["matches"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(SearchHit::from_json)
+                            .collect(),
+                    });
+                }
+                Err(error) => events.emit(Event::SearchFailed {
+                    query,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Command::ListFiles { query, page, me } => {
+            let page_text = page.to_string();
+            let count = FILE_PAGE.to_string();
+            let result = if query.text.is_empty() {
+                let mut params = vec![("page", page_text.as_str()), ("count", count.as_str())];
+                match query.category {
+                    FileCategory::All => {}
+                    FileCategory::Canvases => params.push(("types", "canvas")),
+                    FileCategory::Lists => params.push(("types", "list")),
+                }
+                if query.owner == FileOwner::Me {
+                    params.push(("user", me.as_str()));
+                }
+                client.call("files.list", &params).await
+            } else {
+                let params = [
+                    ("query", query.text.as_str()),
+                    ("page", page_text.as_str()),
+                    ("count", count.as_str()),
+                    ("sort", "timestamp"),
+                    ("sort_dir", "desc"),
+                ];
+                client.call("search.files", &params).await
+            };
+            match result {
+                Ok(value) => {
+                    // `files.list` pages under `paging`, `search.files` under
+                    // `files.paging`.
+                    let paging = if value["paging"].is_object() { &value["paging"] } else { &value["files"]["paging"] };
+                    let mut files = FileInfo::list_from_json(&value);
+                    // Slack counts files it no longer lists (deleted, past the
+                    // plan's limit) in its pages; a short page is the last.
+                    let pages = if files.len() < FILE_PAGE {
+                        page
+                    } else {
+                        paging["pages"].as_u64().unwrap_or(0) as u32
+                    };
+                    // What the method can't filter by itself: `search.files`
+                    // takes no types, and neither takes "not mine".
+                    let searching = !query.text.is_empty();
+                    files.retain(|file| {
+                        let category = match query.category {
+                            FileCategory::All => true,
+                            FileCategory::Canvases => !searching || file.is_canvas(),
+                            FileCategory::Lists => !searching || file.is_list(),
+                        };
+                        let owner = match query.owner {
+                            FileOwner::Anyone => true,
+                            FileOwner::Me => file.user == me,
+                            FileOwner::Others => file.user != me,
+                        };
+                        category && owner
+                    });
+                    events.emit(Event::Files { query, page, pages, files });
+                }
+                Err(error) => events.emit(Event::FilesFailed {
+                    query,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Command::StarredFiles => match client.call("stars.list", &[("count", "100")]).await {
+            Ok(value) => events.emit(Event::StarredFiles(FileInfo::list_from_json(&value))),
+            // The Files view then leaves out its Starred section.
+            Err(error) => log::warn!("stars.list: {error:#}"),
+        },
+        Command::LoadActivity { tab, unread_only, known } => {
+            let result = client
+                .call(
+                    "activity.feed",
+                    &[
+                        ("mode", "chrono_reads_and_unreads"),
+                        ("limit", "30"),
+                        ("types", tab.types()),
+                        ("unread_only", if unread_only { "true" } else { "false" }),
+                    ],
+                )
+                .await;
+            match result {
+                Ok(value) => {
+                    let mut items: Vec<ActivityItem> = value["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(ActivityItem::from_json)
+                        .collect();
+                    let wanted = items.iter().enumerate().filter(|(_, item)| {
+                        !item.ts.is_empty() && !known.iter().any(|(c, ts)| *c == item.channel && *ts == item.ts)
+                    });
+                    let fetches = wanted.map(|(index, item)| async move {
+                        (index, activity_message(client, item).await)
+                    });
+                    for (index, message) in futures_util::future::join_all(fetches).await {
+                        match message {
+                            Ok(message) => items[index].message = message,
+                            Err(error) => log::warn!("activity message: {error:#}"),
+                        }
+                    }
+                    events.emit(Event::Activity { tab, unread_only, items });
+                }
+                Err(error) => events.emit(Event::ActivityFailed {
+                    tab,
+                    unread_only,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Command::MarkActivityRead { key, kind, feed_ts } => {
+            let entries = json!([{"key": key, "type": kind, "feed_ts": feed_ts}]).to_string();
+            client.call("activity.markRead", &[("entries", entries.as_str())]).await?;
+        }
+        Command::FetchProfile(user) => fetch_profile(client, events, user).await?,
+        Command::SetStatus { me, text, emoji, expiration } => {
+            let profile = json!({
+                "status_text": text,
+                "status_emoji": emoji,
+                "status_expiration": expiration,
+            })
+            .to_string();
+            client.call("users.profile.set", &[("profile", profile.as_str())]).await?;
+            fetch_profile(client, events, me).await?;
+        }
+        Command::FetchMembers(channel) => {
+            let info_params = [("channel", channel.as_str()), ("include_num_members", "true")];
+            let members_params = [("channel", channel.as_str()), ("limit", "100")];
+            let (info, members) = tokio::join!(
+                client.call("conversations.info", &info_params),
+                client.call("conversations.members", &members_params),
+            );
+            let members: Vec<String> = members?["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|member| member.as_str().map(str::to_owned))
+                .collect();
+            let info = info?;
+            let count = info["channel"]["num_members"]
+                .as_u64()
+                .map_or(members.len() as u32, |count| count as u32);
+            // The details show the topic and description as they are now.
+            if let Some(conversation) = Conversation::from_json(&info["channel"]) {
+                events.emit(Event::Conversation(conversation));
+            }
+            events.emit(Event::Members { channel, count, members });
+        }
+        Command::PickFiles { key } => {
+            let paths = tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new().set_title("Upload files").pick_files()
+            })
+            .await?;
+            if let Some(paths) = paths {
+                stage_paths(events, key, paths).await?;
+            }
+        }
+        Command::StagePaths { key, paths } => stage_paths(events, key, paths).await?,
+        Command::StageImage { key, image } => {
+            let file = tokio::task::spawn_blocking(move || -> Result<StagedFile> {
+                let [width, height] = image.resolution();
+                let pixels = image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+                let picture = image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+                    .context("pasted picture has a bad size")?;
+                let mut png = std::io::Cursor::new(Vec::new());
+                picture.write_to(&mut png, image::ImageFormat::Png)?;
+                Ok(StagedFile::new("image.png".to_owned(), png.into_inner().into()))
+            })
+            .await??;
+            events.emit(Event::Staged { key, files: vec![file] });
+        }
+        Command::Upload(request) => match upload(client, events, &request).await {
+            Ok(file_ids) => events.emit(Event::Uploaded {
+                client_msg_id: request.client_msg_id,
+                file_ids,
+            }),
+            Err(error) => events.emit(Event::UploadFailed {
+                client_msg_id: request.client_msg_id,
+                error: format!("{error:#}"),
+            }),
+        },
+        Command::LoadThreads => {
+            let value = match client.call("subscriptions.thread.getView", &[("limit", "25")]).await {
+                Ok(value) => value,
+                Err(error) => {
+                    failed(events, Listing::Threads, &error);
+                    return Ok(());
+                }
+            };
+            events.emit(Event::Threads {
+                threads: value["threads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(FollowedThread::from_json)
+                    .collect(),
+                unread: value["total_unread_replies"].as_u64().unwrap_or(0) as u32,
+            });
+        }
+        Command::MarkThread { channel, thread_ts, ts } => {
+            client
+                .call(
+                    "subscriptions.thread.mark",
+                    &[
+                        ("channel", channel.as_str()),
+                        ("thread_ts", thread_ts.as_str()),
+                        ("ts", ts.as_str()),
+                        ("read", "1"),
+                    ],
+                )
+                .await?;
+        }
+        Command::LoadDrafts => {
+            let value = match client.call("drafts.list", &[("is_active", "true"), ("limit", "100")]).await {
+                Ok(value) => value,
+                Err(error) => {
+                    failed(events, Listing::Drafts, &error);
+                    return Ok(());
+                }
+            };
+            events.emit(Event::Drafts(
+                value["drafts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(ServerDraft::from_json)
+                    .collect(),
+            ));
+        }
+        Command::DeleteDraft(id) => {
+            // Slack takes the change only when it is newer than the draft's.
+            let now = chrono::Utc::now();
+            let changed = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
+            client
+                .call(
+                    "drafts.delete",
+                    &[("draft_id", id.as_str()), ("client_last_updated_ts", changed.as_str())],
+                )
+                .await?;
+        }
+        Command::LoadSent { user } => {
+            let query = format!("from:<@{user}>");
+            let params = [
+                ("query", query.as_str()),
+                ("count", "50"),
+                ("sort", "timestamp"),
+                ("sort_dir", "desc"),
+            ];
+            let value = match client.call("search.messages", &params).await {
+                Ok(value) => value,
+                Err(error) => {
+                    failed(events, Listing::Sent, &error);
+                    return Ok(());
+                }
+            };
+            events.emit(Event::SentMessages(
+                value["messages"]["matches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(SearchHit::from_json)
+                    .collect(),
+            ));
+        }
+        Command::LoadSaved => events.emit(Event::Saved(saved_list(client).await?)),
+        Command::Save { channel, ts, on } => {
+            let method = if on { "saved.add" } else { "saved.delete" };
+            let params = [("item_type", "message"), ("item_id", channel.as_str()), ("ts", ts.as_str())];
+            if let Err(error) = client.call(method, &params).await {
+                // Undo the interface's early change with what Slack has.
+                events.emit(Event::Saved(saved_list(client).await?));
+                return Err(error);
+            }
+        }
+        Command::Remind { channel, ts, due } => {
+            let due_text = due.to_string();
+            let params = [
+                ("item_type", "message"),
+                ("item_id", channel.as_str()),
+                ("ts", ts.as_str()),
+                ("date_due", due_text.as_str()),
+            ];
+            // `saved.add` keeps an already saved item as it is; the
+            // reminder then goes on with `saved.update`.
+            let result = match client.call("saved.add", &params).await {
+                Ok(answer) if answer["item"]["date_due"].as_i64() != Some(due) => {
+                    client.call("saved.update", &params).await.map(|_| ())
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                events.emit(Event::Saved(saved_list(client).await?));
+                return Err(error);
+            }
+        }
+        Command::SubscribeThread { channel, thread_ts, on } => {
+            let method = if on { "subscriptions.thread.add" } else { "subscriptions.thread.remove" };
+            client
+                .call(method, &[("channel", channel.as_str()), ("thread_ts", thread_ts.as_str())])
+                .await?;
+        }
+        Command::Forward { channel, ts, to, text } => {
+            let shared = async {
+                let target = match to {
+                    Recipient::Conversation(id) => id,
+                    Recipient::Person(user) => {
+                        let value = client
+                            .call("conversations.open", &[("users", user.as_str()), ("return_im", "true")])
+                            .await?;
+                        value["channel"]["id"].as_str().context("no conversation opened")?.to_owned()
+                    }
+                };
+                let mut params = vec![
+                    ("channel", channel.as_str()),
+                    ("timestamp", ts.as_str()),
+                    ("share_channel", target.as_str()),
+                ];
+                if !text.is_empty() {
+                    params.push(("text", text.as_str()));
+                }
+                client.call("chat.shareMessage", &params).await?;
+                anyhow::Ok(target)
+            };
+            match shared.await {
+                Ok(target) => events.emit(Event::Forwarded(target)),
+                Err(error) => events.emit(Event::ForwardFailed(format!("{error:#}"))),
+            }
+        }
+        Command::Typing { .. } | Command::SubscribePresence(_) => {}
+    }
+    Ok(())
+}
+
+/// Every page of `saved.list`.
+async fn saved_list(client: &Client) -> Result<Vec<SavedItem>> {
+    let mut items = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        // Slack's largest page.
+        let mut params = vec![("limit", "50")];
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.as_str()));
+        }
+        let value = client.call("saved.list", &params).await?;
+        items.extend(
+            value["saved_items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(SavedItem::from_json),
+        );
+        cursor = value["response_metadata"]["next_cursor"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if cursor.is_empty() {
+            return Ok(items);
+        }
+    }
+}
+
+/// A list a view waits for: the view stops waiting and says why.
+fn failed(events: &Events, listing: Listing, error: &anyhow::Error) {
+    log::warn!("{error:#}");
+    events.emit(Event::ListingFailed {
+        listing,
+        error: format!("{error:#}"),
+    });
+}
+
+/// Reads files from disk, off the runtime's threads, into a composer.
+async fn stage_paths(events: &Events, key: String, paths: Vec<PathBuf>) -> Result<()> {
+    let files = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).with_context(|| format!("Can't read {}", path.display()))?;
+                let name = path
+                    .file_name()
+                    .map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
+                Ok(StagedFile::new(name, bytes.into()))
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+    .await??;
+    events.emit(Event::Staged { key, files });
+    Ok(())
+}
+
+/// Shares `files` in one message as the web client does: each file gets an
+/// upload URL, its bytes go there, then one `files.completeUploadExternal`
+/// posts them all with the text. Returns the new files' ids.
+async fn upload(client: &Client, events: &Events, request: &Upload) -> Result<Vec<String>> {
+    const SLICE: usize = 256 * 1024;
+    let files = &request.files;
+    let total: u64 = files.iter().map(|file| file.bytes.len() as u64).sum();
+    let mut sent = 0u64;
+    let mut ids = Vec::with_capacity(files.len());
+    let mut shared = Vec::with_capacity(files.len());
+    for file in files {
+        let length = file.bytes.len();
+        let value = client
+            .call(
+                "files.getUploadURLExternal",
+                &[("filename", file.name.as_str()), ("length", length.to_string().as_str())],
+            )
+            .await?;
+        let url = value["upload_url"].as_str().context("files.getUploadURLExternal: no upload_url")?;
+        let id = value["file_id"].as_str().context("files.getUploadURLExternal: no file_id")?;
+        // Slices leave as the connection takes them: that is the progress.
+        let bytes = bytes::Bytes::from_owner(file.bytes.clone());
+        let events = events.clone();
+        let client_msg_id = request.client_msg_id.clone();
+        let before = sent;
+        let slices = futures_util::stream::iter((0..length).step_by(SLICE).map(move |start| {
+            let end = (start + SLICE).min(length);
+            events.emit(Event::UploadProgress {
+                client_msg_id: client_msg_id.clone(),
+                sent: before + end as u64,
+                total,
+            });
+            Ok::<_, std::io::Error>(bytes.slice(start..end))
+        }));
+        client
+            .upload(url, length as u64, reqwest::Body::wrap_stream(slices))
+            .await
+            .with_context(|| format!("Uploading {}", file.name))?;
+        sent += length as u64;
+        shared.push(json!({"id": id, "title": file.name}));
+        ids.push(id.to_owned());
+    }
+    let shared = Value::Array(shared).to_string();
+    let blocks = request.blocks.as_ref().map(Value::to_string);
+    let mut params = vec![("files", shared.as_str()), ("channel_id", request.channel.as_str())];
+    if let Some(thread_ts) = request.thread_ts.as_deref() {
+        params.push(("thread_ts", thread_ts));
+    }
+    if let Some(blocks) = blocks.as_deref() {
+        params.push(("blocks", blocks));
+    }
+    client.call("files.completeUploadExternal", &params).await?;
+    Ok(ids)
+}
+
+/// What the Create a channel form says when Slack refuses the name.
+fn create_error(error: &anyhow::Error) -> String {
+    let code = error
+        .downcast_ref::<api::SlackError>()
+        .map(|error| error.0.as_str())
+        .unwrap_or_default();
+    match code {
+        "name_taken" => "That name is already taken by a channel, username, or user group.".to_owned(),
+        "invalid_name" | "invalid_name_specials" | "invalid_name_punctuation" => {
+            "Channel names can only contain lowercase letters, numbers, hyphens, and underscores.".to_owned()
+        }
+        "invalid_name_maxlength" => "Channel names can't be longer than 80 characters.".to_owned(),
+        "invalid_name_required" => "Don't forget to name your channel.".to_owned(),
+        "restricted_action" => "You don't have permission to create channels here.".to_owned(),
+        _ => format!("{error:#}"),
+    }
+}
+
+/// A person as `users.info` has them (status, time zone) and their full
+/// profile; the workspace's field definitions label its custom fields.
+async fn fetch_profile(client: &Client, events: &Events, user: String) -> Result<()> {
+    let info_params = [("user", user.as_str())];
+    let profile_params = [("user", user.as_str()), ("include_labels", "true")];
+    let (info, profile, team) = tokio::join!(
+        client.call("users.info", &info_params),
+        client.call("users.profile.get", &profile_params),
+        client.call("team.profile.get", &[]),
+    );
+    if let Some(found) = User::from_json(&info?["user"]) {
+        events.emit(Event::Users(vec![found]));
+    }
+    // Without the definitions the fields keep the labels the profile has.
+    let team = team.unwrap_or_else(|error| {
+        log::warn!("team.profile.get: {error:#}");
+        Value::Null
+    });
+    let profile = Profile::from_json(&profile?["profile"], &team["profile"]);
+    events.emit(Event::Profile { user, profile });
+    Ok(())
+}
+
+async fn fetch_users(client: &Client, ids: &[String]) -> Result<Vec<User>> {
+    let mut users = Vec::new();
+    for chunk in ids.chunks(100) {
+        let updated: serde_json::Map<String, Value> =
+            chunk.iter().map(|id| (id.clone(), json!(0))).collect();
+        let value = client
+            .edge(
+                "users/info",
+                json!({
+                    "check_interaction": true,
+                    "include_profile_only_users": true,
+                    "updated_ids": updated,
+                }),
+            )
+            .await?;
+        for result in value["results"].as_array().into_iter().flatten() {
+            // Slack's system users (Slack, Slackbot) have no canonical
+            // avatar; their pictures come with the full profile.
+            let system = result["profile"]["avatar_hash"]
+                .as_str()
+                .is_some_and(|hash| hash.starts_with("sv"));
+            let full = if system {
+                let id = result["id"].as_str().unwrap_or_default();
+                client
+                    .call("users.info", &[("user", id)])
+                    .await
+                    .ok()
+                    .map(|value| value["user"].clone())
+            } else {
+                None
+            };
+            if let Some(user) = User::from_json(full.as_ref().unwrap_or(result)) {
+                users.push(user);
+            }
+        }
+    }
+    Ok(users)
+}
+
+/// What the web client loads before it draws: the user, the team, the
+/// conversations, their unread counts, the sidebar's sections and the
+/// people the sidebar names.
+async fn boot(client: &Client) -> Result<Boot> {
+    let boot = client.call("client.userBoot", &[]).await?;
+    let self_id = boot["self"]["id"].as_str().unwrap_or_default().to_owned();
+    let team = Team {
+        id: boot["team"]["id"].as_str().unwrap_or_default().to_owned(),
+        name: boot["team"]["name"].as_str().unwrap_or_default().to_owned(),
+        domain: boot["team"]["domain"].as_str().unwrap_or_default().to_owned(),
+        icon: ["image_88", "image_68", "image_132"]
+            .iter()
+            .find_map(|key| boot["team"]["icon"][*key].as_str())
+            .filter(|_| boot["team"]["icon"]["image_default"].as_bool() != Some(true))
+            .map(str::to_owned),
+    };
+    let open: Vec<String> = boot["is_open"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    let mut conversations: Vec<Conversation> = Vec::new();
+    for key in ["channels", "ims", "mpims", "groups"] {
+        for value in boot[key].as_array().into_iter().flatten() {
+            if let Some(mut conversation) = Conversation::from_json(value) {
+                if conversation.is_dm() {
+                    conversation.is_open = open.contains(&conversation.id)
+                        || value["is_open"].as_bool().unwrap_or(false);
+                }
+                if !conversations.iter().any(|c| c.id == conversation.id) {
+                    conversations.push(conversation);
+                }
+            }
+        }
+    }
+    let starred: Vec<String> = boot["starred"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+
+    let (counts, sections) = tokio::join!(
+        client.call(
+            "client.counts",
+            &[
+                ("thread_counts_by_channel", "true"),
+                ("org_wide_aware", "true"),
+                ("include_file_channels", "true"),
+                ("include_all_unreads", "true"),
+            ],
+        ),
+        client.call("users.channelSections.list", &[]),
+    );
+    let mut counts_out = Vec::new();
+    if let Ok(counts) = counts {
+        for key in ["channels", "mpims", "ims"] {
+            for value in counts[key].as_array().into_iter().flatten() {
+                counts_out.push(Count {
+                    id: value["id"].as_str().unwrap_or_default().to_owned(),
+                    last_read: value["last_read"].as_str().unwrap_or_default().to_owned(),
+                    latest: value["latest"].as_str().unwrap_or_default().to_owned(),
+                    has_unreads: value["has_unreads"].as_bool().unwrap_or(false),
+                    mentions: value["mention_count"].as_u64().unwrap_or(0) as u32,
+                });
+            }
+        }
+    }
+    // Group DMs the boot left out but the counts know about.
+    let missing: Vec<String> = counts_out
+        .iter()
+        .filter(|count| !conversations.iter().any(|c| c.id == count.id))
+        .map(|count| count.id.clone())
+        .collect();
+    for id in missing.iter().take(30) {
+        if let Ok(value) = client.call("conversations.info", &[("channel", id)]).await
+            && let Some(conversation) = Conversation::from_json(&value["channel"])
+        {
+            conversations.push(conversation);
+        }
+    }
+
+    let sections = sections
+        .map(|value| {
+            value["channel_sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|section| Section {
+                    id: section["channel_section_id"].as_str().unwrap_or_default().to_owned(),
+                    name: section["name"].as_str().unwrap_or_default().to_owned(),
+                    kind: section["type"].as_str().unwrap_or_default().to_owned(),
+                    emoji: section["emoji"].as_str().unwrap_or_default().to_owned(),
+                    channel_ids: section["channel_ids_page"]["channel_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // The people the sidebar names: ourselves, DM partners, group members.
+    let mut wanted: Vec<String> = vec![self_id.clone()];
+    for conversation in &conversations {
+        if let Some(user) = conversation.im_user() {
+            wanted.push(user.to_owned());
+        }
+        wanted.extend(conversation.members.iter().cloned());
+    }
+    wanted.sort();
+    wanted.dedup();
+    let mut users = fetch_users(client, &wanted).await.unwrap_or_default();
+    if let Some(me) = User::from_json(&boot["self"])
+        && !users.iter().any(|user| user.id == me.id)
+    {
+        users.push(me);
+    }
+
+    Ok(Boot {
+        self_id,
+        notify: NotifyPrefs::from_json(&boot["prefs"]["all_notifications_prefs"]),
+        team,
+        conversations,
+        users,
+        counts: counts_out,
+        sections,
+        starred,
+    })
+}
+
+async fn emoji(client: &Client) -> Result<HashMap<String, CustomEmoji>> {
+    let value = client.call("emoji.list", &[("include_categories", "false")]).await?;
+    let raw = value["emoji"].as_object().cloned().unwrap_or_default();
+    let mut out = HashMap::with_capacity(raw.len());
+    for (name, target) in &raw {
+        let Some(target) = target.as_str() else { continue };
+        let resolved = match target.strip_prefix("alias:") {
+            Some(alias) => match raw.get(alias).and_then(Value::as_str) {
+                Some(url) if !url.starts_with("alias:") => CustomEmoji::Url(url.to_owned()),
+                _ => match crate::richtext::emoji_by_name(alias, None) {
+                    Some(unicode) => CustomEmoji::Unicode(unicode),
+                    None => continue,
+                },
+            },
+            None => CustomEmoji::Url(target.to_owned()),
+        };
+        out.insert(name.clone(), resolved);
+    }
+    Ok(out)
+}

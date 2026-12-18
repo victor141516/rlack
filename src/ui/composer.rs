@@ -1,0 +1,617 @@
+//! The message box: Enter sends, Shift+Enter breaks the line, `@`, `#` and
+//! `:` suggest people, channels and emoji, and the toolbar opens the emoji
+//! picker.
+
+use std::ops::Range;
+
+use egui::text::{CCursor, CCursorRange};
+use egui::{
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke, Ui,
+    Vec2, pos2, vec2,
+};
+
+use super::view::{PickerTarget, ViewState};
+use super::{Action, attachments, format, widgets};
+use crate::backend::CustomEmoji;
+use crate::model::{ConvKind, Conversation};
+use crate::theme::{self, Icon};
+use crate::workspace::Workspace;
+
+pub struct Spec {
+    /// The draft's key: the channel, or `channel/thread_ts`.
+    pub key: String,
+    pub channel: String,
+    pub thread_ts: Option<String>,
+    pub placeholder: String,
+    /// In a thread: the conversation "Also send to" names.
+    pub broadcast_to: Option<String>,
+    pub margin: f32,
+}
+
+struct Suggestion {
+    label: String,
+    /// The part of `label` the typed query matched, highlighted.
+    matched: Option<Range<usize>>,
+    detail: String,
+    insert: String,
+    /// `(label, id)` of the person or channel the suggestion mentions.
+    mention: Option<(String, String)>,
+    picture: Picture,
+    /// A person who is active: a green dot after the name.
+    active: bool,
+}
+
+enum Picture {
+    /// A person's picture: its URL and the key its placeholder is drawn from.
+    Avatar(Option<String>, String),
+    Emoji(String),
+    Url(String),
+    Icon(Icon),
+}
+
+pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actions: &mut Vec<Action>) {
+    let edit_id = Id::unique(("composer", &spec.key));
+    let focused = ui.memory(|memory| memory.has_focus(edit_id));
+    let now = ui.input(|input| input.time);
+    attachments::intake(ui, ws, &spec.channel, &spec.key, spec.thread_ts.is_some(), focused, actions);
+    let staged = ws.staged.get(&spec.key).map_or(&[][..], Vec::as_slice);
+
+    let suggestions = {
+        let draft = view.draft(&spec.key);
+        if draft.dismissed.as_ref().is_some_and(|text| *text == draft.text) {
+            Vec::new()
+        } else {
+            suggest(ws, &spec.channel, &draft.text)
+        }
+    };
+    let mut accept: Option<usize> = None;
+    let mut send = false;
+    if focused {
+        let draft = view.draft(&spec.key);
+        if !suggestions.is_empty() {
+            draft.suggestion = draft.suggestion.min(suggestions.len() - 1);
+            ui.input_mut(|input| {
+                if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    draft.suggestion = (draft.suggestion + 1) % suggestions.len();
+                }
+                if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    draft.suggestion = (draft.suggestion + suggestions.len() - 1) % suggestions.len();
+                }
+                if input.consume_key(Modifiers::NONE, Key::Tab) || input.consume_key(Modifiers::NONE, Key::Enter) {
+                    accept = Some(draft.suggestion);
+                }
+                if input.consume_key(Modifiers::NONE, Key::Escape) {
+                    draft.dismissed = Some(draft.text.clone());
+                }
+            });
+        } else {
+            send = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+        }
+    }
+
+    let mut format_request = if focused { format::shortcut(ui) } else { None };
+    let format_bar = view.format_bar;
+    let mut toggle_bar = false;
+
+    let margin = spec.margin;
+    let mut frame_rect = Rect::NOTHING;
+    let mut toolbar_send = false;
+    let mut open_picker: Option<egui::Pos2> = None;
+    let mut changed = false;
+    let mut refocus = false;
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: margin as i8,
+            right: margin as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            let response = Frame::new()
+                .fill(theme::COMPOSER_BG)
+                .stroke(Stroke::new(1.0, if focused { theme::MUTED } else { theme::BORDER }))
+                .corner_radius(CornerRadius::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let draft = view.draft(&spec.key);
+                    if !staged.is_empty() {
+                        Frame::NONE
+                            .inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 2 })
+                            .show(ui, |ui| attachments::staged_strip(ui, staged, &spec.key, actions));
+                    }
+                    if format_bar {
+                        let active = format::active(ui.ctx(), edit_id, &draft.text);
+                        Frame::NONE
+                            .inner_margin(egui::Margin { left: 6, right: 8, top: 4, bottom: 0 })
+                            .show(ui, |ui| {
+                                if let Some(mark) = format::bar(ui, &active) {
+                                    format_request = Some(mark);
+                                }
+                            });
+                    }
+                    Frame::NONE
+                        .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 4 })
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("composer-scroll", &spec.key))
+                                .max_height(240.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    let mut layouter = format::layouter;
+                                    let output = egui::TextEdit::multiline(&mut draft.text)
+                                        .id(edit_id)
+                                        .layouter(&mut layouter)
+                                        .frame(Frame::NONE)
+                                        .font(theme::regular(15.0))
+                                        .text_color(theme::TEXT)
+                                        .hint_text(
+                                            egui::RichText::new(&spec.placeholder)
+                                                .font(theme::regular(15.0))
+                                                .color(theme::PLACEHOLDER),
+                                        )
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY)
+                                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                                        .show(ui);
+                                    changed = output.response.changed();
+                                });
+                        });
+                    // Files can't go to the channel from a thread.
+                    if let Some(target) = spec.broadcast_to.as_ref().filter(|_| staged.is_empty()) {
+                        Frame::NONE
+                            .inner_margin(egui::Margin { left: 10, right: 12, top: 2, bottom: 0 })
+                            .show(ui, |ui| {
+                                ui.checkbox(
+                                    &mut draft.broadcast,
+                                    egui::RichText::new(format!("Also send to {target}"))
+                                        .font(theme::regular(13.0))
+                                        .color(theme::MUTED),
+                                );
+                            });
+                    }
+                    let can_send = !draft.text.trim().is_empty() || !staged.is_empty();
+                    Frame::NONE
+                        .inner_margin(egui::Margin { left: 6, right: 8, top: 2, bottom: 6 })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let (plus, plus_response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                let hovered = plus_response.hovered();
+                                ui.painter().circle_filled(
+                                    plus.center(),
+                                    14.0,
+                                    Color32::from_white_alpha(if hovered { 30 } else { 15 }),
+                                );
+                                widgets::paint_icon(
+                                    ui,
+                                    Icon::Plus,
+                                    plus.center(),
+                                    18.0,
+                                    if hovered { theme::TEXT_STRONG } else { theme::TEXT_SECONDARY },
+                                );
+                                if widgets::named(plus_response, "Attach")
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Attach")
+                                    .clicked()
+                                {
+                                    actions.push(Action::Files(attachments::FileAction::Pick { key: spec.key.clone() }));
+                                }
+                                let emoji = widgets::icon_button(ui, Icon::Smile, 18.0, 30.0, theme::MUTED, "Emoji");
+                                if emoji.clicked() {
+                                    open_picker = Some(emoji.rect.left_top());
+                                }
+                                let at =
+                                    widgets::icon_button(ui, Icon::At, 18.0, 30.0, theme::MUTED, "Mention someone");
+                                if at.clicked() {
+                                    if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
+                                        draft.text.push(' ');
+                                    }
+                                    draft.text.push('@');
+                                    refocus = true;
+                                }
+                                let (sep, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+                                ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, theme::BORDER_SOFT));
+                                let (aa, aa_response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                if format_bar || aa_response.hovered() {
+                                    ui.painter().rect_filled(aa, CornerRadius::same(6), Color32::from_white_alpha(18));
+                                }
+                                ui.painter().text(
+                                    aa.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Aa",
+                                    theme::regular(15.0),
+                                    if format_bar || aa_response.hovered() { theme::TEXT_STRONG } else { theme::MUTED },
+                                );
+                                let label = if format_bar { "Hide formatting" } else { "Show formatting" };
+                                if widgets::named(aa_response, label)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(label)
+                                    .clicked()
+                                {
+                                    toggle_bar = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if can_send {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(8),
+                                            if response.hovered() {
+                                                Color32::from_rgb(0x14, 0x8f, 0x6c)
+                                            } else {
+                                                theme::SEND
+                                            },
+                                        );
+                                    }
+                                    widgets::paint_icon(
+                                        ui,
+                                        Icon::ArrowUp,
+                                        rect.center(),
+                                        16.0,
+                                        if can_send { Color32::WHITE } else { theme::BORDER },
+                                    );
+                                    let response = widgets::named(response, "Send now");
+                                    if can_send && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        toolbar_send = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            frame_rect = response.response.rect;
+        });
+
+    if toggle_bar {
+        view.format_bar = !view.format_bar;
+    }
+    changed |= format::after(ui, edit_id, &mut view.draft(&spec.key).text, format_request);
+
+    // Typing indicator, in the strip under the box.
+    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let typists = ws.typists(&spec.channel, spec.thread_ts.as_deref(), now);
+    if !typists.is_empty() {
+        let text = match typists.as_slice() {
+            [one] => format!("{one} is typing…"),
+            [one, two] => format!("{one} and {two} are typing…"),
+            _ => "Several people are typing…".to_owned(),
+        };
+        ui.painter().text(
+            pos2(strip.left() + margin + 4.0, strip.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            theme::bold(12.0),
+            theme::MUTED,
+        );
+    }
+
+    if refocus {
+        view.focus = Some(spec.key.clone());
+    }
+    if view.focus.as_deref() == Some(spec.key.as_str()) {
+        view.focus = None;
+        ui.memory_mut(|memory| memory.request_focus(edit_id));
+        let text = view.draft(&spec.key).text.clone();
+        move_cursor_to_end(ui, edit_id, &text);
+    }
+
+    if let Some(pos) = open_picker {
+        actions.push(Action::Picker(PickerTarget::Composer { key: spec.key.clone() }, pos));
+    }
+
+    // Suggestions float above the box.
+    if !suggestions.is_empty() && focused {
+        let selected = view.draft(&spec.key).suggestion.min(suggestions.len() - 1);
+        if let Some(clicked) = suggestion_list(ui, frame_rect, &suggestions, selected) {
+            accept = Some(clicked);
+        }
+    }
+    if let Some(index) = accept
+        && let Some(suggestion) = suggestions.get(index)
+    {
+        let draft = view.draft(&spec.key);
+        let start = token_start(&draft.text);
+        draft.text.truncate(start);
+        draft.text.push_str(&suggestion.insert);
+        if let Some(mention) = &suggestion.mention
+            && !draft.mentions.contains(mention)
+        {
+            draft.mentions.push(mention.clone());
+        }
+        draft.suggestion = 0;
+        let text = draft.text.clone();
+        move_cursor_to_end(ui, edit_id, &text);
+        ui.memory_mut(|memory| memory.request_focus(edit_id));
+    }
+
+    if changed && now - view.last_typing > 3.0 && !view.draft(&spec.key).text.is_empty() {
+        view.last_typing = now;
+        actions.push(Action::Typing {
+            channel: spec.channel.clone(),
+            thread_ts: spec.thread_ts.clone(),
+        });
+    }
+
+    if send || toolbar_send {
+        let draft = view.draft(&spec.key);
+        let text = draft.text.trim().to_owned();
+        if !text.is_empty() || !staged.is_empty() {
+            actions.push(Action::Send {
+                channel: spec.channel.clone(),
+                thread_ts: spec.thread_ts.clone(),
+                text,
+                broadcast: spec.thread_ts.is_some() && draft.broadcast,
+                mentions: std::mem::take(&mut draft.mentions),
+            });
+            draft.text.clear();
+            draft.broadcast = false;
+            ui.memory_mut(|memory| memory.request_focus(edit_id));
+        }
+    }
+}
+
+fn move_cursor_to_end(ui: &Ui, id: Id, text: &str) {
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+        let end = CCursor::new(text.chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::one(end)));
+        state.store(ui.ctx(), id);
+    }
+}
+
+/// Where the word being typed starts.
+fn token_start(text: &str) -> usize {
+    text.rfind(char::is_whitespace).map_or(0, |index| {
+        index + text[index..].chars().next().map_or(1, char::len_utf8)
+    })
+}
+
+/// Where `query` sits in `label`, ignoring case, offset by `skip` bytes of
+/// sigil (`@`, `#`, `:`).
+fn found(label: &str, query: &str, skip: usize) -> Option<Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let at = label[skip..].to_lowercase().find(query)?;
+    Some(skip + at..skip + at + query.len())
+}
+
+/// What the word being typed in `channel`'s composer could become: people
+/// (and, in a channel, `@channel` and `@here` first), channels, or emoji
+/// (the most used first), as Slack lists them.
+fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
+    let token = &text[token_start(text)..];
+    let mut out = Vec::new();
+    if let Some(query) = token.strip_prefix('@') {
+        let query = query.to_lowercase();
+        if ws.conversation(channel).is_some_and(Conversation::is_channel) {
+            for (range, detail) in [
+                ("channel", "Notify everyone in this channel."),
+                ("here", "Notify every online member in this channel."),
+            ] {
+                if range.starts_with(&query) {
+                    let label = format!("@{range}");
+                    out.push(Suggestion {
+                        matched: found(&label, &query, 1),
+                        label,
+                        detail: detail.to_owned(),
+                        insert: format!("@{range} "),
+                        mention: None,
+                        picture: Picture::Icon(Icon::Megaphone),
+                        active: false,
+                    });
+                }
+            }
+        }
+        let mut people: Vec<_> = ws
+            .users
+            .values()
+            .filter(|user| !user.deleted && user.id != "USLACKBOT")
+            .filter(|user| {
+                // Apps only when asked for by name, as Slack lists them.
+                (query.is_empty() && !user.is_app())
+                    || user.label().to_lowercase().contains(&query)
+                    || user.name.to_lowercase().starts_with(&query)
+                    || user.real_name.to_lowercase().contains(&query)
+            })
+            .collect();
+        people.sort_by_key(|user| (!user.label().to_lowercase().starts_with(&query), user.label().to_lowercase()));
+        for user in people.into_iter().take(8) {
+            let label = user.label().to_owned();
+            let detail = if user.id == ws.self_id {
+                "(you)".to_owned()
+            } else if user.real_name != label {
+                user.real_name.clone()
+            } else {
+                String::new()
+            };
+            out.push(Suggestion {
+                matched: found(&label, &query, 0),
+                insert: format!("@{label} "),
+                detail,
+                mention: Some((label.clone(), user.id.clone())),
+                picture: Picture::Avatar(user.avatar.clone(), user.id.clone()),
+                active: !user.is_app() && ws.is_active(&user.id),
+                label,
+            });
+        }
+    } else if let Some(query) = token.strip_prefix('#') {
+        let query = query.to_lowercase();
+        let mut channels: Vec<&Conversation> = ws
+            .conversations
+            .iter()
+            .filter(|c| c.is_channel() && !c.is_archived && c.name.to_lowercase().contains(&query))
+            .collect();
+        // Yours first, then by how early the name matches, then by name.
+        channels.sort_by_key(|c| (!c.is_member, c.name.to_lowercase().find(&query), c.name.to_lowercase()));
+        for conversation in channels.into_iter().take(8) {
+            let private = matches!(conversation.kind, ConvKind::Channel { private: true });
+            out.push(Suggestion {
+                matched: found(&conversation.name, &query, 0),
+                label: conversation.name.clone(),
+                detail: String::new(),
+                insert: format!("#{} ", conversation.name),
+                mention: Some((conversation.name.clone(), conversation.id.clone())),
+                picture: Picture::Icon(if private { Icon::Lock } else { Icon::Hash }),
+                active: false,
+            });
+        }
+    } else if let Some(query) = token.strip_prefix(':')
+        && query.len() >= 2
+        && !query.contains(':')
+    {
+        let query = query.to_lowercase();
+        let rank = |name: &str| ws.emoji_prefs.frequent.iter().position(|used| used == name).unwrap_or(usize::MAX);
+        let mut standard: Vec<(&'static emojis::Emoji, &'static str)> = emojis::iter()
+            .filter_map(|emoji| emoji.shortcodes().find(|code| code.starts_with(&query)).map(|code| (emoji, code)))
+            .collect();
+        standard.sort_by_key(|(_, code)| rank(code));
+        for (emoji, code) in standard.into_iter().take(8) {
+            let label = format!(":{code}:");
+            out.push(Suggestion {
+                matched: found(&label, &query, 1),
+                label,
+                detail: String::new(),
+                insert: format!(":{code}: "),
+                mention: None,
+                picture: Picture::Emoji(emoji.as_str().to_owned()),
+                active: false,
+            });
+        }
+        let mut custom: Vec<(&String, &CustomEmoji)> = ws
+            .emoji
+            .iter()
+            .filter(|(name, _)| name.starts_with(&query))
+            .collect();
+        custom.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, target) in custom.into_iter().take(10usize.saturating_sub(out.len())) {
+            let label = format!(":{name}:");
+            out.push(Suggestion {
+                matched: found(&label, &query, 1),
+                label,
+                detail: String::new(),
+                insert: format!(":{name}: "),
+                mention: None,
+                picture: match target {
+                    CustomEmoji::Url(url) => Picture::Url(url.clone()),
+                    CustomEmoji::Unicode(text) => Picture::Emoji(text.clone()),
+                },
+                active: false,
+            });
+        }
+    }
+    out
+}
+
+/// The suggestions above the box, as Slack lists them: the selected row
+/// lighter with an "Enter" key cap, the typed part highlighted, and the
+/// keys to use at the foot.
+fn suggestion_list(ui: &Ui, anchor: Rect, suggestions: &[Suggestion], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    egui::Area::new(Id::unique("composer-suggestions"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_top() - vec2(0.0, 4.0))
+        .pivot(Align2::LEFT_BOTTOM)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(theme::POPUP_BG)
+                .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(ui.visuals().popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(anchor.width().min(420.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(6.0);
+                    for (index, suggestion) in suggestions.iter().enumerate() {
+                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                        let chosen = index == selected;
+                        if chosen || response.hovered() {
+                            ui.painter().rect_filled(rect, 0.0, theme::SUGGESTION_SELECTED);
+                        }
+                        let mut x = rect.left() + 16.0;
+                        let cell = Rect::from_center_size(pos2(x + 10.0, rect.center().y), Vec2::splat(20.0));
+                        match &suggestion.picture {
+                            Picture::Avatar(url, key) => {
+                                widgets::paint_avatar(ui, cell, url.as_deref(), key, &suggestion.label, 4.0);
+                            }
+                            Picture::Emoji(text) => fastframe_emoji::paint_cluster(ui, text, cell),
+                            Picture::Url(url) => {
+                                egui::Image::new(url.as_str()).show_loading_spinner(false).paint_at(ui, cell);
+                            }
+                            Picture::Icon(icon) => widgets::paint_icon(ui, *icon, cell.center(), 16.0, theme::TEXT),
+                        }
+                        x += 28.0;
+                        let label = highlighted(ui, &suggestion.label, suggestion.matched.clone());
+                        let mut after = x + label.size().x + 8.0;
+                        ui.painter()
+                            .galley(pos2(x, rect.center().y - label.size().y / 2.0), label, theme::TEXT_STRONG);
+                        if !suggestion.detail.is_empty() {
+                            after = ui
+                                .painter()
+                                .text(
+                                    pos2(after, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &suggestion.detail,
+                                    theme::regular(15.0),
+                                    theme::TEXT_SECONDARY,
+                                )
+                                .right()
+                                + 8.0;
+                        }
+                        if suggestion.active {
+                            widgets::presence_dot(ui, pos2(after + 3.0, rect.center().y), 4.0, true, theme::POPUP_BG);
+                        }
+                        if chosen {
+                            let cap = ui.painter().layout_no_wrap("Enter".to_owned(), theme::bold(13.0), theme::TEXT_STRONG);
+                            let chip = Rect::from_min_size(
+                                pos2(rect.right() - 16.0 - cap.size().x - 12.0, rect.center().y - 11.0),
+                                vec2(cap.size().x + 12.0, 22.0),
+                            );
+                            ui.painter().rect_filled(chip, CornerRadius::same(4), theme::MAIN_BG);
+                            ui.painter()
+                                .galley(chip.center() - cap.size() / 2.0, cap, theme::TEXT_STRONG);
+                        }
+                        if response.clicked() {
+                            clicked = Some(index);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let (foot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        foot,
+                        CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 },
+                        theme::MAIN_BG,
+                    );
+                    let mut x = foot.left() + 16.0;
+                    for (keys, what) in [("↑ ↓", "to navigate"), ("↵", "to select"), ("esc", "to dismiss")] {
+                        x = ui
+                            .painter()
+                            .text(pos2(x, foot.center().y), Align2::LEFT_CENTER, keys, theme::bold(13.0), theme::TEXT)
+                            .right()
+                            + 5.0;
+                        x = ui
+                            .painter()
+                            .text(pos2(x, foot.center().y), Align2::LEFT_CENTER, what, theme::regular(13.0), theme::TEXT_SECONDARY)
+                            .right()
+                            + 16.0;
+                    }
+                });
+        });
+    clicked
+}
+
+/// A suggestion's bold label with the typed part marked, as Slack marks it.
+fn highlighted(ui: &Ui, label: &str, matched: Option<Range<usize>>) -> std::sync::Arc<egui::Galley> {
+    let plain = egui::text::TextFormat::simple(theme::bold(15.0), theme::TEXT_STRONG);
+    let mut job = egui::text::LayoutJob::default();
+    match matched.filter(|range| label.is_char_boundary(range.start) && label.is_char_boundary(range.end)) {
+        Some(range) => {
+            job.append(&label[..range.start], 0.0, plain.clone());
+            let mut mark = egui::text::TextFormat::simple(theme::bold(15.0), theme::MENTION_SELF);
+            mark.background = theme::MENTION_SELF_BG;
+            job.append(&label[range.clone()], 0.0, mark);
+            job.append(&label[range.end..], 0.0, plain);
+        }
+        None => job.append(label, 0.0, plain),
+    }
+    ui.painter().layout_job(job)
+}
