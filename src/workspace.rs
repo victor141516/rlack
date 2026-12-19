@@ -2,7 +2,7 @@
 //! it, and the view state of its window.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::auth::Credentials;
 use crate::backend::{
@@ -35,6 +35,29 @@ pub struct History {
     pub loading: bool,
     pub loaded: bool,
     pub error: Option<String>,
+    /// Loaded before the connection dropped while not on screen: messages
+    /// may be missing, so opening it fetches the latest again.
+    pub stale: bool,
+}
+
+/// How many conversations are fetched ahead once the workspace is ready.
+const PREFETCH: usize = 12;
+
+/// The conversations to fetch ahead, first first: those the sidebar shows
+/// (but `current`), the ones with something unread before the rest, each
+/// by latest activity, up to [`PREFETCH`].
+fn prefetch_order(conversations: &[Conversation], current: Option<&str>) -> Vec<String> {
+    let mut candidates: Vec<&Conversation> = conversations
+        .iter()
+        .filter(|c| match &c.kind {
+            ConvKind::Channel { .. } => c.is_member && !c.is_archived,
+            _ => (c.is_open || c.has_unreads) && !c.is_archived,
+        })
+        .filter(|c| current != Some(c.id.as_str()))
+        .collect();
+    let unread = |c: &Conversation| c.has_unreads || c.mentions > 0;
+    candidates.sort_by(|a, b| unread(b).cmp(&unread(a)).then_with(|| b.latest.cmp(&a.latest)));
+    candidates.into_iter().take(PREFETCH).map(|c| c.id.clone()).collect()
 }
 
 #[derive(Default)]
@@ -248,6 +271,10 @@ pub struct Workspace {
     pub places: Places,
     /// Threads open in windows of their own, as `(channel, thread ts)`.
     pub thread_windows: Vec<(String, String)>,
+    /// Conversations to fetch ahead, so they open without a wait.
+    prefetch: VecDeque<String>,
+    /// The one fetched ahead now.
+    prefetching: Option<String>,
     pub histories: HashMap<String, History>,
     pub threads: HashMap<(String, String), Thread>,
     pub current: Option<String>,
@@ -331,6 +358,8 @@ impl Workspace {
             dnd: Dnd::default(),
             places: Places::default(),
             thread_windows: Vec::new(),
+            prefetch: VecDeque::new(),
+            prefetching: None,
             histories: HashMap::new(),
             threads: HashMap::new(),
             current: None,
@@ -570,15 +599,52 @@ impl Workspace {
         }
     }
 
-    /// Fetches a conversation's latest messages unless they are here.
+    /// Fetches a conversation's latest messages unless they are here and
+    /// current.
     fn load_history(&mut self, channel: &str) {
         let history = self.histories.entry(channel.to_owned()).or_default();
-        if !history.loaded && !history.loading {
+        if (!history.loaded || history.stale) && !history.loading {
             history.loading = true;
+            history.stale = false;
             self.backend.send(Command::LoadHistory {
                 channel: channel.to_owned(),
                 before: None,
             });
+        }
+    }
+
+    /// Queues the conversations likely to be opened next, and starts on
+    /// them.
+    fn plan_prefetch(&mut self) {
+        self.prefetch = prefetch_order(&self.conversations, self.current.as_deref()).into();
+        self.prefetch_next();
+    }
+
+    /// Fetches the next queued conversation, one at a time, and not while
+    /// the one on screen is loading: what the person opens goes first.
+    fn prefetch_next(&mut self) {
+        let on_screen_loading = self
+            .current
+            .as_ref()
+            .and_then(|channel| self.histories.get(channel))
+            .is_some_and(|history| history.loading);
+        if self.prefetching.is_some() || on_screen_loading {
+            return;
+        }
+        while let Some(channel) = self.prefetch.pop_front() {
+            if self.histories.get(&channel).is_some_and(|h| h.loaded || h.loading) {
+                continue;
+            }
+            self.load_history(&channel);
+            self.prefetching = Some(channel);
+            return;
+        }
+    }
+
+    /// Fetches a conversation the pointer rests on, unless it is here.
+    pub fn prefetch(&mut self, channel: &str) {
+        if !self.histories.contains_key(channel) {
+            self.load_history(channel);
         }
     }
 
@@ -1443,6 +1509,19 @@ impl Workspace {
         self.backend.send(Command::FetchMembers(channel.to_owned()));
     }
 
+    /// A conversation's history arrived (`ok`) or failed: the next one may
+    /// be fetched ahead. A failed fetch ahead (Slack's rate limit, say)
+    /// ends the fetching ahead.
+    fn prefetched(&mut self, channel: &str, ok: bool) {
+        if self.prefetching.as_deref() == Some(channel) {
+            self.prefetching = None;
+            if !ok {
+                self.prefetch.clear();
+            }
+        }
+        self.prefetch_next();
+    }
+
     /// The message at `ts` when its conversation or a thread of it is here.
     fn find_message(&self, channel: &str, ts: &str) -> Option<&Message> {
         let in_history = self
@@ -1560,6 +1639,7 @@ impl Workspace {
                         self.open(&first);
                     }
                 }
+                self.plan_prefetch();
             }
             Event::BootFailed { error, auth } => self.status = Status::Failed { error, auth },
             Event::Emoji(map) => self.emoji = map,
@@ -1594,11 +1674,13 @@ impl Workspace {
                     history.messages.sort_by(|a, b| a.time().total_cmp(&b.time()));
                 }
                 self.note_people(&channel);
+                self.prefetched(&channel, true);
             }
             Event::HistoryFailed { channel, error } => {
-                let history = self.histories.entry(channel).or_default();
+                let history = self.histories.entry(channel.clone()).or_default();
                 history.loading = false;
                 history.error = Some(error);
+                self.prefetched(&channel, false);
             }
             Event::Replies {
                 channel,
@@ -1827,14 +1909,20 @@ impl Workspace {
                 }
                 if state == ConnState::Connected && self.was_offline {
                     self.was_offline = false;
-                    // Catch up on what arrived while we were away.
+                    // Catch up on what arrived while we were away: the
+                    // conversation on screen now, the others once opened.
                     for (channel, history) in &mut self.histories {
-                        if history.loaded && Some(channel) == self.current.as_ref() {
+                        if !history.loaded {
+                            continue;
+                        }
+                        if Some(channel) == self.current.as_ref() {
                             history.loading = true;
                             self.backend.send(Command::LoadHistory {
                                 channel: channel.clone(),
                                 before: None,
                             });
+                        } else {
+                            history.stale = true;
                         }
                     }
                 }
@@ -2356,4 +2444,39 @@ fn insert(messages: &mut Vec<Message>, message: Message) {
         .rposition(|m| m.time() <= message.time())
         .map_or(0, |index| index + 1);
     messages.insert(position, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conversation(json: serde_json::Value, latest: &str, unread: bool) -> Conversation {
+        let mut c = Conversation::from_json(&json).unwrap();
+        c.latest = latest.to_owned();
+        c.has_unreads = unread;
+        c
+    }
+
+    #[test]
+    fn prefetch_takes_unread_then_recent_sidebar_conversations() {
+        let mut conversations = vec![
+            conversation(serde_json::json!({"id": "C_OPEN", "is_channel": true}), "9", true),
+            conversation(serde_json::json!({"id": "C_OLD", "is_channel": true}), "1", false),
+            conversation(serde_json::json!({"id": "C_NEW", "is_channel": true}), "5", false),
+            conversation(serde_json::json!({"id": "C_UNREAD", "is_channel": true}), "2", true),
+            conversation(serde_json::json!({"id": "C_LEFT", "is_channel": true, "is_member": false}), "8", true),
+            conversation(serde_json::json!({"id": "C_GONE", "is_channel": true, "is_archived": true}), "8", true),
+            conversation(serde_json::json!({"id": "D_CLOSED", "is_im": true, "user": "U1", "is_open": false}), "7", false),
+            conversation(serde_json::json!({"id": "D_UNREAD_CLOSED", "is_im": true, "user": "U2", "is_open": false}), "1", true),
+        ];
+        assert_eq!(
+            prefetch_order(&conversations, Some("C_OPEN")),
+            ["C_UNREAD", "D_UNREAD_CLOSED", "C_NEW", "C_OLD"]
+        );
+
+        conversations.extend((0..20).map(|n| {
+            conversation(serde_json::json!({"id": format!("C{n:02}"), "is_channel": true}), &format!("{n:02}"), false)
+        }));
+        assert_eq!(prefetch_order(&conversations, None).len(), PREFETCH);
+    }
 }

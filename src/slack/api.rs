@@ -62,6 +62,9 @@ impl Client {
 
     /// Calls `method` with `params`, retrying once after a rate limit.
     pub async fn call(&self, method: &str, params: &[(&str, &str)]) -> Result<Value> {
+        // The method and its conversation, never the token.
+        let channel = params.iter().find(|(key, _)| *key == "channel").map_or("", |(_, value)| *value);
+        log::debug!("api {method} {channel}");
         for attempt in 0..3 {
             let mut form = reqwest::multipart::Form::new().text("token", self.creds.token.clone());
             for (key, value) in params {

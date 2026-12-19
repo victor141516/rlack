@@ -46,6 +46,8 @@ pub enum Action {
     /// Opens a thread in a window of its own, or brings that window forward.
     OpenThreadWindow { channel: String, ts: String },
     LoadOlder(String),
+    /// Fetches a conversation ahead: the pointer rests on it.
+    Prefetch(String),
     Send {
         channel: String,
         thread_ts: Option<String>,
@@ -619,6 +621,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
             }
         }
         Action::LoadOlder(channel) => ws.load_older(&channel),
+        Action::Prefetch(channel) => ws.prefetch(&channel),
         Action::Send { channel, text, mentions, .. } if channel == crate::workspace::NEW_MESSAGE => {
             ws.send_new_message(&text, &mentions, ctx);
         }

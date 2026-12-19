@@ -73,8 +73,11 @@ pub fn show(
                     if collapsed && !selected && !conversation.has_unreads && conversation.mentions == 0 {
                         continue;
                     }
-                    if item(ui, ws, conversation, selected).clicked() {
+                    let response = item(ui, ws, conversation, selected);
+                    if response.clicked() {
                         actions.push(Action::Open(conversation.id.clone()));
+                    } else if !ws.histories.contains_key(&conversation.id) && resting_on(ui, &response) {
+                        actions.push(Action::Prefetch(conversation.id.clone()));
                     }
                 }
                 if section.id == "channels" && !collapsed {
@@ -396,6 +399,28 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         items: apps,
     });
     out
+}
+
+/// How long the pointer rests on a conversation before it is fetched ahead
+/// of the click that likely follows.
+const HOVER_PREFETCH: f64 = 0.12;
+
+/// The pointer has rested on `response` for [`HOVER_PREFETCH`], rather than
+/// passing over it on the way elsewhere.
+fn resting_on(ui: &Ui, response: &egui::Response) -> bool {
+    let id = response.id.with("resting-since");
+    if !response.hovered() {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return false;
+    }
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || now));
+    let left = HOVER_PREFETCH - (now - since);
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return false;
+    }
+    true
 }
 
 /// Slack's order for direct messages: the unread ones first, then the
