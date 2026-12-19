@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     );
     content.spacing_mut().item_spacing = vec2(4.0, 0.0);
     if let Some(due) = saved {
-        saved_line(&mut content, left + GUTTER + AVATAR, due);
+        saved_line(&mut content, left + GUTTER + AVATAR, due, actions);
     }
     let header_top = content.cursor().top();
 
@@ -215,17 +215,38 @@ fn time_link(
 }
 
 /// Slack's line above a message you saved: a bookmark at the right of the
-/// avatar column, "Saved for later", and when its reminder is due.
-fn saved_line(ui: &mut Ui, icon_right: f32, due: i64) {
+/// avatar column, "Saved for later", when its reminder is due, and a "View
+/// Saved" link to the Saved view.
+fn saved_line(ui: &mut Ui, icon_right: f32, due: i64, actions: &mut Vec<Action>) {
     let mut text = "Saved for later".to_owned();
     if due > 0 {
         text.push_str(" • ");
         text.push_str(&due_label(due, chrono::Utc::now().timestamp()));
     }
+    text.push_str(" · ");
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     widgets::paint_icon(ui, Icon::BookmarkFilled, pos2(icon_right - 7.0, rect.center().y), 13.0, theme::LINK);
-    ui.painter()
-        .text(rect.left_center(), Align2::LEFT_CENTER, text, theme::bold(13.0), theme::LINK);
+    let font = theme::bold(13.0);
+    let said = ui
+        .painter()
+        .text(rect.left_center(), Align2::LEFT_CENTER, text, font.clone(), theme::LINK);
+    let link = ui.painter().text(
+        pos2(said.right(), rect.center().y),
+        Align2::LEFT_CENTER,
+        "View Saved",
+        font,
+        theme::LINK,
+    );
+    let response = ui
+        .interact(link, ui.scope_id().with("view-saved"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter()
+            .hline(link.x_range(), link.bottom() - 1.0, Stroke::new(1.0, theme::LINK));
+    }
+    if widgets::named(response, "View Saved").clicked() {
+        actions.push(Action::ShowSaved);
+    }
 }
 
 /// `Due in 8 minutes`, `Due in 3 hours`, `Due Dec 22nd at 9:00 AM`, or
@@ -1148,23 +1169,7 @@ fn toolbar_ui(
     actions: &mut Vec<Action>,
 ) {
     let message = row.message;
-    let painter = ui.painter().clone();
-    painter.add(
-        egui::Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: Color32::from_black_alpha(90),
-        }
-        .as_shape(rect, CornerRadius::same(8)),
-    );
-    painter.rect(
-        rect,
-        CornerRadius::same(8),
-        theme::MAIN_BG,
-        Stroke::new(1.0, theme::BORDER_SOFT),
-        StrokeKind::Inside,
-    );
+    paint_toolbar(ui, rect);
     let mut bar = ui.new_child(
         UiBuilder::new()
             .max_rect(rect.shrink(4.0))
@@ -1244,9 +1249,30 @@ fn toolbar_ui(
     }
 }
 
+/// The hover toolbar's raised box, shadow and border.
+pub(super) fn paint_toolbar(ui: &Ui, rect: Rect) {
+    let painter = ui.painter();
+    painter.add(
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        }
+        .as_shape(rect, CornerRadius::same(8)),
+    );
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        theme::MAIN_BG,
+        Stroke::new(1.0, theme::BORDER_SOFT),
+        StrokeKind::Inside,
+    );
+}
+
 /// A toolbar button: `icon` on Slack's soft tile when hovered, `label`
 /// as its tooltip and name.
-fn tool_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
+pub(super) fn tool_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     let hovered = response.hovered();
     if hovered {

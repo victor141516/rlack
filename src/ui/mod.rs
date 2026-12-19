@@ -18,6 +18,7 @@ pub mod new_message;
 pub mod picker;
 pub mod profile;
 pub mod rail;
+pub mod saved;
 pub mod search;
 pub mod sidebar;
 pub mod text;
@@ -106,6 +107,17 @@ pub enum Action {
     MoreFiles,
     ShowThreads,
     ShowDrafts,
+    ShowSaved,
+    /// Opens a saved message beside the Saved list (Slack's split view).
+    OpenSaved { channel: String, ts: String },
+    /// Goes to a saved message in its conversation (or thread).
+    OpenSavedInHome { channel: String, ts: String },
+    /// Takes a message out of your Saved list, saying so.
+    ClearSaved { channel: String, ts: String },
+    /// Empties the Saved view, once confirmed.
+    ClearAllSaved,
+    /// Closes the conversation beside the Saved list.
+    CloseSplit,
     /// Opens the conversation (and thread) of a draft; a Slack draft
     /// comes as `(id, text)` to move into that composer.
     OpenDraft { channel: String, thread_ts: Option<String>, saved: Option<(String, String)> },
@@ -220,6 +232,7 @@ fn overlays(
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
+        saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
 
@@ -273,6 +286,7 @@ fn go(ws: &mut Workspace, place: crate::workspace::Place, ctx: &egui::Context) {
         Place::Conversation(channel) => apply(ws, Action::Open(channel), ctx),
         Place::Threads => ws.show_threads(),
         Place::Drafts => ws.show_drafts(),
+        Place::Saved => ws.show_saved(),
         Place::Files => {
             ws.view.sidebar = SidebarMode::Files;
             ws.open_files();
@@ -313,6 +327,10 @@ fn workspace(
         side_panel(ui, |ui| profile::panel(ui, ws, view, &user, actions));
     } else if let Some((channel, ts)) = ws.thread.clone() {
         side_panel(ui, |ui| thread::show(ui, ws, view, &channel, &ts, false, actions));
+    } else if ws.pane == Pane::Saved
+        && let Some(channel) = ws.split.clone()
+    {
+        side_panel(ui, |ui| channel::conversation(ui, ws, view, &channel, true, actions));
     }
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(theme::MAIN_BG))
@@ -323,6 +341,7 @@ fn workspace(
             Pane::Files => files::show(ui, ws, view, actions),
             Pane::Threads => threads_view::show(ui, ws, view, actions),
             Pane::Drafts => drafts::show(ui, ws, view, actions),
+            Pane::Saved => saved::show(ui, ws, view, actions),
             Pane::Directory => browse::page(ui, ws, view, actions),
         });
 }
@@ -540,8 +559,12 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::MoreFiles => ws.more_files(),
         Action::OpenResult { channel, ts, thread_ts } => {
             apply(ws, Action::Open(channel.clone()), ctx);
-            if let Some(thread_ts) = thread_ts.filter(|thread| *thread != ts) {
-                ws.open_thread(&channel, &thread_ts);
+            match thread_ts.filter(|thread| *thread != ts) {
+                Some(thread_ts) => ws.open_thread(&channel, &thread_ts),
+                // The conversation goes to the message.
+                None => {
+                    ws.view.jump.insert(channel, crate::model::ts_seconds(&ts));
+                }
             }
         }
         Action::ActivityFilter { tab, unread_only } => ws.load_activity(tab, unread_only),
@@ -598,6 +621,30 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Files(action) => attachments::apply(ws, action, ctx),
         Action::ShowThreads => ws.show_threads(),
         Action::ShowDrafts => ws.show_drafts(),
+        Action::ShowSaved => ws.show_saved(),
+        Action::OpenSaved { channel, ts } => ws.open_saved(&channel, &ts),
+        Action::OpenSavedInHome { channel, ts } => {
+            let thread_ts = ws.saved_thread(&channel, &ts);
+            apply(ws, Action::OpenResult { channel, ts, thread_ts }, ctx);
+        }
+        Action::ClearSaved { channel, ts } => {
+            ws.set_saved(&channel, &ts, false);
+            ws.toast("Saved item cleared".to_owned(), ctx);
+        }
+        Action::ClearAllSaved => {
+            let items: Vec<(String, String)> = ws
+                .saved_items()
+                .into_iter()
+                .map(|item| (item.channel.clone(), item.ts.clone()))
+                .collect();
+            for (channel, ts) in items {
+                ws.set_saved(&channel, &ts, false);
+            }
+        }
+        Action::CloseSplit => {
+            ws.split = None;
+            ws.saved_open = None;
+        }
         Action::HistoryBack => {
             if let Some(place) = ws.go_back() {
                 go(ws, place, ctx);

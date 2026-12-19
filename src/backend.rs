@@ -103,6 +103,8 @@ pub enum Command {
     LoadSent { user: String },
     /// Every message in your Saved list.
     LoadSaved,
+    /// The saved messages at these `(channel, ts)`, for the Saved view.
+    LoadSavedMessages(Vec<(String, String)>),
     /// Adds a message to your Saved list (`true`) or takes it out.
     Save { channel: String, ts: String, on: bool },
     /// Saves a message with a reminder at `due` (Unix seconds).
@@ -358,6 +360,8 @@ pub enum Event {
     ListingFailed { listing: Listing, error: String },
     /// Your whole Saved list, as Slack has it now.
     Saved(Vec<SavedItem>),
+    /// Saved messages asked for, `None` for those Slack no longer has.
+    SavedMessages(Vec<((String, String), Option<Message>)>),
     /// A message was forwarded to this conversation.
     Forwarded(String),
     ForwardFailed(String),
@@ -1304,6 +1308,35 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             ));
         }
         Command::LoadSaved => events.emit(Event::Saved(saved_list(client).await?)),
+        Command::LoadSavedMessages(keys) => {
+            let mut found = Vec::with_capacity(keys.len());
+            for (channel, ts) in keys {
+                // The replies of the message itself: works for a thread's
+                // reply as for any other message.
+                let params = [
+                    ("channel", channel.as_str()),
+                    ("ts", ts.as_str()),
+                    ("oldest", ts.as_str()),
+                    ("latest", ts.as_str()),
+                    ("inclusive", "true"),
+                    ("limit", "1"),
+                ];
+                let message = match client.call("conversations.replies", &params).await {
+                    Ok(value) => value["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Message::from_json)
+                        .find(|message| message.ts == ts),
+                    Err(error) => {
+                        log::warn!("saved message {channel}/{ts}: {error}");
+                        None
+                    }
+                };
+                found.push(((channel, ts), message));
+            }
+            events.emit(Event::SavedMessages(found));
+        }
         Command::Save { channel, ts, on } => {
             let method = if on { "saved.add" } else { "saved.delete" };
             let params = [("item_type", "message"), ("item_id", channel.as_str()), ("ts", ts.as_str())];

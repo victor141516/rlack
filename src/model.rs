@@ -518,6 +518,12 @@ pub struct SavedItem {
     pub channel: String,
     pub ts: String,
     pub due: i64,
+    /// When it was saved (Unix seconds): the Saved view lists the newest
+    /// first.
+    pub created: i64,
+    /// A to-do (one given a reminder) rather than only saved: Slack lists
+    /// it under To-dos, not Saved.
+    pub todo: bool,
 }
 
 impl SavedItem {
@@ -534,6 +540,8 @@ impl SavedItem {
             channel: value["item_id"].as_str()?.to_owned(),
             ts: value["ts"].as_str()?.to_owned(),
             due: value["date_due"].as_i64().unwrap_or(0),
+            created: value["date_created"].as_i64().unwrap_or(0),
+            todo: value["todo_state"].as_str().is_some_and(|state| state != "saved"),
         })
     }
 }
@@ -1415,8 +1423,20 @@ mod tests {
         assert_eq!(
             parsed,
             [
-                SavedItem { channel: "C0CTUMR2PSP".into(), ts: "1797621795.610849".into(), due: 1797628506 },
-                SavedItem { channel: "C0CTUMR2PSP".into(), ts: "1797621794.848049".into(), due: 0 },
+                SavedItem {
+                    channel: "C0CTUMR2PSP".into(),
+                    ts: "1797621795.610849".into(),
+                    due: 1797628506,
+                    created: 1797624907,
+                    todo: true,
+                },
+                SavedItem {
+                    channel: "C0CTUMR2PSP".into(),
+                    ts: "1797621794.848049".into(),
+                    due: 0,
+                    created: 1797624906,
+                    todo: false,
+                },
             ]
         );
     }

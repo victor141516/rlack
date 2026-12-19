@@ -304,6 +304,7 @@ fn hit_row(ui: &mut Ui, ws: &Workspace, hit: &Hit<'_>, selected: bool) -> egui::
                 },
                 Place::Threads => (Some(Icon::Thread), "Threads".to_owned()),
                 Place::Drafts => (Some(Icon::Pencil), "Drafts & sent".to_owned()),
+                Place::Saved => (Some(Icon::Bookmark), "Saved".to_owned()),
                 Place::Files => (Some(Icon::Files), "Files".to_owned()),
                 Place::Search => (Some(Icon::Search), "Search results".to_owned()),
                 Place::Directory(tab) => (Some(Icon::Users), format!("Directories · {}", super::browse::tab_label(*tab))),

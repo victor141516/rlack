@@ -30,6 +30,10 @@
 //!   `jump-picker` (the day pill's "Jump to a specific date"),
 //!   `jump:YYYY-MM-DD` (the open conversation jumps to that day),
 //!   `thread-options` (the open thread's ⋮ menu, with `RLACK_THREAD`),
+//!   `saved[:ts]` (the Saved view, with that saved message open beside
+//!   it), `saved-clean-up` (its Clean up menu), `saved-more:ts` (that
+//!   item's toolbar and ⋮ menu), `saved-clear-all` (the "Remove all saved
+//!   items?" confirmation),
 //!   `more:ts` (the More actions menu of the open conversation's message
 //!   at `ts`), `forward:ts[:query]` (the Forward dialog for that message,
 //!   `query` typed in its search).
@@ -65,6 +69,12 @@ pub struct Snapshot {
     hover: Option<String>,
     /// `RLACK_THREAD_WINDOW`: the thread to open in a window of its own.
     thread_window: Option<String>,
+    /// `RLACK_SHOW=saved:ts`: the saved message to open beside the list
+    /// once it is here.
+    saved_item: Option<String>,
+    /// `RLACK_SHOW=saved-clean-up` or `saved-more:ts`: the Saved view's
+    /// menu to hold open, `None` for Clean up, once the list is drawn.
+    saved_menu: Option<Option<String>>,
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
@@ -96,6 +106,8 @@ impl Snapshot {
             show: std::env::var("RLACK_SHOW").ok(),
             hover: std::env::var("RLACK_HOVER").ok(),
             thread_window: std::env::var("RLACK_THREAD_WINDOW").ok(),
+            saved_item: None,
+            saved_menu: None,
             settled_since: None,
             requested: false,
             done: Arc::default(),
@@ -213,8 +225,50 @@ impl Snapshot {
             && thread_ready
             && let Some(view) = self.show.take()
         {
+            self.saved_item = view.strip_prefix("saved:").map(str::to_owned);
+            self.saved_menu = match view.split_once(':').unwrap_or((&view, "")) {
+                ("saved-clean-up", _) => Some(None),
+                ("saved-more", ts) => Some(Some(ts.to_owned())),
+                _ => None,
+            };
             show(ws, &view, ctx);
         }
+        // A popup not drawn in a frame closes: opened again until the list
+        // shows it.
+        if let Some(menu) = &self.saved_menu {
+            let item = ws
+                .saved_items()
+                .into_iter()
+                .find(|item| ws.saved_message(&item.channel, &item.ts).is_some() && menu.as_ref().is_none_or(|ts| *ts == item.ts))
+                .map(|item| (item.channel.clone(), item.ts.clone()));
+            match (menu, item) {
+                (None, Some(_)) => egui::Popup::open_id(ctx, ui::saved::clean_up_menu_id()),
+                (Some(_), Some((channel, ts))) => egui::Popup::open_id(ctx, ui::saved::more_menu_id(&channel, &ts)),
+                (_, None) => self.settled_since = None,
+            }
+        }
+        if let Some(ts) = self.saved_item.clone() {
+            let channel = ws
+                .saved_items()
+                .into_iter()
+                .find(|item| item.ts == ts && ws.saved_message(&item.channel, &ts).is_some())
+                .map(|item| item.channel.clone());
+            match channel {
+                Some(channel) => {
+                    ws.open_saved(&channel, &ts);
+                    self.saved_item = None;
+                }
+                None => {
+                    self.settled_since = None;
+                    return;
+                }
+            }
+        }
+        let split_loading = ws
+            .split
+            .as_ref()
+            .and_then(|channel| ws.histories.get(channel))
+            .is_some_and(|history| !history.loaded || history.loading);
         if ws.directory.loading
             || ws.everyone.loading
             || ws.groups.loading
@@ -224,6 +278,8 @@ impl Snapshot {
             || ws.followed.loading
             || ws.outbox.loading
             || ws.outbox.sent_loading
+            || ws.saved_loading
+            || split_loading
         {
             self.settled_since = None;
             return;
@@ -330,6 +386,11 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
             Err(error) => log::warn!("RLACK_SHOW=jump:{argument}: {error}"),
         },
         "me-menu" => egui::Popup::open_id(ctx, ui::rail::me_menu_id()),
+        "saved" | "saved-clean-up" | "saved-more" => ui::apply(ws, Action::ShowSaved, ctx),
+        "saved-clear-all" => {
+            ui::apply(ws, Action::ShowSaved, ctx);
+            ws.view.confirm_clear_saved = true;
+        }
         "thread-options" => {
             if let Some((channel, ts)) = &ws.thread {
                 egui::Popup::open_id(ctx, ui::thread::options_menu_id(channel, ts));

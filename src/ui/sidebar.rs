@@ -92,7 +92,8 @@ pub fn show(
         });
 }
 
-/// The rows above the sections (Threads, Drafts & sent), then a divider.
+/// The rows above the sections (Threads, Drafts & sent, Saved), then a
+/// divider.
 fn static_rows(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>) {
     let unread = ws.followed.unread;
     if static_row(ui, Icon::Thread, "Threads", ws.pane == Pane::Threads, unread).clicked() {
@@ -100,6 +101,9 @@ fn static_rows(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>) {
     }
     if static_row(ui, Icon::Send, "Drafts & sent", ws.pane == Pane::Drafts, 0).clicked() {
         actions.push(Action::ShowDrafts);
+    }
+    if static_row(ui, Icon::Bookmark, "Saved", ws.pane == Pane::Saved, 0).clicked() {
+        actions.push(Action::ShowSaved);
     }
     let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     ui.painter().hline(

@@ -10,7 +10,7 @@ use crate::backend::{
 };
 use crate::model::{
     ActivityItem, ActivityTab, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
-    Profile, SearchHit, Section, ServerDraft, Team, User, UserGroup,
+    Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
 };
 use crate::richtext::{Block, Inline};
 use crate::ui::view::{DirectoryTab, ViewState};
@@ -75,6 +75,7 @@ pub enum Pane {
     Threads,
     /// Drafts & sent.
     Drafts,
+    Saved,
     Directory,
 }
 
@@ -85,6 +86,7 @@ pub enum Place {
     Conversation(String),
     Threads,
     Drafts,
+    Saved,
     Files,
     Search,
     Directory(DirectoryTab),
@@ -283,8 +285,17 @@ pub struct Workspace {
     requested_bots: HashSet<String>,
     subscribed: HashSet<String>,
     marked: HashMap<String, String>,
-    /// Your Saved list: `(channel, ts)` → reminder (Unix seconds, 0 for none).
-    pub saved: HashMap<(String, String), i64>,
+    /// Your Saved list (to-dos too) by `(channel, ts)`.
+    pub saved: HashMap<(String, String), SavedItem>,
+    /// Saved messages fetched for the Saved view, `None` for those Slack
+    /// no longer has.
+    saved_messages: HashMap<(String, String), Option<Message>>,
+    /// Saved messages are on their way.
+    pub saved_loading: bool,
+    /// The saved message open beside the Saved list.
+    pub saved_open: Option<(String, String)>,
+    /// The conversation shown beside the Saved list (Slack's split view).
+    pub split: Option<String>,
     /// The open conversation you marked unread: it stays unread until you
     /// open a conversation again, as in Slack.
     held_unread: Option<String>,
@@ -352,6 +363,10 @@ impl Workspace {
             subscribed: HashSet::new(),
             marked: HashMap::new(),
             saved: HashMap::new(),
+            saved_messages: HashMap::new(),
+            saved_loading: false,
+            saved_open: None,
+            split: None,
             held_unread: None,
         }
     }
@@ -549,6 +564,14 @@ impl Workspace {
         {
             conversation.is_open = true;
         }
+        self.load_history(channel);
+        if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
+            self.thread = None;
+        }
+    }
+
+    /// Fetches a conversation's latest messages unless they are here.
+    fn load_history(&mut self, channel: &str) {
         let history = self.histories.entry(channel.to_owned()).or_default();
         if !history.loaded && !history.loading {
             history.loading = true;
@@ -556,9 +579,6 @@ impl Workspace {
                 channel: channel.to_owned(),
                 before: None,
             });
-        }
-        if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
-            self.thread = None;
         }
     }
 
@@ -568,6 +588,7 @@ impl Workspace {
             Pane::Conversation => self.current.clone().map(Place::Conversation),
             Pane::Threads => Some(Place::Threads),
             Pane::Drafts => Some(Place::Drafts),
+            Pane::Saved => Some(Place::Saved),
             Pane::Files => Some(Place::Files),
             Pane::Search => Some(Place::Search),
             Pane::Directory => Some(Place::Directory(self.view.directory.tab)),
@@ -1148,6 +1169,80 @@ impl Workspace {
         }
     }
 
+    /// Shows the Saved view, the list fetched afresh.
+    pub fn show_saved(&mut self) {
+        self.pane = Pane::Saved;
+        self.thread = None;
+        self.split = None;
+        self.saved_open = None;
+        self.backend.send(Command::LoadSaved);
+        self.load_saved_messages();
+    }
+
+    /// The Saved view's items, newest first: saved messages, not to-dos.
+    pub fn saved_items(&self) -> Vec<&SavedItem> {
+        let mut items: Vec<&SavedItem> = self.saved.values().filter(|item| !item.todo).collect();
+        items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.ts.cmp(&a.ts)));
+        items
+    }
+
+    /// A saved message to show: the loaded copy when its conversation or
+    /// thread is here, else the one fetched for the Saved view; `None`
+    /// while it comes, `Some(None)` when Slack no longer has it.
+    pub fn saved_message(&self, channel: &str, ts: &str) -> Option<Option<&Message>> {
+        if let Some(message) = self.find_message(channel, ts) {
+            return Some(Some(message));
+        }
+        self.saved_messages
+            .get(&(channel.to_owned(), ts.to_owned()))
+            .map(Option::as_ref)
+    }
+
+    /// Asks for the saved messages the Saved view lacks, one batch at a
+    /// time.
+    fn load_saved_messages(&mut self) {
+        if self.saved_loading {
+            return;
+        }
+        let missing: Vec<(String, String)> = self
+            .saved_items()
+            .into_iter()
+            .filter(|item| self.saved_message(&item.channel, &item.ts).is_none())
+            .map(|item| (item.channel.clone(), item.ts.clone()))
+            .collect();
+        if !missing.is_empty() {
+            self.saved_loading = true;
+            self.backend.send(Command::LoadSavedMessages(missing));
+        }
+    }
+
+    /// Opens a saved message beside the Saved list, as Slack's split view:
+    /// its conversation at the message, or its thread for a reply.
+    pub fn open_saved(&mut self, channel: &str, ts: &str) {
+        self.saved_open = Some((channel.to_owned(), ts.to_owned()));
+        self.view.profile = None;
+        match self.saved_thread(channel, ts) {
+            Some(thread_ts) => {
+                self.split = None;
+                self.open_thread(channel, &thread_ts);
+            }
+            None => {
+                self.thread = None;
+                self.split = Some(channel.to_owned());
+                self.load_history(channel);
+                self.view.jump.insert(channel.to_owned(), crate::model::ts_seconds(ts));
+            }
+        }
+    }
+
+    /// The thread a saved message belongs to, when it is a reply.
+    pub fn saved_thread(&self, channel: &str, ts: &str) -> Option<String> {
+        self.saved_message(channel, ts)
+            .flatten()
+            .filter(|message| message.is_reply())
+            .and_then(|message| message.thread_ts.clone())
+    }
+
     /// Shows Drafts & sent, fetched afresh.
     pub fn show_drafts(&mut self) {
         self.pane = Pane::Drafts;
@@ -1233,16 +1328,25 @@ impl Workspace {
 
     /// The message's reminder (0 for none) when it is in your Saved list.
     pub fn saved_due(&self, channel: &str, ts: &str) -> Option<i64> {
-        self.saved.get(&(channel.to_owned(), ts.to_owned())).copied()
+        self.saved.get(&(channel.to_owned(), ts.to_owned())).map(|item| item.due)
     }
 
     /// Adds a message to your Saved list or takes it out; shown at once.
     pub fn set_saved(&mut self, channel: &str, ts: &str, on: bool) {
         let key = (channel.to_owned(), ts.to_owned());
         if on {
-            self.saved.entry(key).or_insert(0);
+            self.saved.entry(key).or_insert_with(|| SavedItem {
+                channel: channel.to_owned(),
+                ts: ts.to_owned(),
+                due: 0,
+                created: chrono::Utc::now().timestamp(),
+                todo: false,
+            });
         } else {
             self.saved.remove(&key);
+            if self.saved_open.as_ref() == Some(&key) {
+                self.saved_open = None;
+            }
         }
         self.for_message(channel, ts, Message::touch);
         self.backend.send(Command::Save {
@@ -1254,7 +1358,19 @@ impl Workspace {
 
     /// Saves a message with a reminder at `due` (Unix seconds).
     pub fn remind(&mut self, channel: &str, ts: &str, due: i64) {
-        self.saved.insert((channel.to_owned(), ts.to_owned()), due);
+        // Slack makes it a to-do, out of the Saved view.
+        let item = self
+            .saved
+            .entry((channel.to_owned(), ts.to_owned()))
+            .or_insert_with(|| SavedItem {
+                channel: channel.to_owned(),
+                ts: ts.to_owned(),
+                due,
+                created: chrono::Utc::now().timestamp(),
+                todo: true,
+            });
+        item.due = due;
+        item.todo = true;
         self.for_message(channel, ts, Message::touch);
         self.backend.send(Command::Remind {
             channel: channel.to_owned(),
@@ -1325,6 +1441,20 @@ impl Workspace {
     pub fn refresh_members(&mut self, channel: &str) {
         self.requested_members.insert(channel.to_owned());
         self.backend.send(Command::FetchMembers(channel.to_owned()));
+    }
+
+    /// The message at `ts` when its conversation or a thread of it is here.
+    fn find_message(&self, channel: &str, ts: &str) -> Option<&Message> {
+        let in_history = self
+            .histories
+            .get(channel)
+            .and_then(|history| history.messages.iter().find(|m| m.ts == ts));
+        in_history.or_else(|| {
+            self.threads
+                .iter()
+                .filter(|((thread_channel, _), _)| thread_channel == channel)
+                .find_map(|(_, thread)| thread.messages.iter().find(|m| m.ts == ts))
+        })
     }
 
     fn for_message(&mut self, channel: &str, ts: &str, mut f: impl FnMut(&mut Message)) {
@@ -1783,18 +1913,30 @@ impl Workspace {
                 self.toast(error, ctx);
             }
             Event::Saved(items) => {
-                let fresh: HashMap<(String, String), i64> =
-                    items.into_iter().map(|item| ((item.channel, item.ts), item.due)).collect();
+                let fresh: HashMap<(String, String), SavedItem> = items
+                    .into_iter()
+                    .map(|item| ((item.channel.clone(), item.ts.clone()), item))
+                    .collect();
                 // The messages whose marker comes or goes measure again.
                 let changed: Vec<(String, String)> = fresh
                     .iter()
-                    .filter(|(key, due)| self.saved.get(*key) != Some(*due))
+                    .filter(|(key, item)| self.saved.get(*key).map(|old| old.due) != Some(item.due))
                     .map(|(key, _)| key.clone())
                     .chain(self.saved.keys().filter(|key| !fresh.contains_key(*key)).cloned())
                     .collect();
                 self.saved = fresh;
                 for (channel, ts) in changed {
                     self.for_message(&channel, &ts, Message::touch);
+                }
+                if self.pane == Pane::Saved {
+                    self.load_saved_messages();
+                }
+            }
+            Event::SavedMessages(found) => {
+                self.saved_loading = false;
+                self.saved_messages.extend(found);
+                if self.pane == Pane::Saved {
+                    self.load_saved_messages();
                 }
             }
             Event::Forwarded(channel) => {
@@ -1885,7 +2027,7 @@ impl Workspace {
         self.requested_members.remove(channel);
     }
 
-    fn toast(&mut self, text: String, ctx: &egui::Context) {
+    pub fn toast(&mut self, text: String, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         self.toast = Some((text, now + 6.0));
     }

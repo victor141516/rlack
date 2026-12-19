@@ -364,8 +364,9 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// A full view's title bar, like Slack's "Threads" or "Drafts & sent".
-pub fn page_title(ui: &mut Ui, title: &str) {
+/// A full view's title bar, like Slack's "Threads" or "Drafts & sent";
+/// its rect, for controls on its right.
+pub fn page_title(ui: &mut Ui, title: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 49.0), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + 17.0, rect.center().y),
@@ -374,6 +375,7 @@ pub fn page_title(ui: &mut Ui, title: &str) {
         theme::black(18.0),
         theme::TEXT_STRONG,
     );
+    rect
 }
 
 /// A row of tabs under a title, the selected one white and underlined;

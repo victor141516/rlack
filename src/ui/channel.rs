@@ -27,8 +27,21 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
         );
         return;
     };
-    let conversation = ws.conversation(&channel);
-    header(ui, ws, conversation, &channel, actions);
+    conversation(ui, ws, view, &channel, false, actions);
+}
+
+/// A conversation: its header, messages and composer; `split` when it
+/// sits beside the Saved list, as Slack's split view, with a close button.
+pub fn conversation(
+    ui: &mut Ui,
+    ws: &Workspace,
+    view: &mut ViewState,
+    channel: &str,
+    split: bool,
+    actions: &mut Vec<Action>,
+) {
+    let conversation = ws.conversation(channel);
+    header(ui, ws, conversation, channel, split, actions);
     jump_picker(ui.ctx(), view);
     if ws.conn != ConnState::Connected {
         banner(ui, ws.conn);
@@ -55,8 +68,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
                 ws,
                 view,
                 Spec {
-                    key: channel.clone(),
-                    channel: channel.clone(),
+                    key: channel.to_owned(),
+                    channel: channel.to_owned(),
                     thread_ts: None,
                     placeholder,
                     broadcast_to: None,
@@ -67,11 +80,34 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
         });
     egui::CentralPanel::default()
         .frame(Frame::NONE)
-        .show(ui, |ui| messages(ui, ws, view, &channel, conversation, actions));
+        .show(ui, |ui| messages(ui, ws, view, channel, conversation, actions));
 }
 
-fn header(ui: &mut Ui, ws: &Workspace, conversation: Option<&Conversation>, channel: &str, actions: &mut Vec<Action>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+fn header(
+    ui: &mut Ui,
+    ws: &Workspace,
+    conversation: Option<&Conversation>,
+    channel: &str,
+    split: bool,
+    actions: &mut Vec<Action>,
+) {
+    let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    // The split view's close button takes the right end.
+    let rect = if split {
+        let close = Rect::from_center_size(pos2(full.right() - 24.0, full.center().y + 2.0), Vec2::splat(28.0));
+        let response = ui.interact(close, ui.scope_id().with(("close-split", channel)), Sense::click());
+        widgets::paint_icon_button(ui, close, &response, Icon::Close, 18.0, theme::MUTED);
+        if widgets::named(response, "Close")
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Close")
+            .clicked()
+        {
+            actions.push(Action::CloseSplit);
+        }
+        full.with_max_x(full.right() - 32.0)
+    } else {
+        full
+    };
     let painter = ui.painter();
     let mut x = rect.left() + 23.0;
     let y = rect.center().y + 2.0;
@@ -142,6 +178,10 @@ fn header(ui: &mut Ui, ws: &Workspace, conversation: Option<&Conversation>, chan
     notify_button(ui, ws, channel, pos2(rect.right() - 92.0, y), rect.right() - 12.0, actions);
     search_button(ui, conversation, channel, pos2(rect.right() - 58.0, y), actions);
     more_menu(ui, ws, conversation, channel, pos2(rect.right() - 24.0, y), actions);
+    if split {
+        widgets::hline(ui, theme::DIVIDER);
+        return;
+    }
 
     // Tabs: Messages (the only one), underlined.
     let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());

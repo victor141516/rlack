@@ -154,6 +154,8 @@ pub struct ViewState {
     pub jump_picker: Option<(String, jiff::civil::Date)>,
     pub editing: Option<(String, String, String)>,
     pub confirm_delete: Option<(String, String)>,
+    /// "Remove all saved items?" is asked.
+    pub confirm_clear_saved: bool,
     /// The thread window the open dialogs and popovers belong to (its
     /// `(channel, thread ts)`); `None` for the main window.
     pub overlay_owner: Option<(String, String)>,
