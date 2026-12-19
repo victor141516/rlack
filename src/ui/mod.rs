@@ -136,12 +136,15 @@ pub enum Action {
 pub fn show(app: &mut App, ui: &mut Ui) {
     let full = ui.max_rect();
     theme::gradient(ui.painter(), full, theme::WINDOW_TOP, theme::WINDOW_BOTTOM);
+    let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_BAR));
+    // The top bar moves the window, as its title bar; before its own
+    // controls, which keep their clicks.
+    fastframe_titlebar::drag(ui, top);
     if app.login.is_some() || app.workspaces.is_empty() {
         login::show(app, ui);
+        window_controls(ui);
         return;
     }
-
-    let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_BAR));
     let rail_rect = Rect::from_min_max(pos2(full.left(), top.bottom()), pos2(full.left() + RAIL, full.bottom()));
     let container = Rect::from_min_max(
         pos2(rail_rect.right(), top.bottom()),
@@ -156,7 +159,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut view = std::mem::take(&mut ws.view);
     let before = view.overlays();
     let mut actions = Vec::new();
-    topbar::show(ui, ws, &mut view, top, &mut actions);
+    // Clear of the window's buttons at either end, the search box still
+    // centred in the window.
+    let room = fastframe_titlebar::footprint(ui.ctx(), TOP_BAR);
+    let bar = top.shrink2(vec2(room.left.max(room.right), 0.0));
+    topbar::show(ui, ws, &mut view, bar, &mut actions);
 
     ui.painter()
         .rect_filled(container, CornerRadius::same(8), theme::MAIN_BG);
@@ -181,6 +188,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     view.claim_overlays(before, None);
     overlays(ui, ws, &mut view, &mut actions, None);
     toast(ui, ws);
+    window_controls(ui);
 
     ws.view = view;
     let ctx = ui.ctx().clone();
@@ -191,6 +199,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if let Some(ws) = app.workspaces.get_mut(app.active) {
         ws.track_place();
     }
+}
+
+/// The window's minimize, maximize and close buttons in the top bar, and
+/// its resizable edges, while rlack draws the title bar (Windows and
+/// Linux).
+fn window_controls(ui: &mut Ui) {
+    let style = fastframe_titlebar::Style {
+        icon: theme::TEXT,
+        button: theme::SEARCH_BG,
+        header_height: TOP_BAR,
+    };
+    fastframe_titlebar::controls(ui, &style, &fastframe_titlebar::Labels::default());
+    fastframe_titlebar::resize(ui);
 }
 
 /// The dialogs and popovers drawn over a window: the shared ones (emoji

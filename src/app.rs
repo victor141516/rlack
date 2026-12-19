@@ -20,6 +20,9 @@ pub enum AppAction {
     Sidebar(SidebarMode),
     /// An action on the active workspace, from the rail.
     Workspace(crate::ui::Action),
+    /// The desktop's window frame (`true`) or rlack's top bar as the title
+    /// bar, saved for the next launches.
+    SystemTitleBar(bool),
 }
 
 /// The sign-in screen's state.
@@ -224,6 +227,15 @@ impl App {
                         crate::ui::apply(ws, action, ctx);
                     }
                 }
+                AppAction::SystemTitleBar(on) => {
+                    fastframe_titlebar::set_enabled(!on);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(on));
+                    let mut settings = crate::settings::load();
+                    settings.system_title_bar = on;
+                    if let Err(error) = crate::settings::save(&settings) {
+                        log::error!("saving settings: {error:#}");
+                    }
+                }
                 AppAction::Sidebar(mode) => {
                     if let Some(ws) = self.workspaces.get_mut(self.active) {
                         ws.view.sidebar = mode;
@@ -290,8 +302,10 @@ impl eframe::App for App {
         self.poll_login(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::ui::show(self, ui);
+        fastframe_titlebar::window_menu(frame, ui.ctx());
+        fastframe_titlebar::align_traffic_lights(frame, ui.ctx(), crate::ui::TOP_BAR);
         crate::ui::thread_windows(self, &ui.ctx().clone());
         let focused = ui.input(|input| input.focused);
         for (index, ws) in self.workspaces.iter_mut().enumerate() {

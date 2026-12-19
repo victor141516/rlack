@@ -280,6 +280,7 @@ pub fn install(ctx: &egui::Context, images: &crate::images::RemoteImages) {
     egui_extras::install_image_loaders(ctx);
     images.install(ctx);
     fastframe_icons::install::<Icon>(ctx);
+    fastframe_titlebar::install(ctx);
     apply_style(ctx);
 }
 

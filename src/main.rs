@@ -9,6 +9,7 @@ mod images;
 mod model;
 mod protocol;
 mod richtext;
+mod settings;
 mod slack;
 mod snapshot;
 mod theme;
@@ -25,12 +26,21 @@ fn main() -> eframe::Result {
     {
         return Ok(());
     }
+    // The top bar is the title bar: on macOS under the hidden native one,
+    // beside the traffic lights; elsewhere without a frame, unless chosen.
+    fastframe_titlebar::init();
+    fastframe_titlebar::set_enabled(!settings::load().system_title_bar);
+    let macos = cfg!(target_os = "macos");
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("rlack")
         .with_app_id("rlack")
         .with_icon(theme::app_icon())
         .with_inner_size(snapshot::size().unwrap_or([1360.0, 880.0]))
-        .with_min_inner_size([860.0, 560.0]);
+        .with_min_inner_size([860.0, 560.0])
+        .with_fullsize_content_view(macos)
+        .with_titlebar_shown(!macos)
+        .with_title_shown(!macos)
+        .with_decorations(!fastframe_titlebar::enabled());
     if snapshot::enabled() {
         viewport = viewport.with_active(false);
     }

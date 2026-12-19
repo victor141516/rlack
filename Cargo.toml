@@ -1,6 +1,6 @@
 [package]
 name = "rlack"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -42,6 +42,8 @@ fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" 
 fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 fastframe-emoji = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+# The window's buttons in rlack's own top bar, as Slack's desktop app has.
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 
 [profile.release]
 opt-level = 3

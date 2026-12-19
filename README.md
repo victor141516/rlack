@@ -23,7 +23,9 @@ blink.
 - ⚡ Native. egui/eframe (glow), tokio and [fastframe](https://github.com/crmne/fastframe); no Electron, no webview.
 - 🎨 Familiar. Slack's dark Aubergine theme and layout: rail, sidebar sections, unread badges, presence, day dividers, the "New" line.
 - ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, colour and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
-- 🧵 Threads, reactions and an emoji picker, with "Also send to #channel".
+- 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own.
+- 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
+- 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.

@@ -250,6 +250,14 @@ fn me_menu(ui: &mut Ui, ws: &crate::workspace::Workspace, me: &crate::model::Use
         act(Action::OpenUrl(format!("https://{}.slack.com/account/settings", ws.team.domain)));
         ui.close();
     }
+    // macOS keeps its own traffic lights either way.
+    if !cfg!(target_os = "macos") {
+        let system = !fastframe_titlebar::enabled();
+        if widgets::menu_item(ui, "System title bar", if system { "On" } else { "Off" }, theme::TEXT).clicked() {
+            app_actions.push(AppAction::SystemTitleBar(!system));
+            ui.close();
+        }
+    }
     ui.separator();
     let name = if ws.team.name.is_empty() { &ws.creds.team_name } else { &ws.team.name };
     if widgets::menu_item(ui, &format!("Sign out of {name}"), "", theme::TEXT).clicked() {
