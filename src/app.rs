@@ -66,6 +66,7 @@ pub struct App {
     snapshot: Option<crate::snapshot::Snapshot>,
     /// Sign-in links from later launches started by the browser.
     links: Option<mpsc::Receiver<String>>,
+    pub updates: crate::update::Updates,
 }
 
 impl App {
@@ -88,6 +89,7 @@ impl App {
             snapshot: crate::snapshot::Snapshot::from_env(),
             // A screenshot run must not take sign-in links from the real app.
             links: (!crate::snapshot::enabled()).then(|| crate::protocol::listen(cc.egui_ctx.clone())).flatten(),
+            updates: crate::update::Updates::new(),
         };
         for creds in auth::load() {
             app.add(creds, &cc.egui_ctx);
@@ -306,10 +308,12 @@ impl eframe::App for App {
             ws.poll(ctx);
         }
         self.poll_login(ctx);
+        self.updates.poll(self.runtime.handle(), ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::ui::show(self, ui);
+        crate::ui::update::show(ui.ctx(), &mut self.updates);
         fastframe_titlebar::window_menu(frame, ui.ctx());
         fastframe_titlebar::align_traffic_lights(frame, ui.ctx(), crate::ui::TOP_BAR);
         crate::ui::thread_windows(self, &ui.ctx().clone());

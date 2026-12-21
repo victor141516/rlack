@@ -32,6 +32,7 @@ blink.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, Alt+← and Alt+→ go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, or a DM's person (local time, email, full profile) with muting.
 - 🏢 Several workspaces at once.
+- 🔔 Updates. rlack checks GitHub for a newer release and offers its download, to open, copy, put off or skip.
 
 ## How It Looks
 

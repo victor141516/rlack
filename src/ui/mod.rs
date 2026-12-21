@@ -25,6 +25,7 @@ pub mod text;
 pub mod thread;
 pub mod threads_view;
 pub mod topbar;
+pub mod update;
 pub mod view;
 pub mod widgets;
 

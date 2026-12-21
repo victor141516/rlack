@@ -14,6 +14,7 @@ mod slack;
 mod snapshot;
 mod theme;
 mod ui;
+mod update;
 mod workspace;
 
 fn main() -> eframe::Result {

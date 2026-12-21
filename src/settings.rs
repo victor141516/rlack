@@ -8,6 +8,8 @@ pub struct Settings {
     /// The desktop's own window frame instead of rlack's top bar holding
     /// the window's buttons (Windows and Linux).
     pub system_title_bar: bool,
+    /// The release "Skip this version" chose not to be offered again.
+    pub skipped_version: Option<String>,
 }
 
 fn path() -> std::path::PathBuf {

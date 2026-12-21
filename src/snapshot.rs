@@ -45,6 +45,8 @@
 //!   conversation has loaded, each after the last one's has.
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
 //!   the keys.
+//! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
+//!   running (snapshots don't check otherwise).
 //!
 //! The window opens without taking the keyboard focus.
 
@@ -137,6 +139,10 @@ impl Snapshot {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
         let now = ctx.input(|input| input.time);
         if app.login.as_ref().is_some_and(crate::app::Login::busy) {
+            self.settled_since = None;
+            return;
+        }
+        if app.updates.checking() {
             self.settled_since = None;
             return;
         }
