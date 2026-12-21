@@ -86,6 +86,8 @@ pub enum Command {
     Upload(Upload),
     /// Chooses a conversation's notifications (its header's bell).
     SetNotify { channel: String, notify: Notify },
+    /// Mutes a conversation or unmutes it, keeping what it notifies about.
+    SetMuted { channel: String, muted: bool },
     /// The emoji picker's skin tone (2 to 6; `None` for the default yellow).
     SetSkinTone(Option<u8>),
     /// Pauses notifications for some minutes, or resumes them (`None`).
@@ -881,30 +883,11 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         }
         Command::SetNotify { channel, notify } => {
             let (name, value) = notify.pref();
-            let mut params = vec![
-                ("name", name),
-                ("value", value),
-                ("channel_id", channel.as_str()),
-                ("global", "false"),
-            ];
-            // Makes mobile notifications match; Slack refuses it for `muted`.
-            if name == "desktop" {
-                params.push(("sync", "true"));
-            }
-            match client.call("users.prefs.setNotifications", &params).await {
-                Ok(answer) => events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
-                    &answer["all_notifications_prefs"],
-                )))),
-                Err(error) => {
-                    // Undo the interface's early change with what Slack has.
-                    if let Ok(prefs) = client.call("users.prefs.get", &[]).await {
-                        events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
-                            &prefs["prefs"]["all_notifications_prefs"],
-                        ))));
-                    }
-                    return Err(error);
-                }
-            }
+            set_notifications(client, events, &channel, name, value).await?;
+        }
+        Command::SetMuted { channel, muted } => {
+            let value = if muted { "true" } else { "false" };
+            set_notifications(client, events, &channel, "muted", value).await?;
         }
         Command::Snooze(minutes) => {
             match minutes {
@@ -1404,6 +1387,38 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         Command::Typing { .. } | Command::SubscribePresence(_) => {}
     }
     Ok(())
+}
+
+/// Sets one of a conversation's notification preferences, and tells the
+/// interface what Slack has then.
+async fn set_notifications(client: &Client, events: &Events, channel: &str, name: &str, value: &str) -> Result<()> {
+    let mut params = vec![
+        ("name", name),
+        ("value", value),
+        ("channel_id", channel),
+        ("global", "false"),
+    ];
+    // Makes mobile notifications match; Slack refuses it for `muted`.
+    if name == "desktop" {
+        params.push(("sync", "true"));
+    }
+    match client.call("users.prefs.setNotifications", &params).await {
+        Ok(answer) => {
+            events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
+                &answer["all_notifications_prefs"],
+            ))));
+            Ok(())
+        }
+        Err(error) => {
+            // Undo the interface's early change with what Slack has.
+            if let Ok(prefs) = client.call("users.prefs.get", &[]).await {
+                events.emit(Event::Rtm(Rtm::NotifyPrefs(NotifyPrefs::from_json(
+                    &prefs["prefs"]["all_notifications_prefs"],
+                ))));
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Every page of `saved.list`.

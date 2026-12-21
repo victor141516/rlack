@@ -347,7 +347,7 @@ fn padded<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// `8:46 PM local time` where the person is.
-fn local_time(user: &User) -> Option<String> {
+pub(super) fn local_time(user: &User) -> Option<String> {
     let offset = user.tz_offset?;
     let local = chrono::Utc::now() + chrono::Duration::seconds(i64::from(offset));
     Some(format!("{} local time", local.format("%-I:%M %p")))
@@ -366,7 +366,7 @@ fn paint_emoji(ui: &Ui, ws: &Workspace, emoji: &str, center: egui::Pos2, size: f
     }
 }
 
-fn picture_url(user: Option<&User>) -> Option<String> {
+pub(super) fn picture_url(user: Option<&User>) -> Option<String> {
     user.and_then(|u| u.avatar_large.as_deref().or(u.avatar.as_deref()))
         .map(larger)
 }

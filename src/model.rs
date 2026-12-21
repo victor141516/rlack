@@ -1324,6 +1324,11 @@ impl NotifyPrefs {
             }
         }
     }
+
+    /// Mutes `channel` or unmutes it, keeping what it notifies about.
+    pub fn set_muted(&mut self, channel: &str, muted: bool) {
+        self.channels.entry(channel.to_owned()).or_default().muted = muted;
+    }
 }
 
 #[cfg(test)]

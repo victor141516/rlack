@@ -48,14 +48,26 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K)) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
     }
-    ui.input_mut(|input| {
+    let step = ui.input_mut(|input| {
         if input.consume_key(Modifiers::ALT, Key::ArrowLeft) {
             actions.push(Action::HistoryBack);
         }
         if input.consume_key(Modifiers::ALT, Key::ArrowRight) {
             actions.push(Action::HistoryForward);
         }
+        // Alt+↑ and Alt+↓ open the sidebar's row above or below.
+        if input.consume_key(Modifiers::ALT, Key::ArrowUp) {
+            Some(false)
+        } else if input.consume_key(Modifiers::ALT, Key::ArrowDown) {
+            Some(true)
+        } else {
+            None
+        }
     });
+    if let Some((row, action)) = step.and_then(|down| super::sidebar::step(ws, view, down)) {
+        view.reveal = Some(row);
+        actions.push(action);
+    }
     let width = (rect.width() * 0.46).clamp(320.0, 720.0);
     let search = Rect::from_center_size(rect.center(), vec2(width, 28.0));
 

@@ -20,6 +20,71 @@ struct Section<'a> {
     items: Vec<&'a Conversation>,
 }
 
+/// A row of the sidebar that opens something: Threads, Drafts & sent and
+/// Saved (their panes), or a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    Pane(Pane),
+    Conversation(String),
+}
+
+/// What Alt+↓ (`down`) or Alt+↑ opens: the row below or above the one
+/// shown, across sections, as Slack's sidebar has them; the row too, for
+/// the sidebar to scroll to. Nothing past either end, while no row is the
+/// one shown, nor under a dialog.
+pub fn step(ws: &Workspace, view: &ViewState, down: bool) -> Option<(Row, Action)> {
+    if view.modal.is_some() || !matches!(view.sidebar, SidebarMode::Home | SidebarMode::Dms) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    if view.sidebar == SidebarMode::Home {
+        rows.extend([Pane::Threads, Pane::Drafts, Pane::Saved].map(Row::Pane));
+    }
+    for section in sections(ws, view.sidebar) {
+        let collapsed = view.collapsed.contains(&section.id);
+        rows.extend(
+            section
+                .items
+                .into_iter()
+                .filter(|c| listed(c, collapsed, is_open(ws, c)))
+                .map(|c| Row::Conversation(c.id.clone())),
+        );
+    }
+    let current = rows.iter().position(|row| match row {
+        Row::Pane(pane) => ws.pane == *pane,
+        Row::Conversation(id) => ws.pane == Pane::Conversation && ws.current.as_deref() == Some(id),
+    })?;
+    let next = if down { current + 1 } else { current.checked_sub(1)? };
+    let row = rows.into_iter().nth(next)?;
+    let action = match &row {
+        Row::Pane(Pane::Threads) => Action::ShowThreads,
+        Row::Pane(Pane::Drafts) => Action::ShowDrafts,
+        Row::Pane(_) => Action::ShowSaved,
+        Row::Conversation(id) => Action::Open(id.clone()),
+    };
+    Some((row, action))
+}
+
+/// The open conversation is this one.
+fn is_open(ws: &Workspace, conversation: &Conversation) -> bool {
+    ws.pane == Pane::Conversation && ws.current.as_deref() == Some(conversation.id.as_str())
+}
+
+/// A conversation shows in its section: always, unless the section is
+/// collapsed, which keeps only the open one and those with news.
+fn listed(conversation: &Conversation, collapsed: bool, selected: bool) -> bool {
+    !collapsed || selected || conversation.has_unreads || conversation.mentions > 0
+}
+
+/// Scrolls the sidebar to the row drawn as `response` when Alt+↑ or Alt+↓
+/// just moved there (`is_row`).
+fn reveal(view: &mut ViewState, is_row: impl FnOnce(&Row) -> bool, response: &egui::Response) {
+    if view.reveal.as_ref().is_some_and(is_row) {
+        response.scroll_to_me(None);
+        view.reveal = None;
+    }
+}
+
 pub fn show(
     ui: &mut Ui,
     ws: &Workspace,
@@ -36,7 +101,7 @@ pub fn show(
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(6.0);
             if view.sidebar == SidebarMode::Home {
-                static_rows(ui, ws, actions);
+                static_rows(ui, ws, view, actions);
             }
             for section in sections {
                 let collapsed = view.collapsed.contains(&section.id);
@@ -68,12 +133,12 @@ pub fn show(
                     }
                 }
                 for conversation in section.items {
-                    let selected =
-                        ws.pane == Pane::Conversation && ws.current.as_deref() == Some(conversation.id.as_str());
-                    if collapsed && !selected && !conversation.has_unreads && conversation.mentions == 0 {
+                    let selected = is_open(ws, conversation);
+                    if !listed(conversation, collapsed, selected) {
                         continue;
                     }
                     let response = item(ui, ws, conversation, selected);
+                    reveal(view, |row| matches!(row, Row::Conversation(id) if *id == conversation.id), &response);
                     if response.clicked() {
                         actions.push(Action::Open(conversation.id.clone()));
                     } else if !ws.histories.contains_key(&conversation.id) && resting_on(ui, &response) {
@@ -97,16 +162,18 @@ pub fn show(
 
 /// The rows above the sections (Threads, Drafts & sent, Saved), then a
 /// divider.
-fn static_rows(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>) {
-    let unread = ws.followed.unread;
-    if static_row(ui, Icon::Thread, "Threads", ws.pane == Pane::Threads, unread).clicked() {
-        actions.push(Action::ShowThreads);
-    }
-    if static_row(ui, Icon::Send, "Drafts & sent", ws.pane == Pane::Drafts, 0).clicked() {
-        actions.push(Action::ShowDrafts);
-    }
-    if static_row(ui, Icon::Bookmark, "Saved", ws.pane == Pane::Saved, 0).clicked() {
-        actions.push(Action::ShowSaved);
+fn static_rows(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
+    let rows = [
+        (Pane::Threads, Icon::Thread, "Threads", ws.followed.unread, Action::ShowThreads),
+        (Pane::Drafts, Icon::Send, "Drafts & sent", 0, Action::ShowDrafts),
+        (Pane::Saved, Icon::Bookmark, "Saved", 0, Action::ShowSaved),
+    ];
+    for (pane, icon, label, unread, action) in rows {
+        let response = static_row(ui, icon, label, ws.pane == pane, unread);
+        reveal(view, |row| *row == Row::Pane(pane), &response);
+        if response.clicked() {
+            actions.push(action);
+        }
     }
     let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     ui.painter().hline(

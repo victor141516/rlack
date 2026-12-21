@@ -1,13 +1,16 @@
-//! A channel's details, as Slack's dialog shows them: the About tab
-//! (name, topic and description, editable; who created it; leaving; the
-//! channel's ID) and the Members tab.
+//! A conversation's details, as Slack's dialog shows them. A channel's:
+//! the About tab (name, topic and description, editable; who created it;
+//! leaving; the channel's ID) and the Members tab. A DM's: the person's
+//! picture and name, muting, and the About tab (topic; local time, how to
+//! reach them and their full profile). A group DM's: muting, its topic and
+//! its members.
 
 use egui::{Align2, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use super::view::{Modal, ViewState};
-use super::{Action, browse, widgets};
+use super::{Action, browse, profile, widgets};
 use crate::backend::ChannelField;
-use crate::model::{ConvKind, Conversation};
+use crate::model::{ConvKind, Conversation, User};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -38,18 +41,31 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
             ui.set_width(582.0);
             let top = ui.min_rect().top();
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(28, 0)).show(ui, |ui| {
-                let icon = match conversation.kind {
-                    ConvKind::Channel { private: true } => "🔒",
-                    _ => "#",
+                let closed = match &conversation.kind {
+                    ConvKind::Channel { private } => {
+                        let icon = if *private { "🔒" } else { "#" };
+                        widgets::dialog_title(ui, &format!("{icon} {}", conversation.name), |_| {})
+                    }
+                    ConvKind::Im { user } => person_title(ui, ws, user, ws.notify.muted(&conversation.id)),
+                    ConvKind::Mpim => widgets::dialog_title(ui, &ws.title(conversation), |_| {}),
                 };
-                if widgets::dialog_title(ui, &format!("{icon} {}", conversation.name), |_| {}) {
-                    close = true;
-                }
-                ui.add_space(6.0);
-                star_button(ui, ws, &conversation.id, actions);
+                close |= closed;
+                // Slack leaves more room under a DM's picture.
+                ui.add_space(if conversation.im_user().is_some() { 18.0 } else { 6.0 });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    star_button(ui, ws, conversation, actions);
+                    if conversation.is_dm() {
+                        mute_button(ui, ws, &conversation.id, actions);
+                    }
+                });
             });
             ui.add_space(4.0);
-            let count = ws.members(&conversation.id).map(|m| m.count);
+            // A DM has no members to list.
+            let count = match conversation.kind {
+                ConvKind::Im { .. } => None,
+                _ => Some(ws.members(&conversation.id).map(|m| m.count)),
+            };
             tabs(ui, members, count);
             widgets::hline(ui, theme::DIVIDER);
             egui::Frame::NONE
@@ -63,10 +79,12 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
                 .inner_margin(egui::Margin::symmetric(28, 16))
                 .show(ui, |ui| {
                     ui.set_min_height(height - (ui.min_rect().top() - top) - 32.0);
-                    if *members {
+                    if *members && count.is_some() {
                         member_list(ui, ws, conversation, actions, &mut close);
-                    } else {
+                    } else if conversation.is_channel() {
                         about(ui, ws, conversation, editing, actions, &mut close);
+                    } else {
+                        dm_about(ui, ws, conversation, editing, actions, &mut close);
                     }
                 });
         });
@@ -75,38 +93,110 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
     }
 }
 
+/// A DM's title: the person's picture and name, a crossed-out bell under
+/// the name while muted, and the close button; true when it was clicked.
+fn person_title(ui: &mut Ui, ws: &Workspace, user: &str, muted: bool) -> bool {
+    let found = ws.user(user);
+    let label = found.map_or(user, User::label);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 78.0), Sense::hover());
+    let avatar = Rect::from_min_size(row.min, Vec2::splat(78.0));
+    widgets::paint_avatar(ui, avatar, profile::picture_url(found).as_deref(), user, label, 12.0);
+    let x = avatar.right() + 18.0;
+    let name_y = if muted { avatar.top() + 8.0 } else { avatar.center().y };
+    let close = Rect::from_center_size(pos2(row.right() - 16.0, row.top() + 12.0), Vec2::splat(32.0));
+    let name = ui.painter().layout(
+        label.to_owned(),
+        theme::black(22.0),
+        theme::TEXT_STRONG,
+        close.left() - 8.0 - x,
+    );
+    let name_top = if muted { name_y } else { name_y - name.size().y / 2.0 };
+    let name_height = name.size().y;
+    ui.painter().galley(pos2(x, name_top), name, theme::TEXT_STRONG);
+    if muted {
+        widgets::paint_icon(ui, Icon::BellOff, pos2(x + 9.0, name_top + name_height + 18.0), 16.0, theme::TEXT);
+    }
+    let response = ui.interact(close, ui.scope_id().with("details-close"), Sense::click());
+    widgets::paint_icon_button(ui, close, &response, Icon::Close, 18.0, theme::MUTED);
+    widgets::named(response, "Close")
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
 /// The outlined star under the title, like Slack's.
-fn star_button(ui: &mut Ui, ws: &Workspace, channel: &str, actions: &mut Vec<Action>) {
-    let starred = ws.starred.iter().any(|id| id == channel);
+fn star_button(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, actions: &mut Vec<Action>) {
+    let starred = ws.starred.contains(&conversation.id);
     let (rect, response) = ui.allocate_exact_size(vec2(40.0, 30.0), Sense::click());
-    let fill = if response.hovered() { theme::MESSAGE_HOVER } else { theme::POPUP_BG };
-    ui.painter()
-        .rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, theme::BUTTON_BORDER), StrokeKind::Inside);
+    outline(ui, rect, &response);
     if starred {
         widgets::paint_icon(ui, Icon::StarFilled, rect.center(), 16.0, theme::STAR);
     } else {
         widgets::paint_icon(ui, Icon::Star, rect.center(), 16.0, theme::TEXT_STRONG);
     }
-    let label = if starred { "Unstar channel" } else { "Star channel" };
+    let label = match (starred, conversation.is_channel()) {
+        (true, true) => "Unstar channel",
+        (false, true) => "Star channel",
+        (true, false) => "Unstar conversation",
+        (false, false) => "Star conversation",
+    };
     if widgets::named(response, label)
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(label)
         .clicked()
     {
-        actions.push(Action::Star(channel.to_owned()));
+        actions.push(Action::Star(conversation.id.clone()));
     }
 }
 
-fn tabs(ui: &mut Ui, members: &mut bool, count: Option<u32>) {
+/// The outlined "Mute" button beside the star, "Muted" while muted.
+fn mute_button(ui: &mut Ui, ws: &Workspace, channel: &str, actions: &mut Vec<Action>) {
+    let muted = ws.notify.muted(channel);
+    let (icon, text) = if muted { (Icon::BellOff, "Muted") } else { (Icon::Bell, "Mute") };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), theme::bold(14.0), theme::TEXT_STRONG);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 44.0, 30.0), Sense::click());
+    outline(ui, rect, &response);
+    widgets::paint_icon(ui, icon, pos2(rect.left() + 20.0, rect.center().y), 15.0, theme::TEXT_STRONG);
+    ui.painter().galley(
+        pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        theme::TEXT_STRONG,
+    );
+    let label = if muted { "Unmute conversation" } else { "Mute conversation" };
+    if widgets::named(response, label)
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
+    {
+        actions.push(Action::Mute {
+            channel: channel.to_owned(),
+            on: !muted,
+        });
+    }
+}
+
+/// The rounded outline of the buttons under the title.
+fn outline(ui: &Ui, rect: Rect, response: &egui::Response) {
+    let fill = if response.hovered() { theme::MESSAGE_HOVER } else { theme::POPUP_BG };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, theme::BUTTON_BORDER), StrokeKind::Inside);
+}
+
+/// About, then Members with their count once known; only About when
+/// `count` is `None` (a DM).
+fn tabs(ui: &mut Ui, members: &mut bool, count: Option<Option<u32>>) {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         ui.spacing_mut().item_spacing.x = 20.0;
-        let members_label = match count {
-            Some(count) => format!("Members {count}"),
-            None => "Members".to_owned(),
-        };
-        for (label, is_members) in [("About".to_owned(), false), (members_label, true)] {
-            let selected = *members == is_members;
+        let mut shown = vec![("About".to_owned(), false)];
+        match count {
+            Some(Some(count)) => shown.push((format!("Members {count}"), true)),
+            Some(None) => shown.push(("Members".to_owned(), true)),
+            None => {}
+        }
+        for (label, is_members) in shown {
+            let selected = *members == is_members || count.is_none();
             let galley = ui.painter().layout_no_wrap(
                 label.clone(),
                 theme::bold(14.0),
@@ -304,6 +394,83 @@ fn about(
             }
         }
     });
+    channel_id(ui, channel);
+}
+
+/// A DM's or group DM's About tab: the topic; for a DM, the person's local
+/// time, how to reach them and a link to their full profile; the ID.
+fn dm_about(
+    ui: &mut Ui,
+    ws: &Workspace,
+    conversation: &Conversation,
+    editing: &mut Option<(ChannelField, String)>,
+    actions: &mut Vec<Action>,
+    close: &mut bool,
+) {
+    let channel = conversation.id.as_str();
+    let mut rows = About { channel, editing, actions };
+    card(ui, |ui| {
+        row(ui, &mut rows, "Topic", &conversation.topic, "Add a topic", Some(ChannelField::Topic));
+    });
+    if let Some(user) = conversation.im_user() {
+        card(ui, |ui| person(ui, ws, user, rows.actions, close));
+    }
+    channel_id(ui, channel);
+}
+
+/// The DM card about the person: local time, email and phone, and "View
+/// full profile".
+fn person(ui: &mut Ui, ws: &Workspace, user: &str, actions: &mut Vec<Action>, close: &mut bool) {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 12.0;
+        if let Some(time) = ws.user(user).and_then(profile::local_time) {
+            icon_line(ui, Icon::Clock, |ui| {
+                ui.label(egui::RichText::new(time).font(theme::regular(15.0)).color(theme::TEXT));
+            });
+        }
+        if let Some(found) = ws.profiles.get(user) {
+            for (icon, value, scheme) in [(Icon::Mail, &found.email, "mailto:"), (Icon::Phone, &found.phone, "tel:")] {
+                if value.is_empty() {
+                    continue;
+                }
+                icon_line(ui, icon, |ui| {
+                    let link = ui.add(
+                        egui::Label::new(egui::RichText::new(value).font(theme::regular(15.0)).color(theme::LINK))
+                            .sense(Sense::click()),
+                    );
+                    if widgets::named(link, value).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        actions.push(Action::OpenUrl(format!("{scheme}{}", value.replace(' ', ""))));
+                    }
+                });
+            }
+        }
+        let full = ui.add(
+            egui::Label::new(egui::RichText::new("View full profile").font(theme::bold(15.0)).color(theme::LINK))
+                .sense(Sense::click()),
+        );
+        if widgets::named(full, "View full profile")
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            actions.push(Action::ShowProfile(user.to_owned()));
+            *close = true;
+        }
+    });
+}
+
+/// A line of the person card: its icon, then `content`.
+fn icon_line(ui: &mut Ui, icon: Icon, content: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        widgets::paint_icon(ui, icon, rect.center(), 17.0, theme::TEXT);
+        content(ui);
+    });
+}
+
+/// The conversation's ID under the cards, with a button copying it.
+fn channel_id(ui: &mut Ui, channel: &str) {
     ui.horizontal(|ui| {
         ui.add_space(20.0);
         ui.spacing_mut().item_spacing.x = 4.0;

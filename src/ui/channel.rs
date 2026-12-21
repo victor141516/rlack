@@ -138,37 +138,44 @@ fn header(
                     });
                 }
             }
-            ConvKind::Im { user } => {
-                let found = ws.user(user);
-                let avatar = Rect::from_center_size(pos2(x + 12.0, y), Vec2::splat(24.0));
-                widgets::paint_avatar(
-                    ui,
-                    avatar,
-                    found.and_then(|u| u.avatar.as_deref()),
-                    user,
-                    found.map_or("?", |u| u.label()),
-                    6.0,
-                );
-                widgets::presence_dot(ui, avatar.right_bottom() - vec2(1.0, 1.0), 4.0, ws.is_active(user), theme::MAIN_BG);
-                x += 34.0;
-                painter.text(
-                    pos2(x, y),
-                    Align2::LEFT_CENTER,
-                    ws.title(conversation),
-                    theme::black(18.0),
-                    theme::TEXT_STRONG,
-                );
-            }
-            ConvKind::Mpim => {
-                widgets::paint_icon(ui, Icon::Users, pos2(x + 9.0, y), 18.0, theme::TEXT_STRONG);
-                x += 26.0;
-                painter.text(
-                    pos2(x, y),
-                    Align2::LEFT_CENTER,
-                    ws.title(conversation),
-                    theme::black(18.0),
-                    theme::TEXT_STRONG,
-                );
+            ConvKind::Im { .. } | ConvKind::Mpim => {
+                // The picture (or group icon) and name open the
+                // conversation's details.
+                let title = ws.title(conversation);
+                let galley = painter.layout_no_wrap(title.clone(), theme::black(18.0), theme::TEXT_STRONG);
+                let lead = if conversation.im_user().is_some() { 34.0 } else { 26.0 };
+                let button = Rect::from_min_size(pos2(x - 4.0, y - 15.0), vec2(lead + galley.size().x + 12.0, 30.0));
+                let response = ui.interact(button, ui.scope_id().with(("dm-details", channel)), Sense::click());
+                if response.hovered() {
+                    painter.rect_filled(button, CornerRadius::same(6), theme::MESSAGE_HOVER);
+                }
+                match conversation.im_user() {
+                    Some(user) => {
+                        let found = ws.user(user);
+                        let avatar = Rect::from_center_size(pos2(x + 12.0, y), Vec2::splat(24.0));
+                        widgets::paint_avatar(
+                            ui,
+                            avatar,
+                            found.and_then(|u| u.avatar.as_deref()),
+                            user,
+                            found.map_or("?", |u| u.label()),
+                            6.0,
+                        );
+                        let ring = if response.hovered() { theme::MESSAGE_HOVER } else { theme::MAIN_BG };
+                        widgets::presence_dot(ui, avatar.right_bottom() - vec2(1.0, 1.0), 4.0, ws.is_active(user), ring);
+                    }
+                    None => widgets::paint_icon(ui, Icon::Users, pos2(x + 9.0, y), 18.0, theme::TEXT_STRONG),
+                }
+                painter.galley(pos2(x + lead, y - galley.size().y / 2.0), galley, theme::TEXT_STRONG);
+                if widgets::named(response, &format!("Conversation details for {title}"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    actions.push(Action::ChannelDetails {
+                        channel: channel.to_owned(),
+                        members: false,
+                    });
+                }
             }
         },
         None => {
@@ -408,22 +415,23 @@ fn more_menu(
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(label);
     Popup::menu(&response).width(240.0).show(|ui| {
-        match conversation.map(|c| &c.kind) {
-            Some(ConvKind::Im { user }) => {
-                if ui.button("View full profile").clicked() {
-                    actions.push(Action::ShowProfile(user.clone()));
-                    ui.close();
-                }
-            }
-            _ => {
-                if ui.button("Open channel details").clicked() {
-                    actions.push(Action::ChannelDetails {
-                        channel: channel.to_owned(),
-                        members: false,
-                    });
-                    ui.close();
-                }
-            }
+        let details = if conversation.is_some_and(Conversation::is_dm) {
+            "Open conversation details"
+        } else {
+            "Open channel details"
+        };
+        if ui.button(details).clicked() {
+            actions.push(Action::ChannelDetails {
+                channel: channel.to_owned(),
+                members: false,
+            });
+            ui.close();
+        }
+        if let Some(user) = conversation.and_then(Conversation::im_user)
+            && ui.button("View full profile").clicked()
+        {
+            actions.push(Action::ShowProfile(user.to_owned()));
+            ui.close();
         }
         if ui.button("Copy link").clicked() {
             ui.ctx()

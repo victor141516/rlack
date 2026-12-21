@@ -295,6 +295,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.input(raw);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for ws in &mut self.workspaces {
             ws.poll(ctx);

@@ -165,6 +165,9 @@ pub struct ViewState {
     pub picker_tones: bool,
     pub collapsed: HashSet<String>,
     pub sidebar: SidebarMode,
+    /// The sidebar row Alt+↑ or Alt+↓ just moved to, for the sidebar to
+    /// scroll to.
+    pub reveal: Option<super::sidebar::Row>,
     pub search: String,
     pub search_index: usize,
     pub last_typing: f64,

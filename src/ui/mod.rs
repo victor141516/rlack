@@ -104,6 +104,8 @@ pub enum Action {
     OpenActivity(String),
     ChannelDetails { channel: String, members: bool },
     SetNotify { channel: String, notify: crate::model::Notify },
+    /// Mutes a conversation (`true`) or unmutes it.
+    Mute { channel: String, on: bool },
     Files(attachments::FileAction),
     ListFiles(crate::backend::FileQuery),
     MoreFiles,
@@ -577,6 +579,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
             topbar::prefill(ctx, &mut ws.view, modifier);
         }
         Action::SetNotify { channel, notify } => ws.set_notify(&channel, notify),
+        Action::Mute { channel, on } => ws.set_muted(&channel, on),
         Action::MoreResults => ws.more_results(),
         Action::ListFiles(query) => ws.list_files(query),
         Action::MoreFiles => ws.more_files(),
@@ -598,7 +601,11 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
             }
         }
         Action::ChannelDetails { channel, members } => {
-            ws.refresh_members(&channel);
+            // A DM's details show the person's email from their full profile.
+            match ws.conversation(&channel).and_then(|c| c.im_user()) {
+                Some(user) => ws.refresh_profile(user),
+                None => ws.refresh_members(&channel),
+            }
             ws.view.modal = Some(Modal::ChannelDetails {
                 channel,
                 members,

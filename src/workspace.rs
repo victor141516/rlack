@@ -1118,6 +1118,15 @@ impl Workspace {
         });
     }
 
+    /// Mutes `channel` or unmutes it; shown at once.
+    pub fn set_muted(&mut self, channel: &str, muted: bool) {
+        self.notify.set_muted(channel, muted);
+        self.backend.send(Command::SetMuted {
+            channel: channel.to_owned(),
+            muted,
+        });
+    }
+
     pub fn set_membership(&mut self, channel: &str, join: bool) {
         let channel = channel.to_owned();
         self.backend.send(if join { Command::Join(channel) } else { Command::Leave(channel) });

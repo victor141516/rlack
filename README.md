@@ -29,6 +29,8 @@ blink.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
+- ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, Alt+← and Alt+→ go back and forward.
+- ℹ️ Details. Click a conversation's name for its details: a channel's, or a DM's person (local time, email, full profile) with muting.
 - 🏢 Several workspaces at once.
 
 ## How It Looks

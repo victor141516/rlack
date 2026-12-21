@@ -20,7 +20,7 @@
 //!   (the profile panel, yourself by default), `status[:text]` (your
 //!   profile with the Set a status dialog, `text` typed in it),
 //!   `search:query`, `details` or `members` (the
-//!   open channel's), `files[:query]` (the rail's Files view, searching
+//!   open conversation's), `files[:query]` (the rail's Files view, searching
 //!   for `query`), `notifications`
 //!   (the open conversation's bell popup), `activity[:dms|mentions|threads]`
 //!   (the rail's Activity page, on that tab), `threads` (the sidebar's
@@ -41,6 +41,10 @@
 //!   if the pointer were on it, with its toolbar.
 //! - `RLACK_THREAD_WINDOW=ts` opens that message's thread in a window of
 //!   its own, drawn inside the main window so the picture shows it.
+//! - `RLACK_KEYS=alt+down,alt+up` presses those keys in turn once the
+//!   conversation has loaded, each after the last one's has.
+//! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
+//!   the keys.
 //!
 //! The window opens without taking the keyboard focus.
 
@@ -75,6 +79,13 @@ pub struct Snapshot {
     /// `RLACK_SHOW=saved-clean-up` or `saved-more:ts`: the Saved view's
     /// menu to hold open, `None` for Clean up, once the list is drawn.
     saved_menu: Option<Option<String>>,
+    /// `RLACK_KEYS` and `RLACK_CLICK`, each a frame's input, the next
+    /// last.
+    inputs: Vec<Vec<egui::Event>>,
+    /// The input for the next frame.
+    press: Vec<egui::Event>,
+    /// When the last input went in.
+    pressed_at: f64,
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
@@ -108,6 +119,9 @@ impl Snapshot {
             thread_window: std::env::var("RLACK_THREAD_WINDOW").ok(),
             saved_item: None,
             saved_menu: None,
+            inputs: inputs(),
+            press: Vec::new(),
+            pressed_at: 0.0,
             settled_since: None,
             requested: false,
             done: Arc::default(),
@@ -142,10 +156,12 @@ impl Snapshot {
                 .iter()
                 .find(|c| c.name == name || ws.title(c) == name)
                 .map(|c| c.id.clone());
-            if let Some(id) = found
-                && ws.current.as_deref() != Some(id.as_str())
-            {
-                ws.open(&id);
+            // Opened once: keys may move on from it.
+            if let Some(id) = found {
+                if ws.current.as_deref() != Some(id.as_str()) {
+                    ws.open(&id);
+                }
+                self.channel = None;
             }
         }
         let loaded = ws
@@ -284,8 +300,26 @@ impl Snapshot {
             self.settled_since = None;
             return;
         }
+        // Half a second apart, for a dialog just opened to be drawn.
+        if loaded && thread_ready && !self.inputs.is_empty() {
+            if now - self.pressed_at >= 0.5
+                && let Some(events) = self.inputs.pop()
+            {
+                self.press = events;
+                self.pressed_at = now;
+            }
+            self.settled_since = None;
+            ctx.request_repaint();
+            return;
+        }
         let attached = !self.attaching || !ws.staged.is_empty();
         self.settle(now, loaded && thread_ready && attached && !pending_images, ctx);
+    }
+
+    /// Before a frame: the key press or click `RLACK_KEYS` or
+    /// `RLACK_CLICK` has next.
+    pub fn input(&mut self, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.press);
     }
 
     fn settle(&mut self, now: f64, ready: bool, ctx: &egui::Context) {
@@ -320,6 +354,67 @@ impl Snapshot {
             repaint.request_repaint();
         });
     }
+}
+
+/// The frames of input `RLACK_KEYS` and `RLACK_CLICK` ask for, the first
+/// last.
+fn inputs() -> Vec<Vec<egui::Event>> {
+    let mut inputs: Vec<Vec<egui::Event>> = std::env::var("RLACK_KEYS")
+        .map(|keys| {
+            keys.split(',')
+                .filter_map(parse_key)
+                .map(|(modifiers, key)| {
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let click = std::env::var("RLACK_CLICK").ok().and_then(|at| {
+        let (x, y) = at.split_once(',')?;
+        Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    if let Some(pos) = click {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Moving there first, a frame ahead, for the target to be hovered.
+        inputs.push(vec![egui::Event::PointerMoved(pos)]);
+        inputs.push(vec![button(true), button(false)]);
+    }
+    inputs.reverse();
+    inputs
+}
+
+/// `alt+down` as egui's modifiers and key.
+fn parse_key(text: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut key = None;
+    for part in text.trim().split('+') {
+        match part.to_lowercase().as_str() {
+            "alt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "ctrl" => modifiers |= egui::Modifiers::COMMAND,
+            "up" => key = Some(egui::Key::ArrowUp),
+            "down" => key = Some(egui::Key::ArrowDown),
+            "left" => key = Some(egui::Key::ArrowLeft),
+            "right" => key = Some(egui::Key::ArrowRight),
+            _ => key = egui::Key::from_name(part),
+        }
+    }
+    let parsed = key.map(|key| (modifiers, key));
+    if parsed.is_none() {
+        log::warn!("RLACK_KEYS: unknown key {text}");
+    }
+    parsed
 }
 
 /// Opens the view `RLACK_SHOW` names, as the interface would.
