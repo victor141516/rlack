@@ -704,9 +704,23 @@ impl Call {
         self.ws(move |ws, ctx| events.into_iter().for_each(|event| ws.apply(event, ctx))).await
     }
 
-    /// Messages as JSON, their people and bots by name.
+    /// Has the workspace know the people and user groups these messages
+    /// name.
+    async fn meet_named(&self, messages: impl Iterator<Item = &Message> + Clone) -> Result<()> {
+        self.meet(messages.clone().flat_map(markup::people).collect()).await?;
+        let groups: Vec<String> = messages.flat_map(markup::groups).collect();
+        if !groups.is_empty()
+            && self.ws(move |ws, _| groups.iter().any(|id| ws.group(id).is_none())).await?
+            && let Ok(events) = self.ask(Command::ListGroups).await
+        {
+            self.learn(events).await?;
+        }
+        Ok(())
+    }
+
+    /// Messages as JSON, their people, groups and bots by name.
     async fn show(&self, messages: Vec<Message>) -> Result<Vec<Value>> {
-        self.meet(messages.iter().flat_map(markup::people).collect()).await?;
+        self.meet_named(messages.iter()).await?;
         let bots: Vec<String> = messages
             .iter()
             .filter(|message| message.user.is_none() && message.bot.is_none())
@@ -898,9 +912,8 @@ impl Call {
             Event::Activity { items, .. } => Some(items),
             _ => None,
         })?;
-        let mut people: Vec<String> = items.iter().filter_map(|item| item.actor.clone()).collect();
-        people.extend(items.iter().filter_map(|item| item.message.as_ref()).flat_map(markup::people));
-        self.meet(people).await?;
+        self.meet(items.iter().filter_map(|item| item.actor.clone()).collect()).await?;
+        self.meet_named(items.iter().filter_map(|item| item.message.as_ref())).await?;
         self.ws(move |ws, _| {
             let items: Vec<Value> = items
                 .iter()
@@ -977,7 +990,7 @@ impl Call {
 
     async fn list_drafts(&self) -> Result<Value> {
         let drafts = self.drafts().await?;
-        self.meet(drafts.iter().flat_map(|draft| markup::people(&draft.message)).collect()).await?;
+        self.meet_named(drafts.iter().map(|draft| &draft.message)).await?;
         self.ws(move |ws, _| {
             let drafts: Vec<Value> = drafts
                 .iter()
@@ -1221,7 +1234,7 @@ impl Call {
             (false, true) => bail!("{id} is a draft, not a scheduled message: delete_draft deletes it."),
             _ => {}
         }
-        self.meet(markup::people(&draft.message)).await?;
+        self.meet_named(std::iter::once(&draft.message)).await?;
         let message = draft.message;
         let text = self.ws(move |ws, _| markup::message_text(ws, &message)).await?;
         self.act(move |ws, _| ws.delete_draft(&id)).await?;

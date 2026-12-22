@@ -153,7 +153,7 @@ pub struct Everyone {
     pub loaded: bool,
 }
 
-/// The workspace's user groups, for the Directories page.
+/// The workspace's user groups, for their mentions and the Directories page.
 #[derive(Default)]
 pub struct Groups {
     pub items: Vec<UserGroup>,
@@ -315,12 +315,14 @@ pub struct Workspace {
     pending_message: Option<FirstMessage>,
     wanted_users: RefCell<HashSet<String>>,
     wanted_bots: RefCell<HashSet<String>>,
+    wanted_groups: RefCell<HashSet<String>>,
     /// Files waiting in each composer (by draft key) for the next message.
     pub staged: HashMap<String, Vec<StagedFile>>,
     /// Messages with files being uploaded, by `client_msg_id`.
     pub uploads: HashMap<String, Sending>,
     requested_users: HashSet<String>,
     requested_bots: HashSet<String>,
+    requested_groups: HashSet<String>,
     subscribed: HashSet<String>,
     marked: HashMap<String, String>,
     /// Your Saved list (to-dos too) by `(channel, ts)`.
@@ -400,10 +402,12 @@ impl Workspace {
             pending_message: None,
             wanted_users: RefCell::default(),
             wanted_bots: RefCell::default(),
+            wanted_groups: RefCell::default(),
             staged: HashMap::new(),
             uploads: HashMap::new(),
             requested_users: HashSet::new(),
             requested_bots: HashSet::new(),
+            requested_groups: HashSet::new(),
             subscribed: HashSet::new(),
             marked: HashMap::new(),
             saved: HashMap::new(),
@@ -525,6 +529,20 @@ impl Workspace {
             self.wanted_bots.borrow_mut().insert(id.to_owned());
         }
         bot
+    }
+
+    pub fn group(&self, id: &str) -> Option<&UserGroup> {
+        self.groups.items.iter().find(|group| group.id == id)
+    }
+
+    /// A user group's mention, `@design`; `name` is what the message calls
+    /// it, if anything.
+    pub fn group_label(&self, id: &str, name: Option<&str>) -> String {
+        let known = self.group(id).map(|group| group.handle.as_str()).filter(|handle| !handle.is_empty());
+        if known.is_none() && name.is_none() && !id.is_empty() {
+            self.wanted_groups.borrow_mut().insert(id.to_owned());
+        }
+        format!("@{}", known.or(name).unwrap_or(id).trim_start_matches('@'))
     }
 
     /// Who wrote `message` and their picture.
@@ -1091,11 +1109,15 @@ impl Workspace {
                 }
             }
             DirectoryTab::Groups => {
-                if !self.groups.loading {
-                    self.groups.loading = true;
-                    self.backend.send(Command::ListGroups);
-                }
+                self.load_groups();
             }
+        }
+    }
+
+    fn load_groups(&mut self) {
+        if !self.groups.loading {
+            self.groups.loading = true;
+            self.backend.send(Command::ListGroups);
         }
     }
 
@@ -2108,7 +2130,13 @@ impl Workspace {
                     Listing::Sent => self.outbox.sent_loading = false,
                     Listing::Channels => self.directory.loading = false,
                     Listing::People => self.everyone.loading = false,
-                    Listing::Groups => self.groups.loading = false,
+                    Listing::Groups => {
+                        self.groups.loading = false;
+                        // Asked for a mention's name, not by the person.
+                        if self.pane != Pane::Directory {
+                            return;
+                        }
+                    }
                 }
                 self.toast(error, ctx);
             }
@@ -2489,6 +2517,16 @@ impl Workspace {
         if !bots.is_empty() {
             self.requested_bots.extend(bots.iter().cloned());
             self.backend.send(Command::FetchBots(bots));
+        }
+        let groups: Vec<String> = self
+            .wanted_groups
+            .borrow_mut()
+            .drain()
+            .filter(|id| !self.requested_groups.contains(id))
+            .collect();
+        if !groups.is_empty() {
+            self.requested_groups.extend(groups);
+            self.load_groups();
         }
         let channels: Vec<String> = self
             .wanted_members

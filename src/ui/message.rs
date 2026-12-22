@@ -1371,7 +1371,7 @@ pub fn editable_text(ws: &Workspace, message: &Message) -> String {
     let out = crate::richtext::composer_text(&message.blocks, &|inline| match inline {
         Inline::User { id } => format!("@{}", ws.user_label(id)),
         Inline::Channel { id, name } => format!("#{}", name.clone().unwrap_or_else(|| ws.channel_label(id))),
-        Inline::UserGroup { id, name } => name.clone().unwrap_or_else(|| id.clone()),
+        Inline::UserGroup { id, name } => ws.group_label(id, name.as_deref()),
         _ => String::new(),
     });
     if out.is_empty() {

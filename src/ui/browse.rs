@@ -495,9 +495,10 @@ fn groups(ui: &mut Ui, ws: &Workspace, view: &mut ViewState) {
         .items
         .iter()
         .filter(|group| {
-            query.is_empty()
-                || group.name.to_lowercase().contains(&query)
-                || group.handle.to_lowercase().contains(&query)
+            !group.disabled
+                && (query.is_empty()
+                    || group.name.to_lowercase().contains(&query)
+                    || group.handle.to_lowercase().contains(&query))
         })
         .collect();
     if found.is_empty() {

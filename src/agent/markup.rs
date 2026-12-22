@@ -65,7 +65,7 @@ fn text_of(ws: &Workspace, blocks: &[Block]) -> String {
         Inline::Channel { id, name } => {
             format!("<#{id}|{}>", name.clone().unwrap_or_else(|| ws.channel_label(id)))
         }
-        Inline::UserGroup { id, name } => name.clone().unwrap_or_else(|| id.clone()),
+        Inline::UserGroup { id, name } => ws.group_label(id, name.as_deref()),
         _ => String::new(),
     })
 }
@@ -81,22 +81,27 @@ pub fn message_text(ws: &Workspace, message: &Message) -> String {
 pub fn people(message: &Message) -> Vec<String> {
     let mut ids: Vec<String> = message.user.iter().chain(&message.reply_users).cloned().collect();
     ids.extend(message.reactions.iter().flat_map(|reaction| reaction.users.iter().cloned()));
-    named_in(&message.blocks, &mut ids);
-    for attachment in &message.attachments {
-        named_in(&attachment.pretext, &mut ids);
-        named_in(&attachment.body, &mut ids);
-    }
+    ids.extend(named_in(message, |inline| match inline {
+        Inline::User { id } => Some(id.clone()),
+        _ => None,
+    }));
     ids
 }
 
-fn named_in(blocks: &[Block], ids: &mut Vec<String>) {
-    let mut take = |inlines: &[Inline]| {
-        ids.extend(inlines.iter().filter_map(|inline| match inline {
-            Inline::User { id } => Some(id.clone()),
-            _ => None,
-        }));
-    };
-    for block in blocks {
+/// The user groups a message mentions.
+pub fn groups(message: &Message) -> Vec<String> {
+    named_in(message, |inline| match inline {
+        Inline::UserGroup { id, .. } => Some(id.clone()),
+        _ => None,
+    })
+}
+
+/// What `pick` takes from a message's text and its attachments'.
+fn named_in(message: &Message, pick: impl Fn(&Inline) -> Option<String>) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut take = |inlines: &[Inline]| ids.extend(inlines.iter().filter_map(&pick));
+    let attached = message.attachments.iter().flat_map(|attachment| attachment.pretext.iter().chain(&attachment.body));
+    for block in message.blocks.iter().chain(attached) {
         match block {
             Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Header(inlines) | Block::Context(inlines) => {
                 take(inlines);
@@ -105,6 +110,7 @@ fn named_in(blocks: &[Block], ids: &mut Vec<String>) {
             _ => {}
         }
     }
+    ids
 }
 
 /// Seconds since the epoch as local time, `2026-12-22T15:04:05+01:00`.

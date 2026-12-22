@@ -178,9 +178,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 let mut fmt = format(Style::default(), base);
                 fmt.color = theme::LINK;
                 fmt.background = theme::MENTION_BG;
-                let label = name.clone().unwrap_or_else(|| id.clone());
-                let label = if label.starts_with('@') { label } else { format!("@{label}") };
-                rich.push(&label, fmt);
+                rich.push(&ws.group_label(id, name.as_deref()), fmt);
             }
             Inline::Broadcast(range) => {
                 let mut fmt = format(Style::default(), base);

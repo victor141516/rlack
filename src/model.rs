@@ -939,7 +939,7 @@ impl ChannelInfo {
     }
 }
 
-/// A user group (`@design`), as the Directories page lists it.
+/// A user group (`@design`), for its mentions and the Directories page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserGroup {
     pub id: String,
@@ -947,14 +947,13 @@ pub struct UserGroup {
     pub handle: String,
     pub description: String,
     pub members: u32,
+    /// Out of use: only old messages still mention it.
+    pub disabled: bool,
 }
 
 impl UserGroup {
-    /// An item of `usergroups.list`; disabled groups are left out.
+    /// An item of `usergroups.list`.
     pub fn from_json(value: &Value) -> Option<Self> {
-        if value["date_delete"].as_i64().is_some_and(|deleted| deleted > 0) {
-            return None;
-        }
         let listed = value["users"].as_array().map_or(0, Vec::len);
         // `user_count` comes as a number or a string of one; without it,
         // the members listed (`include_users`) count.
@@ -969,6 +968,7 @@ impl UserGroup {
             handle: value["handle"].as_str().unwrap_or_default().to_owned(),
             description: value["description"].as_str().unwrap_or_default().to_owned(),
             members,
+            disabled: value["date_delete"].as_i64().is_some_and(|deleted| deleted > 0),
         })
     }
 }
@@ -1007,7 +1007,7 @@ mod directory_tests {
             .iter()
             .filter_map(UserGroup::from_json)
             .collect();
-        assert_eq!(groups.len(), 2, "the disabled group is left out");
+        assert_eq!(groups.iter().map(|group| group.disabled).collect::<Vec<_>>(), [false, false, true]);
         assert_eq!(groups[0].handle, "admins");
         assert_eq!(groups[0].members, 3);
         assert_eq!(groups[1].members, 1);

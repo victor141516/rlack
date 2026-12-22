@@ -1000,7 +1000,10 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         }
         Command::ListGroups => {
             let answer = client
-                .call("usergroups.list", &[("include_count", "true"), ("include_users", "true")])
+                .call(
+                    "usergroups.list",
+                    &[("include_count", "true"), ("include_users", "true"), ("include_disabled", "true")],
+                )
                 .await;
             match answer {
                 Ok(value) => events.emit(Event::UserGroups(
