@@ -215,6 +215,10 @@ fn parse(value: &Value) -> Option<Rtm> {
         "dnd_updated" => Rtm::Dnd(Dnd::from_json(&value["dnd_status"])),
         "draft_create" | "draft_update" => Rtm::Draft(ServerDraft::from_json(&value["draft"])?),
         "draft_delete" | "draft_send" => Rtm::DraftGone(text(&value["draft_id"])),
+        "subteam_self_added" | "subteam_self_removed" => Rtm::MyGroup {
+            id: text(&value["subteam_id"]),
+            member: value["type"] == "subteam_self_added",
+        },
         _ => return None,
     })
 }

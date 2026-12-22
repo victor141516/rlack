@@ -74,8 +74,8 @@ const IN_THREAD: Param = may(
 );
 const PAGE: Param = may("page", Kind::Page, "Which page of results, from 1.");
 const TEXT: &str = "The message, in Slack's marks: *bold*, _italic_, ~strike~, `code`, ```code block```, > quote, \
-    - or 1. lists (four spaces to nest), [label](https://…), :emoji:. Mention people as <@USERID> and channels as \
-    <#CHANNELID>.";
+    - or 1. lists (four spaces to nest), [label](https://…), :emoji:. Mention people and user groups as <@ID> and \
+    channels as <#CHANNELID>.";
 
 /// On every tool: which of the open workspaces.
 const WORKSPACE: Param = may(
@@ -708,7 +708,10 @@ impl Call {
     /// name.
     async fn meet_named(&self, messages: impl Iterator<Item = &Message> + Clone) -> Result<()> {
         self.meet(messages.clone().flat_map(markup::people).collect()).await?;
-        let groups: Vec<String> = messages.flat_map(markup::groups).collect();
+        self.meet_groups(messages.flat_map(markup::groups).collect()).await
+    }
+
+    async fn meet_groups(&self, groups: Vec<String>) -> Result<()> {
         if !groups.is_empty()
             && self.ws(move |ws, _| groups.iter().any(|id| ws.group(id).is_none())).await?
             && let Ok(events) = self.ask(Command::ListGroups).await
@@ -1178,8 +1181,9 @@ impl Call {
         const TRIES: u32 = 50;
         let channel = self.conversation("channel").await?;
         let thread_ts = self.optional("thread_ts");
-        self.meet(markup::mentioned(self.text("text")).into_iter().filter(|id| id.starts_with(['U', 'W'])).collect())
-            .await?;
+        let mentioned = markup::mentioned(self.text("text"));
+        self.meet(mentioned.iter().filter(|id| id.starts_with(['U', 'W'])).cloned().collect()).await?;
+        self.meet_groups(mentioned.into_iter().filter(|id| id.starts_with('S')).collect()).await?;
         for _ in 0..TRIES {
             let (channel, thread_ts) = (channel.clone(), thread_ts.clone());
             let (text, replace) = (self.text("text").trim().to_owned(), self.flag("replace"));
@@ -1191,6 +1195,7 @@ impl Call {
                     }
                     let name = |id: &str| match ws.conversation(id) {
                         Some(conversation) => ws.title(conversation),
+                        None if id.starts_with('S') => ws.group_label(id, None).trim_start_matches('@').to_owned(),
                         None => ws.user_label(id),
                     };
                     let (text, mentions) = markup::composed(&text, &name);

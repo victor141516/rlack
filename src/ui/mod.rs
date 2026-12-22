@@ -60,7 +60,7 @@ pub enum Action {
     },
     Resend { channel: String, ts: String },
     React { channel: String, ts: String, name: String },
-    Edit { channel: String, ts: String, text: String },
+    Edit { channel: String, ts: String, text: String, mentions: Vec<(String, String)> },
     Delete { channel: String, ts: String },
     OpenUrl(String),
     Typing { channel: String, thread_ts: Option<String> },
@@ -655,7 +655,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         } => ws.submit(&channel, thread_ts, &text, broadcast, &mentions),
         Action::Resend { channel, ts } => ws.resend(&channel, &ts),
         Action::React { channel, ts, name } => ws.toggle_reaction(&channel, &ts, &name),
-        Action::Edit { channel, ts, text } => ws.edit(&channel, &ts, &text, &[]),
+        Action::Edit { channel, ts, text, mentions } => ws.edit(&channel, &ts, &text, &mentions),
         Action::Delete { channel, ts } => ws.delete(&channel, &ts),
         Action::OpenUrl(url) => {
             if let Err(error) = open::that_detached(&url) {

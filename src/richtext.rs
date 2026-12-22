@@ -837,7 +837,11 @@ fn parse_styled(
                     .max_by_key(|(label, _)| label.len())
                 {
                     flush(&mut buffer, out);
-                    out.push(Inline::User { id: id.clone() });
+                    out.push(if id.starts_with('S') {
+                        Inline::UserGroup { id: id.clone(), name: Some(label.clone()) }
+                    } else {
+                        Inline::User { id: id.clone() }
+                    });
                     i += 1 + label.len();
                     continue;
                 }
@@ -859,7 +863,7 @@ fn parse_styled(
 }
 
 /// Whether a composer mention's id names a conversation (`#name`) rather
-/// than a person (`@name`).
+/// than a person or a user group (`@name`).
 fn is_channel_id(id: &str) -> bool {
     id.starts_with('C') || id.starts_with('G')
 }

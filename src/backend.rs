@@ -451,6 +451,8 @@ pub enum Rtm {
     Draft(ServerDraft),
     /// A draft was deleted or sent.
     DraftGone(String),
+    /// You were added to a user group (`true`) or taken out.
+    MyGroup { id: String, member: bool },
 }
 
 impl Event {
@@ -1961,6 +1963,12 @@ async fn boot(client: &Client) -> Result<Boot> {
         counts: counts_out,
         sections,
         starred,
+        my_groups: boot["subteams"]["self"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect(),
     })
 }
 

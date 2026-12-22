@@ -1,9 +1,11 @@
 //! The app's own types. Views never touch Slack's JSON; the backend
 //! translates it here.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
-use crate::richtext::{self, Block};
+use crate::richtext::{self, Block, Inline};
 
 #[derive(Clone, Debug, Default)]
 pub struct Team {
@@ -745,6 +747,26 @@ impl Message {
         ts_seconds(&self.ts)
     }
 
+    /// Whether the message mentions `me`: by name, in one of `my_groups`, or
+    /// everybody.
+    pub fn mentions(&self, me: &str, my_groups: &HashSet<String>) -> bool {
+        let named = |inlines: &[Inline]| {
+            inlines.iter().any(|inline| match inline {
+                Inline::User { id } => id == me,
+                Inline::UserGroup { id, .. } => my_groups.contains(id),
+                Inline::Broadcast(_) => true,
+                _ => false,
+            })
+        };
+        self.blocks.iter().any(|block| match block {
+            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
+                named(inlines)
+            }
+            Block::List { items, .. } => items.iter().any(|item| named(item)),
+            _ => false,
+        })
+    }
+
     /// A reply inside a thread (not its parent).
     pub fn is_reply(&self) -> bool {
         self.thread_ts.as_deref().is_some_and(|thread| thread != self.ts)
@@ -843,6 +865,8 @@ pub struct Boot {
     pub counts: Vec<Count>,
     pub sections: Vec<Section>,
     pub starred: Vec<String>,
+    /// The user groups you are in, by id.
+    pub my_groups: Vec<String>,
 }
 
 /// Do Not Disturb: the daily schedule and any snooze, as `dnd.info` and the
@@ -1657,6 +1681,22 @@ mod notify_tests {
     use serde_json::json;
 
     use super::{Arrival, Notify, NotifyPrefs, Venue};
+
+    #[test]
+    fn a_user_group_mentions_only_its_members() {
+        let message = |element: serde_json::Value| {
+            crate::model::Message::from_json(&serde_json::json!({"ts": "1.0", "user": "U2", "blocks": [
+                {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [element]}]}
+            ]}))
+            .unwrap()
+        };
+        let mine = std::collections::HashSet::from(["S1".to_owned()]);
+        let mentions = |element| message(element).mentions("U1", &mine);
+        assert!(mentions(serde_json::json!({"type": "usergroup", "usergroup_id": "S1"})));
+        assert!(!mentions(serde_json::json!({"type": "usergroup", "usergroup_id": "S2"})));
+        assert!(mentions(serde_json::json!({"type": "user", "user_id": "U1"})));
+        assert!(!mentions(serde_json::json!({"type": "user", "user_id": "U2"})));
+    }
 
     #[test]
     fn boot_pref_string_gives_each_channel_its_choice() {

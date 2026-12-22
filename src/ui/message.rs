@@ -68,7 +68,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     let editing = view
         .editing
         .as_ref()
-        .is_some_and(|(channel, ts, _)| channel == row.channel && *ts == message.ts);
+        .is_some_and(|editing| editing.channel == row.channel && editing.ts == message.ts);
     if editing {
         editor(&mut content, view, row.channel, &message.ts, actions);
     } else {
@@ -289,7 +289,14 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
     let channel = row.channel.to_owned();
     let ts = message.ts.clone();
     match act {
-        Act::Edit => view.editing = Some((channel, ts, editable_text(ws, message))),
+        Act::Edit => {
+            view.editing = Some(super::view::Editing {
+                channel,
+                ts,
+                text: editable_text(ws, message),
+                mentions: editable_mentions(ws, message),
+            });
+        }
         Act::MarkUnread => actions.push(Action::MarkUnread { channel, ts }),
         Act::Save(on) => actions.push(Action::Save { channel, ts, on }),
         Act::Remind(due) => actions.push(Action::Remind { channel, ts, due }),
@@ -1090,7 +1097,7 @@ fn attachment_fields(ui: &mut Ui, ws: &Workspace, fields: &[(String, Vec<crate::
 }
 
 fn editor(ui: &mut Ui, view: &mut ViewState, channel: &str, ts: &str, actions: &mut Vec<Action>) {
-    let Some((_, _, text)) = view.editing.as_mut() else { return };
+    let Some(super::view::Editing { text, mentions, .. }) = view.editing.as_mut() else { return };
     let id = egui::Id::unique(("edit-message", channel, ts));
     let request = if ui.memory(|memory| memory.has_focus(id)) { format::shortcut(ui) } else { None };
     let mut save = false;
@@ -1147,6 +1154,7 @@ fn editor(ui: &mut Ui, view: &mut ViewState, channel: &str, ts: &str, actions: &
                 channel: channel.to_owned(),
                 ts: ts.to_owned(),
                 text,
+                mentions: std::mem::take(mentions),
             });
         }
         view.editing = None;
@@ -1379,6 +1387,36 @@ pub fn editable_text(ws: &Workspace, message: &Message) -> String {
     } else {
         out
     }
+}
+
+/// `(label, id)` of the people, user groups and channels a message names,
+/// for [`editable_text`] to mention them again when it is sent. Namesakes
+/// are left out: the text can't say which is which.
+pub fn editable_mentions(ws: &Workspace, message: &Message) -> Vec<(String, String)> {
+    use crate::richtext::{Block, Inline};
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut take = |inlines: &[Inline]| {
+        out.extend(inlines.iter().filter_map(|inline| match inline {
+            Inline::User { id } => Some((ws.user_label(id), id.clone())),
+            Inline::Channel { id, name } => Some((name.clone().unwrap_or_else(|| ws.channel_label(id)), id.clone())),
+            Inline::UserGroup { id, name } => {
+                Some((ws.group_label(id, name.as_deref()).trim_start_matches('@').to_owned(), id.clone()))
+            }
+            _ => None,
+        }));
+    };
+    for block in &message.blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
+                take(inlines);
+            }
+            Block::List { items, .. } => items.iter().for_each(|item| take(item)),
+            _ => {}
+        }
+    }
+    let all = out.clone();
+    out.retain(|(label, id)| !all.iter().any(|(other, other_id)| other == label && other_id != id));
+    out
 }
 
 #[cfg(test)]

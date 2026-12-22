@@ -175,9 +175,10 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 rich.links.push((range, Target::Channel(id.clone())));
             }
             Inline::UserGroup { id, name } => {
+                let mine = ws.my_groups.contains(id);
                 let mut fmt = format(Style::default(), base);
-                fmt.color = theme::LINK;
-                fmt.background = theme::MENTION_BG;
+                fmt.color = if mine { theme::MENTION_SELF } else { theme::LINK };
+                fmt.background = if mine { theme::MENTION_SELF_BG } else { theme::MENTION_BG };
                 rich.push(&ws.group_label(id, name.as_deref()), fmt);
             }
             Inline::Broadcast(range) => {

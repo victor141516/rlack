@@ -15,6 +15,16 @@ pub struct Draft {
     pub dismissed: Option<String>,
 }
 
+/// A sent message being edited: its text as typed, and the `(label, id)`
+/// of whom it mentions.
+#[derive(Clone, Debug)]
+pub struct Editing {
+    pub channel: String,
+    pub ts: String,
+    pub text: String,
+    pub mentions: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickerTarget {
     Reaction { channel: String, ts: String },
@@ -171,7 +181,7 @@ pub struct ViewState {
     pub jump: HashMap<String, f64>,
     /// The "Jump to a specific date" dialog: its conversation and date.
     pub jump_picker: Option<(String, jiff::civil::Date)>,
-    pub editing: Option<(String, String, String)>,
+    pub editing: Option<Editing>,
     pub confirm_delete: Option<(String, String)>,
     /// "Remove all saved items?" is asked.
     pub confirm_clear_saved: bool,

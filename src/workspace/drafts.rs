@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::{NEW_MESSAGE, Status, Workspace};
 use crate::backend::Command;
-use crate::model::{Message, ServerDraft};
-use crate::richtext::{Block, Inline};
+use crate::model::ServerDraft;
 
 /// How long the text rests before Slack hears of it.
 const QUIET: Duration = Duration::from_millis(1500);
@@ -240,7 +239,7 @@ impl Workspace {
             }
         };
         if fill {
-            let mentions = self.mentions_in(&draft.message);
+            let mentions = crate::ui::message::editable_mentions(self, &draft.message);
             let composer = self.view.draft(&key);
             composer.text = text;
             composer.mentions = mentions;
@@ -296,32 +295,5 @@ impl Workspace {
         if let Some(draft) = self.outbox.drafts.iter().find(|draft| draft.id == id).cloned() {
             self.take_draft(&draft);
         }
-    }
-
-    /// `(label, id)` of the people and channels a message names, for its
-    /// text in a composer to send them as mentions again.
-    fn mentions_in(&self, message: &Message) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        let mut take = |inlines: &[Inline]| {
-            for inline in inlines {
-                match inline {
-                    Inline::User { id } => out.push((self.user_label(id), id.clone())),
-                    Inline::Channel { id, name } => {
-                        out.push((name.clone().unwrap_or_else(|| self.channel_label(id)), id.clone()));
-                    }
-                    _ => {}
-                }
-            }
-        };
-        for block in &message.blocks {
-            match block {
-                Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
-                    take(inlines);
-                }
-                Block::List { items, .. } => items.iter().for_each(|item| take(item)),
-                _ => {}
-            }
-        }
-        out
     }
 }

@@ -65,7 +65,9 @@ fn text_of(ws: &Workspace, blocks: &[Block]) -> String {
         Inline::Channel { id, name } => {
             format!("<#{id}|{}>", name.clone().unwrap_or_else(|| ws.channel_label(id)))
         }
-        Inline::UserGroup { id, name } => ws.group_label(id, name.as_deref()),
+        Inline::UserGroup { id, name } => {
+            format!("<@{id}|{}>", ws.group_label(id, name.as_deref()).trim_start_matches('@'))
+        }
         _ => String::new(),
     })
 }
@@ -269,6 +271,14 @@ mod tests {
         let found = elements("<@U1> and <@U2> and <@U1>", &name);
         let ids: Vec<&str> = found.as_array().unwrap().iter().filter_map(|e| e["user_id"].as_str()).collect();
         assert_eq!(ids, ["U1", "U2", "U1"]);
+    }
+
+    #[test]
+    fn user_groups_are_mentioned_like_people() {
+        assert_eq!(
+            elements("<@S1|design>, look", &|_| "design".to_owned()),
+            json!([{"type": "usergroup", "usergroup_id": "S1"}, {"type": "text", "text": ", look"}])
+        );
     }
 
     #[test]

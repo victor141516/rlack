@@ -12,7 +12,6 @@ use crate::model::{
     ActivityItem, ActivityTab, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
     Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
 };
-use crate::richtext::{Block, Inline};
 use crate::ui::view::{DirectoryTab, ViewState};
 
 mod drafts;
@@ -268,6 +267,8 @@ pub struct Workspace {
     pub emoji: HashMap<String, CustomEmoji>,
     pub sections: Vec<Section>,
     pub starred: Vec<String>,
+    /// The user groups you are in: mentioning one mentions you.
+    pub my_groups: HashSet<String>,
     /// Each conversation's notifications (mutes, mentions only).
     pub notify: NotifyPrefs,
     /// "Mute all messaging sounds from Slack".
@@ -366,6 +367,7 @@ impl Workspace {
             emoji: HashMap::new(),
             sections: Vec::new(),
             starred: Vec::new(),
+            my_groups: HashSet::new(),
             notify: NotifyPrefs::default(),
             mute_sounds: false,
             theme: String::new(),
@@ -598,21 +600,10 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Whether a message mentions you: by name, in a user group of yours,
+    /// or everybody.
     pub fn mentions_me(&self, message: &Message) -> bool {
-        fn walk(inlines: &[Inline], me: &str) -> bool {
-            inlines.iter().any(|inline| match inline {
-                Inline::User { id } => id == me,
-                Inline::Broadcast(_) => true,
-                _ => false,
-            })
-        }
-        message.blocks.iter().any(|block| match block {
-            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
-                walk(inlines, &self.self_id)
-            }
-            Block::List { items, .. } => items.iter().any(|item| walk(item, &self.self_id)),
-            _ => false,
-        })
+        message.mentions(&self.self_id, &self.my_groups)
     }
 
     // --- Actions
@@ -980,7 +971,9 @@ impl Workspace {
         }
         if let Some(message) = found {
             let broadcast = message.subtype.as_deref() == Some("thread_broadcast");
-            self.send(channel, message.thread_ts.clone(), &message.text, broadcast, &[]);
+            let text = crate::ui::message::editable_text(self, &message);
+            let mentions = crate::ui::message::editable_mentions(self, &message);
+            self.send(channel, message.thread_ts.clone(), &text, broadcast, &mentions);
         }
     }
 
@@ -1734,6 +1727,7 @@ impl Workspace {
                 }
                 self.sections = boot.sections;
                 self.starred = boot.starred;
+                self.my_groups = boot.my_groups.into_iter().collect();
                 self.mute_sounds = boot.mute_sounds;
                 self.theme = boot.theme;
                 self.followed.loading = true;
@@ -2451,6 +2445,13 @@ impl Workspace {
                 self.keep_listed(draft);
             }
             Rtm::DraftGone(id) => self.draft_gone(&id),
+            Rtm::MyGroup { id, member } => {
+                if member {
+                    self.my_groups.insert(id);
+                } else {
+                    self.my_groups.remove(&id);
+                }
+            }
         }
     }
 
