@@ -208,6 +208,10 @@ fn parse(value: &Value) -> Option<Rtm> {
         "pref_change" if value["name"] == "all_notifications_prefs" => {
             Rtm::NotifyPrefs(NotifyPrefs::from_json(&value["value"]))
         }
+        "pref_change" => Rtm::Pref {
+            name: text(&value["name"]),
+            value: value["value"].clone(),
+        },
         "dnd_updated" => Rtm::Dnd(Dnd::from_json(&value["dnd_status"])),
         "draft_create" | "draft_update" => Rtm::Draft(ServerDraft::from_json(&value["draft"])?),
         "draft_delete" | "draft_send" => Rtm::DraftGone(text(&value["draft_id"])),

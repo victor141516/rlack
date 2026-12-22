@@ -69,6 +69,8 @@ pub struct NewChannel {
 #[derive(Clone, Debug)]
 pub enum Modal {
     CreateChannel(NewChannel),
+    /// Preferences, on one of its sections.
+    Preferences(Preferences),
     /// A channel's details: its about tab, or its members; and the name,
     /// topic or description being edited, with its text.
     ChannelDetails {
@@ -76,6 +78,22 @@ pub enum Modal {
         members: bool,
         editing: Option<(crate::backend::ChannelField, String)>,
     },
+}
+
+/// A section of Preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrefsSection {
+    #[default]
+    Notifications,
+    Appearance,
+}
+
+/// The Preferences dialog: its section, and the keywords being typed
+/// (saved once the field lets go of the keyboard).
+#[derive(Clone, Debug, Default)]
+pub struct Preferences {
+    pub section: PrefsSection,
+    pub keywords: Option<String>,
 }
 
 /// The New message view: who it goes to and the recipient search; the

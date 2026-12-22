@@ -286,7 +286,7 @@ fn empty(ui: &mut Ui, rect: Rect, tab: DraftsTab) -> bool {
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let (picture, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
-            widgets::paint_icon(ui, icon, picture.center(), 60.0, theme::SIDEBAR_SELECTED);
+            widgets::paint_icon(ui, icon, picture.center(), 60.0, theme::chrome().selected);
             ui.add_space(24.0);
             ui.label(RichText::new(title).font(theme::black(18.0)).color(theme::TEXT_STRONG));
             ui.add_space(10.0);

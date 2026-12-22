@@ -25,7 +25,7 @@ pub fn sidebar(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut 
         Align2::LEFT_CENTER,
         "Files",
         theme::black(18.0),
-        theme::SIDEBAR_TEXT_STRONG,
+        theme::chrome().sidebar_text_strong,
     );
     egui::ScrollArea::vertical()
         .id_salt("files-sidebar-scroll")
@@ -77,11 +77,11 @@ fn row(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     let row = rect.shrink2(vec2(8.0, 0.0));
     if selected {
-        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_SELECTED);
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::chrome().selected);
     } else if response.hovered() {
         ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
     }
-    let color = if selected { theme::SIDEBAR_SELECTED_TEXT } else { theme::SIDEBAR_TEXT };
+    let color = if selected { theme::chrome().selected_text } else { theme::chrome().sidebar_text };
     widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, color);
     let label_galley =
         attachments::one_line(ui, label, theme::regular(15.0), color, (row.width() - 40.0).max(10.0));
@@ -95,7 +95,7 @@ fn divider(ui: &mut Ui) {
     ui.painter().hline(
         (rect.left() + 16.0)..=(rect.right() - 12.0),
         rect.center().y,
-        Stroke::new(1.0, theme::SIDEBAR_DIVIDER),
+        Stroke::new(1.0, theme::chrome().divider),
     );
 }
 
@@ -103,24 +103,24 @@ fn divider(ui: &mut Ui) {
 fn group(ui: &mut Ui, icon: Icon, title: &str, files: &[FileInfo], empty: &str, actions: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let heading = rect.shrink2(vec2(8.0, 0.0));
-    widgets::paint_icon(ui, icon, pos2(heading.left() + 16.0, heading.center().y), 16.0, theme::SIDEBAR_TEXT);
+    widgets::paint_icon(ui, icon, pos2(heading.left() + 16.0, heading.center().y), 16.0, theme::chrome().sidebar_text);
     ui.painter().text(
         pos2(heading.left() + 32.0, heading.center().y),
         Align2::LEFT_CENTER,
         title,
         theme::regular(15.0),
-        theme::SIDEBAR_TEXT,
+        theme::chrome().sidebar_text,
     );
     if files.is_empty() {
         let galley = ui.painter().layout(
             empty.to_owned(),
             theme::regular(15.0),
-            theme::SIDEBAR_TEXT,
+            theme::chrome().sidebar_text,
             (ui.available_width() - 48.0).max(40.0),
         );
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y + 6.0), Sense::hover());
         ui.painter()
-            .galley(pos2(rect.left() + 32.0, rect.top() + 2.0), galley, theme::SIDEBAR_TEXT);
+            .galley(pos2(rect.left() + 32.0, rect.top() + 2.0), galley, theme::chrome().sidebar_text);
         return;
     }
     for file in files {

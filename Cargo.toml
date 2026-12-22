@@ -61,8 +61,19 @@ opt-level = 2
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-# The slack:// handler during a sign-in (per-user, put back afterwards).
+# The slack:// handler during a sign-in (per-user, put back afterwards), and
+# rlack's name and icon for its notifications.
 winreg = "0.56"
+# Desktop notifications (Windows' toasts) that open their conversation.
+tauri-winrt-notification = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Desktop notifications (Notification Center) that open their conversation.
+mac-notification-sys = "0.6"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Desktop notifications over D-Bus that open their conversation.
+notify-rust = "4"
 
 # ZapFast's egui and winit forks (fastframe's getting-started guide): among
 # their fixes, every emoji cluster is laid out one emoji wide, so emoji newer

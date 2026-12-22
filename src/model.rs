@@ -833,6 +833,10 @@ pub struct Section {
 pub struct Boot {
     pub self_id: String,
     pub notify: NotifyPrefs,
+    /// "Mute all messaging sounds from Slack".
+    pub mute_sounds: bool,
+    /// The `ia_theme` preference: the workspace's colours.
+    pub theme: String,
     pub team: Team,
     pub conversations: Vec<Conversation>,
     pub users: Vec<User>,
@@ -1250,11 +1254,41 @@ struct ChannelNotify {
 }
 
 /// The `all_notifications_prefs` preference: each conversation's
-/// overrides, and what the others follow.
+/// overrides, what the others follow, and how notifications read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NotifyPrefs {
+    /// `everything`, `mentions_dms` or `nothing`, for channels and DMs.
     global_desktop: String,
+    /// The same, for group DMs.
+    global_mpdm_desktop: String,
+    /// Replies in the threads you follow notify you.
+    pub threads_everything: bool,
+    /// Words that notify you as a mention does, comma separated.
+    pub keywords: String,
+    /// Notifications leave the message's words out.
+    pub no_text: bool,
     channels: std::collections::HashMap<String, ChannelNotify>,
+}
+
+/// Where a new message arrived, for whether it notifies you.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Venue {
+    Dm,
+    GroupDm,
+    Channel,
+}
+
+/// A new message from someone else, as notifications weigh it.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival<'a> {
+    pub channel: &'a str,
+    pub venue: Venue,
+    /// It mentions you (or everyone) or holds one of your keywords.
+    pub mentioned: bool,
+    /// A thread reply not also sent to the conversation.
+    pub reply: bool,
+    /// The reply's thread is one you follow.
+    pub followed: bool,
 }
 
 impl NotifyPrefs {
@@ -1270,11 +1304,13 @@ impl NotifyPrefs {
             }
             None => value,
         };
+        let global = &value["global"];
         Self {
-            global_desktop: value["global"]["global_desktop"]
-                .as_str()
-                .unwrap_or("everything")
-                .to_owned(),
+            global_desktop: global["global_desktop"].as_str().unwrap_or("everything").to_owned(),
+            global_mpdm_desktop: global["global_mpdm_desktop"].as_str().unwrap_or("everything").to_owned(),
+            threads_everything: global["threads_everything"].as_bool().unwrap_or(true),
+            keywords: global["global_keywords"].as_str().unwrap_or_default().to_owned(),
+            no_text: global["no_text_in_notifications"].as_bool().unwrap_or(false),
             channels: value["channels"]
                 .as_object()
                 .into_iter()
@@ -1328,6 +1364,72 @@ impl NotifyPrefs {
     /// Mutes `channel` or unmutes it, keeping what it notifies about.
     pub fn set_muted(&mut self, channel: &str, muted: bool) {
         self.channels.entry(channel.to_owned()).or_default().muted = muted;
+    }
+
+    /// What channels and DMs notify about unless they choose:
+    /// `everything`, `mentions_dms` or `nothing`.
+    pub fn global_desktop(&self) -> &str {
+        &self.global_desktop
+    }
+
+    /// Changes a global preference as `users.prefs.setNotifications`
+    /// names it, ahead of Slack's answer.
+    pub fn set_global(&mut self, name: &str, value: &str) {
+        match name {
+            "global_desktop" => value.clone_into(&mut self.global_desktop),
+            "threads_everything" => self.threads_everything = value == "true",
+            "global_keywords" => value.clone_into(&mut self.keywords),
+            "no_text_in_notifications" => self.no_text = value == "true",
+            _ => {}
+        }
+    }
+
+    /// Whether `text` holds one of your keywords, as a word of its own and
+    /// whatever its case.
+    pub fn has_keyword(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        self.keywords
+            .split(',')
+            .map(|keyword| keyword.trim().to_lowercase())
+            .filter(|keyword| !keyword.is_empty())
+            .any(|keyword| {
+                text.match_indices(&keyword).any(|(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + keyword.len()..].chars().next();
+                    !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+                })
+            })
+    }
+
+    /// Whether `arrival` notifies you on the desktop, as Slack decides it:
+    /// a muted conversation never does, nor anything with "Nothing"; a
+    /// mention or keyword always does otherwise; a thread reply only in a
+    /// thread you follow, with "Thread replies" on; DMs with "Direct
+    /// messages, mentions & keywords" too; everything else with
+    /// "All new messages".
+    pub fn notifies(&self, arrival: &Arrival<'_>) -> bool {
+        let channel = self.channels.get(arrival.channel);
+        if channel.is_some_and(|c| c.muted) {
+            return false;
+        }
+        let global = match arrival.venue {
+            Venue::GroupDm => &self.global_mpdm_desktop,
+            Venue::Dm | Venue::Channel => &self.global_desktop,
+        };
+        let level = channel
+            .and_then(|c| c.desktop.as_deref())
+            .filter(|level| *level != "default")
+            .unwrap_or(global);
+        if level == "nothing" {
+            return false;
+        }
+        if arrival.mentioned {
+            return true;
+        }
+        if arrival.reply {
+            return arrival.followed && self.threads_everything;
+        }
+        arrival.venue == Venue::Dm || level == "everything"
     }
 }
 
@@ -1554,7 +1656,7 @@ mod tests {
 mod notify_tests {
     use serde_json::json;
 
-    use super::{Notify, NotifyPrefs};
+    use super::{Arrival, Notify, NotifyPrefs, Venue};
 
     #[test]
     fn boot_pref_string_gives_each_channel_its_choice() {
@@ -1591,6 +1693,48 @@ mod notify_tests {
         assert_eq!(prefs.get("C0OTHER"), Some(Notify::Muted));
         prefs.set("C0OTHER", Notify::Everything);
         assert_eq!(prefs.get("C0OTHER"), Some(Notify::Everything));
+    }
+
+    #[test]
+    fn desktop_notifications_follow_the_settings() {
+        let prefs = |global: &str, threads: bool| {
+            NotifyPrefs::from_json(&json!({
+                "channels": {
+                    "CMUTED": {"desktop": "everything", "muted": true},
+                    "CLOUD": {"desktop": "everything"},
+                    "CQUIET": {"desktop": "mentions_dms"},
+                    "COFF": {"desktop": "nothing"}
+                },
+                "global": {"global_desktop": global, "global_mpdm_desktop": "everything",
+                           "threads_everything": threads, "global_keywords": "deploy, Rust "}
+            }))
+        };
+        let arrival = |channel, venue, mentioned, reply, followed| Arrival { channel, venue, mentioned, reply, followed };
+        let all = prefs("everything", true);
+        assert!(all.notifies(&arrival("CANY", Venue::Channel, false, false, false)));
+        assert!(!all.notifies(&arrival("CMUTED", Venue::Channel, true, false, false)), "muted wins over a mention");
+        assert!(!all.notifies(&arrival("COFF", Venue::Channel, true, false, false)), "a channel set to nothing");
+        assert!(!all.notifies(&arrival("CQUIET", Venue::Channel, false, false, false)));
+        assert!(all.notifies(&arrival("CQUIET", Venue::Channel, true, false, false)));
+        // Replies: only in followed threads, and only with Thread replies on.
+        assert!(!all.notifies(&arrival("CANY", Venue::Channel, false, true, false)));
+        assert!(all.notifies(&arrival("CANY", Venue::Channel, false, true, true)));
+        assert!(!prefs("everything", false).notifies(&arrival("CANY", Venue::Channel, false, true, true)));
+        assert!(prefs("everything", false).notifies(&arrival("CANY", Venue::Channel, true, true, false)));
+        // Direct messages, mentions & keywords.
+        let some = prefs("mentions_dms", true);
+        assert!(!some.notifies(&arrival("CANY", Venue::Channel, false, false, false)));
+        assert!(some.notifies(&arrival("DANY", Venue::Dm, false, false, false)));
+        assert!(some.notifies(&arrival("CLOUD", Venue::Channel, false, false, false)), "a channel's own choice wins");
+        assert!(some.notifies(&arrival("GANY", Venue::GroupDm, false, false, false)), "group DMs follow their own default");
+        // Nothing.
+        let none = prefs("nothing", true);
+        assert!(!none.notifies(&arrival("DANY", Venue::Dm, true, false, false)));
+        assert!(none.notifies(&arrival("CLOUD", Venue::Channel, false, false, false)));
+        // Keywords: whole words, any case.
+        assert!(all.has_keyword("Time to DEPLOY now"));
+        assert!(all.has_keyword("rust."));
+        assert!(!all.has_keyword("redeployment and trust"));
     }
 }
 

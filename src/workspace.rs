@@ -16,6 +16,7 @@ use crate::richtext::{Block, Inline};
 use crate::ui::view::{DirectoryTab, ViewState};
 
 mod drafts;
+mod notify;
 
 /// The draft key (and staged files key) of the New message pane's composer.
 pub const NEW_MESSAGE: &str = "new-message";
@@ -268,6 +269,14 @@ pub struct Workspace {
     pub starred: Vec<String>,
     /// Each conversation's notifications (mutes, mentions only).
     pub notify: NotifyPrefs,
+    /// "Mute all messaging sounds from Slack".
+    pub mute_sounds: bool,
+    /// The `ia_theme` preference, as Slack keeps it.
+    pub theme: String,
+    /// Desktop notifications for the window to show.
+    pub notices: Vec<crate::notifications::Notice>,
+    /// The window shows this workspace (and has the keyboard focus).
+    pub foreground: bool,
     pub emoji_prefs: EmojiPrefs,
     pub dnd: Dnd,
     pub places: Places,
@@ -355,6 +364,10 @@ impl Workspace {
             sections: Vec::new(),
             starred: Vec::new(),
             notify: NotifyPrefs::default(),
+            mute_sounds: false,
+            theme: String::new(),
+            notices: Vec::new(),
+            foreground: false,
             emoji_prefs: EmojiPrefs::default(),
             dnd: Dnd::default(),
             places: Places::default(),
@@ -1089,7 +1102,10 @@ impl Workspace {
     /// The emoji picker's skin tone, kept on Slack.
     pub fn set_skin_tone(&mut self, tone: Option<u8>) {
         self.emoji_prefs.skin_tone = tone;
-        self.backend.send(Command::SetSkinTone(tone));
+        self.backend.send(Command::SetPref {
+            name: "preferred_skin_tone",
+            value: tone.map(|tone| tone.to_string()).unwrap_or_default(),
+        });
     }
 
     /// Stars or unstars a conversation; the sidebar's Starred section
@@ -1610,6 +1626,8 @@ impl Workspace {
                 }
                 self.sections = boot.sections;
                 self.starred = boot.starred;
+                self.mute_sounds = boot.mute_sounds;
+                self.theme = boot.theme;
                 self.followed.loading = true;
                 self.backend.send(Command::LoadThreads);
                 self.backend.send(Command::LoadSaved);
@@ -2163,6 +2181,7 @@ impl Workspace {
                 let broadcast = message.subtype.as_deref() == Some("thread_broadcast");
                 let viewing = self.current.as_deref() == Some(channel.as_str()) && ctx.input(|i| i.focused);
                 let mentions = self.mentions_me(&message);
+                self.consider_notifying(&channel, &message, ctx.input(|i| i.focused));
                 if let Some(conversation) = self.conversation_mut(&channel) {
                     if !reply || broadcast {
                         conversation.latest = message.ts.clone();
@@ -2304,6 +2323,11 @@ impl Workspace {
                 }
             }
             Rtm::NotifyPrefs(prefs) => self.notify = prefs,
+            Rtm::Pref { name, value } => match name.as_str() {
+                "mute_sounds" => self.mute_sounds = value.as_bool() == Some(true) || value == "true",
+                "ia_theme" => self.theme = value.as_str().unwrap_or_default().to_owned(),
+                _ => {}
+            },
             Rtm::Dnd(dnd) => self.dnd = dnd,
             Rtm::Draft(draft) => {
                 self.take_draft(&draft);

@@ -70,13 +70,13 @@ pub fn show(ui: &mut Ui, app: &App, rect: Rect, app_actions: &mut Vec<AppAction>
                 if selected { theme::RAIL_TILE } else { Color32::from_white_alpha(22) },
             );
         }
-        widgets::paint_icon(ui, icon, tile.center(), 20.0, theme::RAIL_TEXT);
+        widgets::paint_icon(ui, icon, tile.center(), 20.0, theme::chrome().rail_text);
         ui.painter().text(
             pos2(center_x, tile.bottom() + 9.0),
             Align2::CENTER_CENTER,
             label,
             theme::bold(11.0),
-            theme::RAIL_TEXT,
+            theme::chrome().rail_text,
         );
         // A count, as Slack's rail shows: DMs, the DMs waiting for you;
         // Activity, the mentions, or the unread entries of the feed last
@@ -97,8 +97,8 @@ pub fn show(ui: &mut Ui, app: &App, rect: Rect, app_actions: &mut Vec<AppAction>
                 ui,
                 tile.right_top() + vec2(4.0, 4.0),
                 count,
-                theme::SIDEBAR_BADGE,
-                theme::SIDEBAR_BADGE_TEXT,
+                theme::chrome().badge,
+                theme::chrome().badge_text,
             );
         }
         if widgets::named(response, label)
@@ -119,7 +119,7 @@ pub fn show(ui: &mut Ui, app: &App, rect: Rect, app_actions: &mut Vec<AppAction>
         18.0,
         if add.hovered() { Color32::from_white_alpha(46) } else { theme::RAIL_TILE },
     );
-    widgets::paint_icon(ui, Icon::Plus, add_tile.center(), 18.0, theme::RAIL_TEXT);
+    widgets::paint_icon(ui, Icon::Plus, add_tile.center(), 18.0, theme::chrome().rail_text);
     if widgets::named(add, "Add a workspace")
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Add a workspace")
@@ -133,7 +133,7 @@ pub fn show(ui: &mut Ui, app: &App, rect: Rect, app_actions: &mut Vec<AppAction>
     {
         let response = ui.interact(me_tile, Id::unique("rail-me"), Sense::click());
         widgets::paint_avatar(ui, me_tile, me.avatar.as_deref(), &me.id, me.label(), 8.0);
-        widgets::presence_dot(ui, me_tile.right_bottom() - vec2(1.0, 1.0), 4.5, true, theme::WINDOW_BOTTOM);
+        widgets::presence_dot(ui, me_tile.right_bottom() - vec2(1.0, 1.0), 4.5, true, theme::chrome().window_bottom);
         let response =
             widgets::named(response, "Your profile").on_hover_cursor(CursorIcon::PointingHand);
         Popup::menu(&response).id(me_menu_id()).width(300.0).show(|ui| me_menu(ui, ws, me, app_actions));
@@ -244,6 +244,11 @@ fn me_menu(ui: &mut Ui, ws: &crate::workspace::Workspace, me: &crate::model::Use
     ui.separator();
     if widgets::menu_item(ui, "Profile", "", theme::TEXT).clicked() {
         act(Action::ShowProfile(ws.self_id.clone()));
+        ui.close();
+    }
+    let shortcut = if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," };
+    if widgets::menu_item(ui, "Preferences", shortcut, theme::TEXT).clicked() {
+        act(Action::ShowPreferences);
         ui.close();
     }
     if widgets::menu_item(ui, "Account settings", "↗", theme::TEXT).clicked() {

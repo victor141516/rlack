@@ -66,6 +66,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K)) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
     }
+    if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
+        actions.push(Action::ShowPreferences);
+    }
     let typing = ui
         .memory(|memory| memory.focused())
         .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
@@ -101,9 +104,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
     ui.painter().rect_filled(
         search,
         CornerRadius::same(6),
-        if focused { theme::POPUP_BG } else { theme::SEARCH_BG },
+        if focused { theme::POPUP_BG } else { theme::chrome().search_bg },
     );
-    widgets::paint_icon(ui, Icon::Search, pos2(search.left() + 16.0, y), 14.0, theme::SEARCH_TEXT);
+    widgets::paint_icon(ui, Icon::Search, pos2(search.left() + 16.0, y), 14.0, theme::chrome().search_text);
     let mut field = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
         pos2(search.left() + 32.0, search.top() + 4.0),
         pos2(search.right() - 8.0, search.bottom() - 2.0),
@@ -133,7 +136,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
             .hint_text(
                 egui::RichText::new(format!("Search {team}"))
                     .font(theme::regular(14.0))
-                    .color(theme::SEARCH_TEXT),
+                    .color(theme::chrome().search_text),
             )
             .font(theme::regular(14.0))
             .text_color(theme::TEXT_STRONG)

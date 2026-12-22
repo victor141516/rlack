@@ -67,6 +67,8 @@ pub struct App {
     /// Sign-in links from later launches started by the browser.
     links: Option<mpsc::Receiver<String>>,
     pub updates: crate::update::Updates,
+    /// Desktop notifications; snapshots show none unless `RLACK_NOTIFY`.
+    notifier: Option<crate::notifications::Notifier>,
 }
 
 impl App {
@@ -91,6 +93,8 @@ impl App {
             // A screenshot run must not take sign-in links from the real app.
             links: (!crate::snapshot::enabled()).then(|| crate::protocol::listen(cc.egui_ctx.clone())).flatten(),
             updates: crate::update::Updates::new(),
+            notifier: (!crate::snapshot::enabled() || std::env::var_os("RLACK_NOTIFY").is_some())
+                .then(|| crate::notifications::Notifier::start(cc.egui_ctx.clone())),
         };
         for creds in auth::load() {
             app.add(creds, &cc.egui_ctx);
@@ -270,6 +274,41 @@ impl App {
         }
     }
 
+    /// Shows the notifications the workspaces asked for, drawing the eye
+    /// to the window too when it is in the background, and opens the
+    /// conversation of one clicked.
+    fn notify(&mut self, ctx: &egui::Context) {
+        let Some(notifier) = &self.notifier else {
+            for ws in &mut self.workspaces {
+                ws.notices.clear();
+            }
+            return;
+        };
+        let mut shown = false;
+        for ws in &mut self.workspaces {
+            for notice in ws.notices.drain(..) {
+                notifier.show(notice);
+                shown = true;
+            }
+        }
+        if shown && !ctx.input(|input| input.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        while let Some(target) = notifier.clicked() {
+            let Some(index) = self.workspaces.iter().position(|ws| ws.team.id == target.team) else { continue };
+            self.active = index;
+            let ws = &mut self.workspaces[index];
+            crate::ui::apply(ws, crate::ui::Action::Open(target.channel.clone()), ctx);
+            if let Some(ts) = target.thread_ts {
+                crate::ui::apply(ws, crate::ui::Action::OpenThread { channel: target.channel, ts }, ctx);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = match self.workspaces.get(self.active) {
             Some(ws) => {
@@ -305,14 +344,20 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for ws in &mut self.workspaces {
+        for (index, ws) in self.workspaces.iter_mut().enumerate() {
+            ws.foreground = index == self.active;
             ws.poll(ctx);
         }
+        self.notify(ctx);
         self.poll_login(ctx);
         self.updates.poll(self.runtime.handle(), ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let theme = self.workspaces.get(self.active).map_or("", |ws| ws.theme.as_str());
+        if theme::use_theme(theme) {
+            ui.ctx().request_repaint();
+        }
         crate::ui::show(self, ui);
         crate::ui::update::show(ui.ctx(), &mut self.updates);
         fastframe_titlebar::window_menu(frame, ui.ctx());

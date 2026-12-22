@@ -7,6 +7,7 @@ mod auth;
 mod backend;
 mod images;
 mod model;
+mod notifications;
 mod protocol;
 mod richtext;
 mod settings;

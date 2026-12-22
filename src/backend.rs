@@ -88,8 +88,12 @@ pub enum Command {
     SetNotify { channel: String, notify: Notify },
     /// Mutes a conversation or unmutes it, keeping what it notifies about.
     SetMuted { channel: String, muted: bool },
-    /// The emoji picker's skin tone (2 to 6; `None` for the default yellow).
-    SetSkinTone(Option<u8>),
+    /// One of Preferences' Notifications choices for every conversation
+    /// (`global_desktop`, `threads_everything`, `global_keywords`…).
+    SetGlobalNotify { name: &'static str, value: String },
+    /// Another of your preferences (`mute_sounds`, `ia_theme`,
+    /// `preferred_skin_tone`).
+    SetPref { name: &'static str, value: String },
     /// Pauses notifications for some minutes, or resumes them (`None`).
     Snooze(Option<u32>),
     /// Sets yourself away (`true`) or back to automatic presence.
@@ -432,6 +436,8 @@ pub enum Rtm {
     Closed(String),
     /// Notification preferences changed (here or in another client).
     NotifyPrefs(NotifyPrefs),
+    /// Another of your preferences changed (here or in another client).
+    Pref { name: String, value: serde_json::Value },
     /// Your Do Not Disturb schedule or snooze changed.
     Dnd(Dnd),
     /// A draft was written or changed, here or in another client.
@@ -899,11 +905,19 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         }
         Command::SetNotify { channel, notify } => {
             let (name, value) = notify.pref();
-            set_notifications(client, events, &channel, name, value).await?;
+            set_notifications(client, events, Some(&channel), name, value).await?;
         }
         Command::SetMuted { channel, muted } => {
             let value = if muted { "true" } else { "false" };
-            set_notifications(client, events, &channel, "muted", value).await?;
+            set_notifications(client, events, Some(&channel), "muted", value).await?;
+        }
+        Command::SetGlobalNotify { name, value } => {
+            set_notifications(client, events, None, name, &value).await?;
+        }
+        Command::SetPref { name, value } => {
+            client
+                .call("users.prefs.set", &[("name", name), ("value", value.as_str())])
+                .await?;
         }
         Command::Snooze(minutes) => {
             match minutes {
@@ -922,12 +936,6 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         Command::SetAway(away) => {
             client
                 .call("users.setPresence", &[("presence", if away { "away" } else { "auto" })])
-                .await?;
-        }
-        Command::SetSkinTone(tone) => {
-            let value = tone.map(|tone| tone.to_string()).unwrap_or_default();
-            client
-                .call("users.prefs.set", &[("name", "preferred_skin_tone"), ("value", value.as_str())])
                 .await?;
         }
         Command::Star { channel, on } => {
@@ -1453,15 +1461,15 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
     Ok(())
 }
 
-/// Sets one of a conversation's notification preferences, and tells the
-/// interface what Slack has then.
-async fn set_notifications(client: &Client, events: &Events, channel: &str, name: &str, value: &str) -> Result<()> {
-    let mut params = vec![
-        ("name", name),
-        ("value", value),
-        ("channel_id", channel),
-        ("global", "false"),
-    ];
+/// Sets one of a conversation's notification preferences, or with no
+/// `channel` one for all of them, and tells the interface what Slack has
+/// then.
+async fn set_notifications(client: &Client, events: &Events, channel: Option<&str>, name: &str, value: &str) -> Result<()> {
+    let mut params = vec![("name", name), ("value", value)];
+    match channel {
+        Some(channel) => params.extend([("channel_id", channel), ("global", "false")]),
+        None => params.extend([("global", "true"), ("sync", "false")]),
+    }
     // Makes mobile notifications match; Slack refuses it for `muted`.
     if name == "desktop" {
         params.push(("sync", "true"));
@@ -1801,6 +1809,8 @@ async fn boot(client: &Client) -> Result<Boot> {
     Ok(Boot {
         self_id,
         notify: NotifyPrefs::from_json(&boot["prefs"]["all_notifications_prefs"]),
+        mute_sounds: boot["prefs"]["mute_sounds"].as_bool().unwrap_or(false),
+        theme: boot["prefs"]["ia_theme"].as_str().unwrap_or_default().to_owned(),
         team,
         conversations,
         users,

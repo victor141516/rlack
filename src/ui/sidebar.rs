@@ -179,7 +179,7 @@ fn static_rows(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut 
     ui.painter().hline(
         (gap.left() + 16.0)..=(gap.right() - 16.0),
         gap.center().y,
-        egui::Stroke::new(1.0, theme::SIDEBAR_DIVIDER),
+        egui::Stroke::new(1.0, theme::chrome().divider),
     );
 }
 
@@ -188,17 +188,17 @@ fn static_row(ui: &mut Ui, icon: Icon, label: &str, selected: bool, unread: u32)
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     let row = rect.shrink2(vec2(8.0, 0.0));
     if selected {
-        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_SELECTED);
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::chrome().selected);
     } else if response.hovered() {
         ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
     }
     let bold = unread > 0 && !selected;
     let color = if selected {
-        theme::SIDEBAR_SELECTED_TEXT
+        theme::chrome().selected_text
     } else if bold {
-        theme::SIDEBAR_TEXT_STRONG
+        theme::chrome().sidebar_text_strong
     } else {
-        theme::SIDEBAR_TEXT
+        theme::chrome().sidebar_text
     };
     widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, color);
     ui.painter().text(
@@ -213,8 +213,8 @@ fn static_row(ui: &mut Ui, icon: Icon, label: &str, selected: bool, unread: u32)
             ui,
             pos2(row.right() - 6.0, row.center().y),
             unread,
-            theme::SIDEBAR_BADGE,
-            theme::SIDEBAR_BADGE_TEXT,
+            theme::chrome().badge,
+            theme::chrome().badge_text,
         );
     }
     widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand)
@@ -225,7 +225,7 @@ fn header(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>, app_actions: &
     let name = if ws.team.name.is_empty() { &ws.creds.team_name } else { &ws.team.name };
     let galley = ui
         .painter()
-        .layout_no_wrap(name.clone(), theme::black(18.0), theme::SIDEBAR_TEXT_STRONG);
+        .layout_no_wrap(name.clone(), theme::black(18.0), theme::chrome().sidebar_text_strong);
     let name_rect = Rect::from_min_size(
         pos2(rect.left() + 16.0, rect.center().y - 14.0),
         vec2(galley.size().x + 30.0, 28.0),
@@ -238,14 +238,14 @@ fn header(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>, app_actions: &
     ui.painter().galley(
         pos2(name_rect.left(), rect.center().y - galley.size().y / 2.0),
         galley,
-        theme::SIDEBAR_TEXT_STRONG,
+        theme::chrome().sidebar_text_strong,
     );
     widgets::paint_icon(
         ui,
         Icon::ChevronDown,
         pos2(name_rect.right() - 10.0, rect.center().y + 1.0),
         14.0,
-        theme::SIDEBAR_TEXT_STRONG,
+        theme::chrome().sidebar_text_strong,
     );
     let response = widgets::named(response, name).on_hover_cursor(CursorIcon::PointingHand);
     Popup::menu(&response).id(team_menu_id()).width(300.0).show(|ui| {
@@ -295,7 +295,7 @@ fn header(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>, app_actions: &
 
     let compose = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(30.0));
     let response = ui.interact(compose, Id::unique("compose"), Sense::click());
-    widgets::paint_icon_button(ui, compose, &response, Icon::Compose, 18.0, theme::SIDEBAR_TEXT_STRONG);
+    widgets::paint_icon_button(ui, compose, &response, Icon::Compose, 18.0, theme::chrome().sidebar_text_strong);
     if widgets::named(response, "New message")
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("New message")
@@ -322,13 +322,13 @@ fn add_row(ui: &mut Ui, label: &str) -> egui::Response {
     if response.hovered() {
         ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
     }
-    widgets::paint_icon(ui, Icon::Plus, pos2(row.left() + ITEM_ICON, row.center().y), 14.0, theme::SIDEBAR_TEXT);
+    widgets::paint_icon(ui, Icon::Plus, pos2(row.left() + ITEM_ICON, row.center().y), 14.0, theme::chrome().sidebar_text);
     ui.painter().text(
         pos2(row.left() + ITEM_LABEL, row.center().y),
         Align2::LEFT_CENTER,
         label,
         theme::regular(15.0),
-        theme::SIDEBAR_TEXT,
+        theme::chrome().sidebar_text,
     );
     widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -523,7 +523,7 @@ fn section_heading(
     {
         let button = Rect::from_center_size(pos2(row.right() - 16.0, row.center().y), Vec2::splat(24.0));
         let response = ui.interact(button, Id::unique(("section-plus", title)), Sense::click());
-        widgets::paint_icon_button(ui, button, &response, Icon::Plus, 15.0, theme::SIDEBAR_TEXT);
+        widgets::paint_icon_button(ui, button, &response, Icon::Plus, 15.0, theme::chrome().sidebar_text);
         plus_response = Some(
             widgets::named(response, label)
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -535,13 +535,13 @@ fn section_heading(
         (true, false) => Icon::ChevronDown,
         (false, _) => icon,
     };
-    widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, theme::SIDEBAR_TEXT);
+    widgets::paint_icon(ui, icon, pos2(row.left() + 16.0, row.center().y), 16.0, theme::chrome().sidebar_text);
     ui.painter().text(
         pos2(row.left() + 32.0, row.center().y),
         Align2::LEFT_CENTER,
         title,
         theme::regular(15.0),
-        theme::SIDEBAR_TEXT,
+        theme::chrome().sidebar_text,
     );
     (widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand), plus_response)
 }
@@ -553,18 +553,18 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
     let muted = ws.notify.muted(&conversation.id);
     let unread = (conversation.has_unreads && !muted) || conversation.mentions > 0;
     if selected {
-        ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_SELECTED);
+        ui.painter().rect_filled(row, CornerRadius::same(6), theme::chrome().selected);
     } else if response.hovered() {
         ui.painter().rect_filled(row, CornerRadius::same(6), theme::SIDEBAR_HOVER);
     }
     let color = if selected {
-        theme::SIDEBAR_SELECTED_TEXT
+        theme::chrome().selected_text
     } else if muted {
-        theme::SIDEBAR_TEXT.gamma_multiply(0.5)
+        theme::chrome().sidebar_text.gamma_multiply(0.5)
     } else if unread {
-        theme::SIDEBAR_TEXT_STRONG
+        theme::chrome().sidebar_text_strong
     } else {
-        theme::SIDEBAR_TEXT
+        theme::chrome().sidebar_text
     };
     let font = if unread && !selected {
         theme::black(15.0)
@@ -572,7 +572,7 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
         theme::regular(15.0)
     };
     let icon_center = pos2(row.left() + ITEM_ICON, row.center().y);
-    let background = if selected { theme::SIDEBAR_SELECTED } else { theme::SIDEBAR_TOP };
+    let background = if selected { theme::chrome().selected } else { theme::chrome().sidebar };
     let mut suffix = None;
     match &conversation.kind {
         ConvKind::Channel { private } => {
@@ -627,7 +627,7 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
             Align2::LEFT_CENTER,
             suffix,
             theme::regular(15.0),
-            theme::SIDEBAR_TEXT.gamma_multiply(0.75),
+            theme::chrome().sidebar_text.gamma_multiply(0.75),
         );
     }
     if conversation.mentions > 0 {
@@ -635,8 +635,8 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
             ui,
             pos2(row.right() - 6.0, row.center().y),
             conversation.mentions,
-            theme::SIDEBAR_BADGE,
-            theme::SIDEBAR_BADGE_TEXT,
+            theme::chrome().badge,
+            theme::chrome().badge_text,
         );
     }
     response.on_hover_cursor(CursorIcon::PointingHand)

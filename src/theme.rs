@@ -1,29 +1,107 @@
-//! Slack's dark Aubergine look: colours measured from the web client,
+//! Slack's dark look: colours measured from the web client, the window
+//! and sidebar in the workspace's Slack theme (Aubergine unless chosen),
 //! Lato (Slack's typeface) at its weights, Lucide icons and the egui style.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Stroke, Vec2};
 
-// --- Colours, sampled from app.slack.com in the dark Aubergine theme.
+mod presets;
+pub use presets::PRESETS;
 
-pub const WINDOW_TOP: Color32 = Color32::from_rgb(0x3d, 0x15, 0x45);
-pub const WINDOW_BOTTOM: Color32 = Color32::from_rgb(0x27, 0x0a, 0x2c);
-pub const SIDEBAR_TOP: Color32 = Color32::from_rgb(0x22, 0x13, 0x27);
-pub const SIDEBAR_TEXT: Color32 = Color32::from_rgb(0xc3, 0xae, 0xcb);
-pub const SIDEBAR_TEXT_STRONG: Color32 = Color32::from_rgb(0xf8, 0xf3, 0xfa);
-pub const SIDEBAR_SELECTED: Color32 = Color32::from_rgb(0x74, 0x3d, 0x82);
-pub const SIDEBAR_SELECTED_TEXT: Color32 = Color32::from_rgb(0xef, 0xe1, 0xf5);
+// --- The theme's colours
+
+/// What a Slack theme colours in the dark look: the window around the
+/// panes, the sidebar, its selected row and badges, and the search box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chrome {
+    pub window_top: Color32,
+    pub window_bottom: Color32,
+    pub sidebar: Color32,
+    pub sidebar_text: Color32,
+    pub sidebar_text_strong: Color32,
+    pub selected: Color32,
+    pub selected_text: Color32,
+    pub badge: Color32,
+    pub badge_text: Color32,
+    /// The hairline between groups of sidebar rows.
+    pub divider: Color32,
+    pub rail_text: Color32,
+    pub search_bg: Color32,
+    pub search_text: Color32,
+    pub container_border: Color32,
+}
+
+/// A theme Slack offers, under its group in Preferences.
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub group: Group,
+    /// The `ia_theme` preference Slack keeps for it.
+    pub value: &'static str,
+    pub chrome: Chrome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    SingleColor,
+    VisionAssistive,
+    FunAndNew,
+    UpdatedClassics,
+}
+
+pub const GROUPS: [Group; 4] = [Group::SingleColor, Group::VisionAssistive, Group::FunAndNew, Group::UpdatedClassics];
+
+impl Group {
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::SingleColor => "Single color",
+            Group::VisionAssistive => "Vision assistive",
+            Group::FunAndNew => "Fun and new",
+            Group::UpdatedClassics => "Updated classics",
+        }
+    }
+}
+
+static CHROME: RwLock<Chrome> = RwLock::new(PRESETS[0].chrome);
+
+/// The colours of the theme on screen.
+pub fn chrome() -> Chrome {
+    *CHROME.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The theme an `ia_theme` preference names: the preset with its colours,
+/// Aubergine (Slack's default) for none or a custom one.
+pub fn preset_of(ia_theme: &str) -> &'static Preset {
+    let colours = |value: &serde_json::Value| {
+        ["primary", "highlight1", "highlight2", "important"].map(|name| {
+            let colour = &value[name];
+            (colour["palette"].as_str().map(str::to_owned), colour["custom"].as_str().map(str::to_lowercase))
+        })
+    };
+    let Ok(wanted) = serde_json::from_str::<serde_json::Value>(ia_theme) else { return &PRESETS[0] };
+    let wanted = colours(&wanted);
+    PRESETS
+        .iter()
+        .find(|preset| {
+            serde_json::from_str::<serde_json::Value>(preset.value).is_ok_and(|value| colours(&value) == wanted)
+        })
+        .unwrap_or(&PRESETS[0])
+}
+
+/// Paints the workspace's theme from now on; whether its colours changed.
+pub fn use_theme(ia_theme: &str) -> bool {
+    let chrome = preset_of(ia_theme).chrome;
+    let mut current = CHROME.write().unwrap_or_else(PoisonError::into_inner);
+    let changed = *current != chrome;
+    *current = chrome;
+    changed
+}
+
+// --- Colours, sampled from app.slack.com in the dark look.
+
 pub const SIDEBAR_HOVER: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
-pub const SIDEBAR_BADGE: Color32 = Color32::from_rgb(0xc8, 0xa3, 0xda);
-pub const SIDEBAR_BADGE_TEXT: Color32 = Color32::from_rgb(0x2b, 0x0d, 0x30);
-/// The hairline between groups of sidebar rows.
-pub const SIDEBAR_DIVIDER: Color32 = Color32::from_rgb(0x3a, 0x2d, 0x3d);
 pub const RAIL_TILE: Color32 = Color32::from_rgba_premultiplied(48, 48, 48, 48);
-pub const RAIL_TEXT: Color32 = Color32::from_rgb(0xe6, 0xdb, 0xe9);
-pub const SEARCH_BG: Color32 = Color32::from_rgb(0x53, 0x39, 0x58);
-pub const SEARCH_TEXT: Color32 = Color32::from_rgb(0xd5, 0xc8, 0xd9);
-pub const CONTAINER_BORDER: Color32 = Color32::from_rgb(0x48, 0x30, 0x50);
 
 pub const MAIN_BG: Color32 = Color32::from_rgb(0x1a, 0x1d, 0x21);
 pub const MESSAGE_HOVER: Color32 = Color32::from_rgb(0x22, 0x25, 0x29);
@@ -264,6 +342,7 @@ fastframe_icons::icons! {
         Eraser => "eraser",
         CleanUp => "brush-cleaning",
         SplitView => "columns-2",
+        Paintbrush => "paintbrush",
     }
 }
 

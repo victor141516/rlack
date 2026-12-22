@@ -17,7 +17,8 @@
 //!   `people` or `groups` (the Directories page on its Channels, People
 //!   or User Groups tab), `create`, `new-message[:query or user id]`,
 //!   `profile[:user id]`
-//!   (the profile panel, yourself by default), `status[:text]` (your
+//!   (the profile panel, yourself by default), `preferences[:appearance]`
+//!   (Preferences, on Notifications or Appearance), `status[:text]` (your
 //!   profile with the Set a status dialog, `text` typed in it),
 //!   `search:query`, `details` or `members` (the
 //!   open conversation's), `files[:query]` (the rail's Files view, searching
@@ -48,6 +49,10 @@
 //!   from the one point to the other, and `;` runs several in turn.
 //! - `RLACK_SAVE_DRAFTS=1` lets the composers' text go to Slack as drafts
 //!   (snapshots keep it to themselves otherwise).
+//! - `RLACK_NOTIFY=1` shows desktop notifications (snapshots show none
+//!   otherwise).
+//! - `RLACK_HOLD=60` keeps the window open that many seconds once ready,
+//!   then takes the picture: time for messages to come in and notify.
 //! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
 //!   running (snapshots don't check otherwise).
 //!
@@ -59,7 +64,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::App;
 use crate::model::ActivityTab;
-use crate::ui::view::{DirectoryTab, DraftsTab, Modal, NewChannel, SidebarMode};
+use crate::ui::view::{DirectoryTab, DraftsTab, Modal, NewChannel, Preferences, PrefsSection, SidebarMode};
 use crate::ui::{self, Action};
 use crate::workspace::{Status, Workspace};
 
@@ -93,6 +98,8 @@ pub struct Snapshot {
     pressed_at: f64,
     /// `RLACK_SAVE_DRAFTS`: the composers' text goes to Slack.
     pub save_drafts: bool,
+    /// How long the window stays ready before the picture, in seconds.
+    hold: f64,
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
@@ -130,6 +137,7 @@ impl Snapshot {
             press: Vec::new(),
             pressed_at: 0.0,
             save_drafts: std::env::var_os("RLACK_SAVE_DRAFTS").is_some(),
+            hold: std::env::var("RLACK_HOLD").ok().and_then(|secs| secs.parse().ok()).unwrap_or(1.5),
             settled_since: None,
             requested: false,
             done: Arc::default(),
@@ -340,7 +348,11 @@ impl Snapshot {
             return;
         }
         let since = *self.settled_since.get_or_insert(now);
-        if self.requested || now - since < 1.5 {
+        if self.requested {
+            return;
+        }
+        if now - since < self.hold {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.hold - (now - since)));
             return;
         }
         self.requested = true;
@@ -461,6 +473,10 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
         "people" => ui::apply(ws, Action::Directory(DirectoryTab::People), ctx),
         "groups" => ui::apply(ws, Action::Directory(DirectoryTab::Groups), ctx),
         "create" => ws.view.modal = Some(Modal::CreateChannel(NewChannel::default())),
+        "preferences" => {
+            let section = if argument == "appearance" { PrefsSection::Appearance } else { PrefsSection::Notifications };
+            ws.view.modal = Some(Modal::Preferences(Preferences { section, keywords: None }));
+        }
         "new-message" => {
             ui::apply(ws, Action::NewMessage, ctx);
             if ws.users.contains_key(argument) {

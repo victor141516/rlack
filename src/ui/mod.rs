@@ -16,6 +16,7 @@ pub mod login;
 pub mod message;
 pub mod new_message;
 pub mod picker;
+pub mod preferences;
 pub mod profile;
 pub mod rail;
 pub mod saved;
@@ -106,6 +107,14 @@ pub enum Action {
     OpenActivity(String),
     ChannelDetails { channel: String, members: bool },
     SetNotify { channel: String, notify: crate::model::Notify },
+    /// Opens Preferences.
+    ShowPreferences,
+    /// One of Preferences' Notifications choices for every conversation.
+    SetGlobalNotify { name: &'static str, value: String },
+    /// "Mute all messaging sounds from Slack".
+    SetMuteSounds(bool),
+    /// The workspace's theme, by its preset's id.
+    SetTheme(&'static str),
     /// Mutes a conversation (`true`) or unmutes it.
     Mute { channel: String, on: bool },
     Files(attachments::FileAction),
@@ -141,7 +150,7 @@ pub enum Action {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let full = ui.max_rect();
-    theme::gradient(ui.painter(), full, theme::WINDOW_TOP, theme::WINDOW_BOTTOM);
+    theme::gradient(ui.painter(), full, theme::chrome().window_top, theme::chrome().window_bottom);
     let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_BAR));
     // The top bar moves the window, as its title bar; before its own
     // controls, which keep their clicks.
@@ -187,7 +196,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.painter().rect_stroke(
         container,
         CornerRadius::same(8),
-        Stroke::new(1.0, theme::CONTAINER_BORDER),
+        Stroke::new(1.0, theme::chrome().container_border),
         StrokeKind::Inside,
     );
 
@@ -213,7 +222,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 fn window_controls(ui: &mut Ui) {
     let style = fastframe_titlebar::Style {
         icon: theme::TEXT,
-        button: theme::SEARCH_BG,
+        button: theme::chrome().search_bg,
         header_height: TOP_BAR,
     };
     fastframe_titlebar::controls(ui, &style, &fastframe_titlebar::Labels::default());
@@ -255,6 +264,7 @@ fn overlays(
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
+        preferences::show(ui.ctx(), ws, view, actions);
         saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
@@ -336,7 +346,7 @@ fn workspace(
         .resizable(true)
         .default_size(300.0)
         .size_range(220.0..=520.0)
-        .frame(Frame::NONE.fill(theme::SIDEBAR_TOP).corner_radius(CornerRadius {
+        .frame(Frame::NONE.fill(theme::chrome().sidebar).corner_radius(CornerRadius {
             nw: 8,
             sw: 8,
             ne: 0,
@@ -559,6 +569,12 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
             ws.emoji_prefs.used(base);
         }
         Action::SetSkinTone(tone) => ws.set_skin_tone(tone),
+        Action::ShowPreferences => {
+            ws.view.modal = Some(view::Modal::Preferences(view::Preferences::default()));
+        }
+        Action::SetGlobalNotify { name, value } => ws.set_global_notify(name, value),
+        Action::SetMuteSounds(mute) => ws.set_mute_sounds(mute),
+        Action::SetTheme(id) => ws.set_theme(id),
         Action::SetChannelInfo { channel, field, value } => {
             ws.backend.send(crate::backend::Command::SetChannelInfo { channel, field, value });
         }

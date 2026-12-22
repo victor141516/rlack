@@ -44,7 +44,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.add_space(18.0);
             Frame::new()
                 .fill(theme::MAIN_BG)
-                .stroke(Stroke::new(1.0, theme::CONTAINER_BORDER))
+                .stroke(Stroke::new(1.0, theme::chrome().container_border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(24))
                 .show(ui, |ui| {
@@ -193,7 +193,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.label(
                     egui::RichText::new("Your session stays on this computer, in rlack's config folder.")
                         .font(theme::regular(12.0))
-                        .color(theme::SIDEBAR_TEXT),
+                        .color(theme::chrome().sidebar_text),
                 );
             });
         });
