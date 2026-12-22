@@ -119,6 +119,47 @@ impl Agents {
         self.token.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// What to paste to an agent, whichever it is, for it to set itself up.
+    pub fn setup(&self) -> String {
+        let (address, token) = (self.address(), self.token());
+        format!(
+            "\
+I want you to install an MCP server in yourself, so that you can use my Slack through rlack, the Slack client open on \
+this computer. Set it up in the MCP configuration of the agent or program you are running in, the way its \
+documentation says.
+
+- Name: rlack
+- Transport: Streamable HTTP (a remote or \"http\" server in most configurations; not stdio, not SSE)
+- URL: {address}
+- HTTP header on every request: Authorization: Bearer {token}
+
+Many programs take it as JSON like this; the names of the keys and the file change from one to another, so check yours:
+
+{{
+  \"mcpServers\": {{
+    \"rlack\": {{
+      \"type\": \"http\",
+      \"url\": \"{address}\",
+      \"headers\": {{ \"Authorization\": \"Bearer {token}\" }}
+    }}
+  }}
+}}
+
+Notes:
+- There is nothing to download or start: the server is rlack itself. It only answers on this computer, while rlack is \
+open and Preferences > AI agents is on.
+- It takes the token above and no other sign-in: skip OAuth if you are offered it.
+- The token lets anyone act as me in Slack. Put it in my user configuration, not in a project's files or anything \
+that gets committed or shared, and don't repeat it in your answers.
+- Keep the MCP servers I already have.
+- If you can only run stdio servers, use a bridge from stdio to Streamable HTTP, such as mcp-remote.
+
+When you are done, check that it works by listing its tools or calling list_workspaces, which only reads. If you must \
+be restarted first, tell me. Don't send, edit or delete anything in Slack to test it.
+"
+        )
+    }
+
     /// Turns the server on or off, now and for the next launches.
     pub fn set_enabled(&mut self, on: bool) {
         self.running = None;

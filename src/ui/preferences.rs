@@ -234,7 +234,7 @@ fn ai_agents(ui: &mut Ui, agents: &Agents, actions: &mut Vec<AppAction>) {
     widgets.hovered.bg_stroke = widgets.inactive.bg_stroke;
     widgets.hovered.bg_fill = widgets.inactive.bg_fill;
     heading(ui, "AI agents");
-    note(ui, "Lets an AI agent on this computer, like Claude Code, read and write in your open workspaces through MCP while rlack runs. It acts as you.");
+    note(ui, "Lets an AI agent on this computer (Claude Code, Codex, OpenCode or any other that speaks MCP) read and write in your open workspaces while rlack runs. It acts as you.");
     ui.add_space(10.0);
     if let Some(on) = toggle(ui, agents.enabled(), "Let AI agents use rlack") {
         actions.push(AppAction::Agents(on));
@@ -262,19 +262,19 @@ fn ai_agents(ui: &mut Ui, agents: &Agents, actions: &mut Vec<AppAction>) {
     }
     divider(ui);
     heading(ui, "Connect one");
-    let (address, token) = (agents.address(), agents.token());
-    let command = format!("claude mcp add --transport http rlack {address} --header \"Authorization: Bearer {token}\"");
-    note(ui, &format!("Address: {address}, with the header \"Authorization: Bearer\" and your token. Whoever has the token can act as you."));
+    note(ui, "Copy the instructions and paste them to your agent: they tell it how to set itself up. They include your token, and whoever has it can act as you.");
+    ui.add_space(4.0);
+    note(ui, &format!("To set it up yourself: {}, over Streamable HTTP, with the header \"Authorization: Bearer\" and the token.", agents.address()));
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        for (label, text) in [
-            ("Copy Claude Code command", &command),
-            ("Copy address", &address),
-            ("Copy token", &token),
-        ] {
-            if widgets::outline_button(ui, label).clicked() {
-                ui.ctx().copy_text(text.clone());
-            }
+        if widgets::outline_button(ui, "Copy instructions for your agent").clicked() {
+            ui.ctx().copy_text(agents.setup());
+        }
+        if widgets::outline_button(ui, "Copy address").clicked() {
+            ui.ctx().copy_text(agents.address());
+        }
+        if widgets::outline_button(ui, "Copy token").clicked() {
+            ui.ctx().copy_text(agents.token());
         }
         if widgets::outline_button(ui, "New token")
             .on_hover_text("Agents using the old one are refused until you give them the new one")

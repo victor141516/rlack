@@ -72,7 +72,7 @@ Sessions are saved in your config folder:
 
 ## AI Agents
 
-While rlack runs, an AI agent on the same computer can use your open workspaces through [MCP](https://modelcontextprotocol.io). Turn it on in Preferences > AI agents, then copy the command for Claude Code, or give any MCP client that speaks Streamable HTTP the address (`http://127.0.0.1:47525/mcp`) and the token as an `Authorization: Bearer` header.
+While rlack runs, an AI agent on the same computer can use your open workspaces through [MCP](https://modelcontextprotocol.io). Turn it on in Preferences > AI agents, then "Copy instructions for your agent" and paste them to yours (Claude Code, Codex, OpenCode or any other): they tell it how to set itself up. To do it yourself, the server speaks Streamable HTTP at `http://127.0.0.1:47525/mcp` and takes the token as an `Authorization: Bearer` header.
 
 Its tools come in three kinds, which each one states:
 
