@@ -93,6 +93,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
                     // Room for the field's own margins keeps it on the line.
                     .desired_width((ui.available_size_before_wrap().x - 12.0).max(120.0)),
             );
+            super::textmenu::field(&field);
             if field.changed() {
                 form.suggestion = 0;
                 actions.push(Action::SearchPeople(query_text(&form.query).to_owned()));

@@ -64,6 +64,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     .desired_width(f32::INFINITY)
                                     .margin(vec2(12.0, 10.0)),
                             );
+                            super::textmenu::field(&response);
                             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 step = Step::Browser;
                             }
@@ -133,6 +134,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                         .desired_width(ui.available_width() - 90.0)
                                         .margin(vec2(8.0, 6.0)),
                                 );
+                                super::textmenu::field(&field);
                                 let ready = crate::protocol::is_login_link(&login.link);
                                 let submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 if (widgets::primary_button(ui, "Sign in", theme::SEND, ready && !busy).clicked() || submit)
@@ -209,7 +211,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, password: bool) {
     ui.label(egui::RichText::new(label).font(theme::bold(14.0)).color(theme::TEXT));
-    ui.add(
+    let response = ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .password(password)
@@ -217,4 +219,5 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, password: boo
             .desired_width(f32::INFINITY)
             .margin(vec2(8.0, 6.0)),
     );
+    super::textmenu::field(&response);
 }

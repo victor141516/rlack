@@ -153,6 +153,7 @@ fn destination(ui: &mut Ui, ws: &Workspace, form: &mut ForwardForm) {
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(12, 9)),
     );
+    super::textmenu::field(&field);
     if field.changed() {
         form.suggestion = 0;
     }
@@ -196,7 +197,7 @@ fn destination(ui: &mut Ui, ws: &Workspace, form: &mut ForwardForm) {
 
 /// The "Add a message, if you'd like." field.
 fn note(ui: &mut Ui, form: &mut ForwardForm) {
-    ui.add(
+    let response = ui.add(
         egui::TextEdit::multiline(&mut form.text)
             .id(Id::unique("forward-note"))
             .hint_text(
@@ -210,6 +211,7 @@ fn note(ui: &mut Ui, form: &mut ForwardForm) {
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(12, 9)),
     );
+    super::textmenu::field(&response);
 }
 
 /// With an empty search: you, then your channels and the people you have

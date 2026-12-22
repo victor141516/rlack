@@ -193,6 +193,29 @@ fn alias(name: &str) -> String {
     }
 }
 
+/// The standard emoji `text` starts with, as Slack names it (with
+/// `::skin-tone-N` for a toned one), and its length in bytes: the longest
+/// sequence the emoji list knows, so a family or a flag is one emoji.
+fn leading_emoji(text: &str) -> Option<(String, &'static emojis::Emoji, usize)> {
+    let ends: Vec<usize> = text.char_indices().take(12).map(|(at, c)| at + c.len_utf8()).collect();
+    let (emoji, len) = ends.iter().rev().find_map(|&end| emojis::get(&text[..end]).map(|emoji| (emoji, end)))?;
+    let base = emoji.with_skin_tone(emojis::SkinTone::Default).unwrap_or(emoji);
+    let name = base.shortcode()?;
+    let tone = match emoji.skin_tone() {
+        Some(emojis::SkinTone::Light) => Some(2),
+        Some(emojis::SkinTone::MediumLight) => Some(3),
+        Some(emojis::SkinTone::Medium) => Some(4),
+        Some(emojis::SkinTone::MediumDark) => Some(5),
+        Some(emojis::SkinTone::Dark) => Some(6),
+        _ => None,
+    };
+    let name = match tone {
+        Some(tone) => format!("{name}::skin-tone-{tone}"),
+        None => name.to_owned(),
+    };
+    Some((name, emoji, len))
+}
+
 pub fn skin_tone_of(tone: u8) -> Option<emojis::SkinTone> {
     Some(match tone {
         2 => emojis::SkinTone::Light,
@@ -765,6 +788,21 @@ fn parse_styled(
             }
         }
 
+        // An emoji typed as itself (picked from the suggestions or the
+        // system's picker) goes out as Slack's composer sends one.
+        if mode == Mode::Composer
+            && !c.is_ascii()
+            && let Some((name, emoji, len)) = leading_emoji(rest)
+        {
+            flush(&mut buffer, out);
+            out.push(Inline::Emoji {
+                name,
+                unicode: Some(emoji.as_str().to_owned()),
+            });
+            i += len;
+            continue;
+        }
+
         if mode == Mode::Composer && is_boundary(prev) {
             if (rest.starts_with("https://") || rest.starts_with("http://"))
                 && let Some(len) = link_length(rest)
@@ -1311,7 +1349,8 @@ fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut S
                 pending.clear();
                 match other {
                     Inline::Broadcast(range) => out.push_str(&format!("@{range}")),
-                    Inline::Emoji { name, .. } => out.push_str(&format!(":{name}:")),
+                    Inline::Emoji { unicode: Some(unicode), .. } => out.push_str(unicode),
+                    Inline::Emoji { name, unicode: None } => out.push_str(&format!(":{name}:")),
                     reference => out.push_str(&name(reference)),
                 }
                 continue;
@@ -1491,6 +1530,26 @@ mod tests {
     }
 
     #[test]
+    fn emoji_typed_as_themselves_go_out_as_emoji_and_read_back() {
+        let text = "hola 👋🏽 y 👨‍👩‍👧 ok";
+        let blocks = to_blocks(text, &[], &no_custom);
+        let section = &blocks[0]["elements"][0]["elements"];
+        assert_eq!(section[0]["text"], "hola ");
+        assert_eq!(section[1]["type"], "emoji");
+        assert_eq!(section[1]["name"], "wave::skin-tone-4");
+        assert_eq!(section[1]["unicode"], "1f44b-1f3fd");
+        assert_eq!(section[2]["text"], " y ");
+        // A family is one emoji, not three people.
+        assert_eq!(section[3]["type"], "emoji");
+        assert_eq!(section[4]["text"], " ok");
+        // Accented letters are no emoji.
+        let plain = to_blocks("canción ñ", &[], &no_custom);
+        assert_eq!(plain[0]["elements"][0]["elements"][0]["text"], "canción ñ");
+        let read = from_blocks(blocks.as_array().unwrap());
+        assert_eq!(composer_text(&read, &|_| String::new()), text);
+    }
+
+    #[test]
     fn composer_turns_picked_names_into_mentions() {
         // A person and a channel can share a name; the sigil decides.
         let mentions = [
@@ -1607,7 +1666,7 @@ mod tests {
 
     #[test]
     fn styles_round_trip_through_editing() {
-        let text = "*bold _both_* and ~strike~ `code` [docs](https://a.b/c) :wave:\n\
+        let text = "*bold _both_* and ~strike~ `code` [docs](https://a.b/c) 👋\n\
                     > quote _one_\n> two\n\
                     1. one\n    - sub *b*\n2. two\n\
                     ```\nfn main() {}\n```\n\

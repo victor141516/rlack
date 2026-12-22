@@ -1113,6 +1113,7 @@ fn editor(ui: &mut Ui, view: &mut ViewState, channel: &str, ts: &str, actions: &
                 .desired_width(f32::INFINITY)
                 .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
                 .show(ui);
+            super::textmenu::field(&output.response);
             if !output.response.has_focus() && !output.response.lost_focus() && !format::linking(ui.ctx(), id) {
                 output.response.request_focus();
             }

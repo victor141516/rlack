@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
 
 use crate::backend::{ConnState, Event, Events, Rtm};
-use crate::model::{Conversation, Dnd, Message, NotifyPrefs, User};
+use crate::model::{Conversation, Dnd, Message, NotifyPrefs, ServerDraft, User};
 use crate::slack::api::{self, Client};
 
 /// The query the web client opens the socket with.
@@ -209,6 +209,8 @@ fn parse(value: &Value) -> Option<Rtm> {
             Rtm::NotifyPrefs(NotifyPrefs::from_json(&value["value"]))
         }
         "dnd_updated" => Rtm::Dnd(Dnd::from_json(&value["dnd_status"])),
+        "draft_create" | "draft_update" => Rtm::Draft(ServerDraft::from_json(&value["draft"])?),
+        "draft_delete" | "draft_send" => Rtm::DraftGone(text(&value["draft_id"])),
         _ => return None,
     })
 }

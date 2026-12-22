@@ -160,11 +160,11 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Google's emoji, as the Slack tab draws them, painted over every egui
-/// text by fastframe-emoji.
+/// The platform's own emoji (Apple's, Segoe UI Emoji, the desktop's emoji
+/// font), with Google's bundled for what they lack, painted over every
+/// egui text by fastframe-emoji.
 pub fn install_emoji(ctx: &egui::Context) {
     fastframe_emoji::EmojiSetup::default()
-        .system(false)
         .bundled(NOTO_EMOJI)
         .install();
     std::thread::spawn(fastframe_emoji::warm_up);

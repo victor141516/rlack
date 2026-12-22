@@ -1,5 +1,5 @@
-//! The bar across the window's top: the history arrows (Alt+Left and
-//! Alt+Right too) and recent places, the search box, which searches
+//! The bar across the window's top: the history arrows (⌘[ and ⌘] on a
+//! Mac, Alt+Left and Alt+Right elsewhere) and recent places, the search box, which searches
 //! messages or jumps to any conversation or person (Ctrl+K) and lists the
 //! recent places while empty, and help.
 
@@ -43,16 +43,38 @@ pub fn prefill(ctx: &egui::Context, view: &mut ViewState, query: String) {
     view.search_index = 0;
 }
 
+/// Back and forward through the history as Slack binds them: ⌘[ and ⌘]
+/// on a Mac (⌘← and ⌘→ too, away from text, where they move to the line's
+/// ends), leaving ⌥← and ⌥→ to move by words; Alt+← and Alt+→ elsewhere,
+/// where Ctrl moves by words.
+fn history_keys(input: &mut egui::InputState, typing: bool) -> (bool, bool) {
+    if cfg!(target_os = "macos") {
+        let mut step = |bracket: Key, arrow: Key| {
+            input.consume_key(Modifiers::COMMAND, bracket) || (!typing && input.consume_key(Modifiers::COMMAND, arrow))
+        };
+        (step(Key::OpenBracket, Key::ArrowLeft), step(Key::CloseBracket, Key::ArrowRight))
+    } else {
+        (
+            input.consume_key(Modifiers::ALT, Key::ArrowLeft),
+            input.consume_key(Modifiers::ALT, Key::ArrowRight),
+        )
+    }
+}
+
 pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actions: &mut Vec<Action>) {
     let search_id = search_id();
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K)) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
     }
+    let typing = ui
+        .memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
     let step = ui.input_mut(|input| {
-        if input.consume_key(Modifiers::ALT, Key::ArrowLeft) {
+        let (back, forward) = history_keys(input, typing);
+        if back {
             actions.push(Action::HistoryBack);
         }
-        if input.consume_key(Modifiers::ALT, Key::ArrowRight) {
+        if forward {
             actions.push(Action::HistoryForward);
         }
         // Alt+↑ and Alt+↓ open the sidebar's row above or below.
@@ -117,6 +139,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
             .text_color(theme::TEXT_STRONG)
             .desired_width(f32::INFINITY),
     );
+    super::textmenu::field(&response);
     if response.changed() {
         view.search_index = 0;
     }

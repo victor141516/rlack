@@ -143,16 +143,15 @@ fn drafts(ws: &Workspace, view: &ViewState) -> Vec<Item> {
         .collect();
     saved.sort_by(|a, b| b.message.time().total_cmp(&a.message.time()));
     items.extend(saved.into_iter().map(|draft| {
-        let text = editable_text(ws, &draft.message);
         Item {
             id: draft.id.clone(),
             place: place(ws, &draft.channel, draft.thread_ts.is_some()),
-            preview: one_line(&text),
+            preview: one_line(&editable_text(ws, &draft.message)),
             when: widgets::when_label(draft.message.time()),
             open: Action::OpenDraft {
                 channel: draft.channel.clone(),
                 thread_ts: draft.thread_ts.clone(),
-                saved: Some((draft.id.clone(), text)),
+                saved: Some(draft.id.clone()),
             },
             delete: Some(Delete::Saved(draft.id.clone())),
         }

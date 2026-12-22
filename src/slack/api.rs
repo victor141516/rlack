@@ -194,6 +194,7 @@ fn reason(method: &str) -> &'static str {
         "emoji.list" => "initial-data",
         "users.channelSections.list" => "fetchChannelSections",
         "activity.feed" => "fetchActivityFeed",
+        "drafts.create" | "drafts.update" | "drafts.delete" => "MessageInput:updateDraft",
         _ => "api",
     }
 }

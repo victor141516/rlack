@@ -624,6 +624,7 @@ fn create(ctx: &egui::Context, ws: &Workspace, form: &mut NewChannel, actions: &
                         bottom: 9,
                     }),
             );
+            super::textmenu::field(&field);
             if ui.memory(|memory| memory.focused().is_none()) {
                 field.request_focus();
             }
@@ -661,7 +662,7 @@ fn create(ctx: &egui::Context, ws: &Workspace, form: &mut NewChannel, actions: &
             ui.add_space(16.0);
 
             widgets::field_label(ui, "Description (optional)");
-            ui.add(
+            let description = ui.add(
                 egui::TextEdit::multiline(&mut form.description)
                     .hint_text(egui::RichText::new("What is this channel about?").color(theme::PLACEHOLDER))
                     .font(theme::regular(15.0))
@@ -670,6 +671,7 @@ fn create(ctx: &egui::Context, ws: &Workspace, form: &mut NewChannel, actions: &
                     .desired_width(f32::INFINITY)
                     .margin(vec2(10.0, 9.0)),
             );
+            super::textmenu::field(&description);
             ui.add_space(16.0);
 
             ui.horizontal(|ui| {

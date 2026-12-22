@@ -22,14 +22,16 @@ blink.
 
 - ⚡ Native. egui/eframe (glow), tokio and [fastframe](https://github.com/crmne/fastframe); no Electron, no webview.
 - 🎨 Familiar. Slack's dark Aubergine theme and layout: rail, sidebar sections, unread badges, presence, day dividers, the "New" line.
-- ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, colour and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
+- ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, your system's own emoji and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
+- 📝 Drafts. What you type is kept on Slack as a draft, as the official apps keep it, and drafts from your other devices come back into their message boxes.
+- 🖱️ Right-click text for Cut, Copy, Paste and Select all, or Copy on a message's selected text.
 - 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own.
 - 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
-- ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, Alt+← and Alt+→ go back and forward.
+- ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, or a DM's person (local time, email, full profile) with muting.
 - 🏢 Several workspaces at once.
 - 🔔 Updates. rlack checks GitHub for a newer release and offers its download, to open, copy, put off or skip.

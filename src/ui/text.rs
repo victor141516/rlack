@@ -239,6 +239,7 @@ fn paragraph_with(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base, s
     }
     let galley = ui.painter().layout_job(rich.job);
     let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    super::textmenu::label(&response);
     let origin = response.rect.min;
     paint_customs(ui, &galley, origin, &rich.customs);
     paint_code_boxes(ui, &galley, origin, &rich.codes);
@@ -516,7 +517,8 @@ fn code_block(ui: &mut Ui, code: &str) {
             );
             job.wrap.max_width = ui.available_width();
             let galley = ui.painter().layout_job(job);
-            ui.add(egui::Label::new(galley).selectable(true));
+            let response = ui.add(egui::Label::new(galley).selectable(true));
+            super::textmenu::label(&response);
         });
 }
 

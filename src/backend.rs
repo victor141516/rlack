@@ -100,6 +100,15 @@ pub enum Command {
     MarkThread { channel: String, thread_ts: String, ts: String },
     /// The drafts and scheduled messages saved on Slack.
     LoadDrafts,
+    /// Keeps a composer's text on Slack as a draft: a new one, or the
+    /// draft `id` changed. `key` is the composer's.
+    SaveDraft {
+        key: String,
+        id: Option<String>,
+        channel: String,
+        thread_ts: Option<String>,
+        blocks: serde_json::Value,
+    },
     DeleteDraft(String),
     /// The recent messages of `user` (yourself), for the Sent tab.
     LoadSent { user: String },
@@ -358,6 +367,9 @@ pub enum Event {
     /// The followed threads, and how many of their replies are unread.
     Threads { threads: Vec<FollowedThread>, unread: u32 },
     Drafts(Vec<ServerDraft>),
+    /// A composer's draft as Slack keeps it now, or the save that failed.
+    DraftSaved { key: String, draft: ServerDraft },
+    DraftNotSaved { key: String, error: String },
     SentMessages(Vec<SearchHit>),
     ListingFailed { listing: Listing, error: String },
     /// Your whole Saved list, as Slack has it now.
@@ -422,6 +434,10 @@ pub enum Rtm {
     NotifyPrefs(NotifyPrefs),
     /// Your Do Not Disturb schedule or snooze changed.
     Dnd(Dnd),
+    /// A draft was written or changed, here or in another client.
+    Draft(ServerDraft),
+    /// A draft was deleted or sent.
+    DraftGone(String),
 }
 
 /// Sends events to the interface and wakes it.
@@ -1254,6 +1270,54 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                     .filter_map(ServerDraft::from_json)
                     .collect(),
             ));
+        }
+        Command::SaveDraft {
+            key,
+            id,
+            channel,
+            thread_ts,
+            blocks,
+        } => {
+            let blocks = blocks.to_string();
+            let mut destination = serde_json::json!({ "channel_id": channel });
+            if let Some(thread_ts) = &thread_ts {
+                destination["thread_ts"] = thread_ts.clone().into();
+            }
+            let destinations = serde_json::json!([destination]).to_string();
+            let client_msg_id = uuid::Uuid::new_v4().to_string();
+            // Slack takes a change only when it is newer than the draft's.
+            let changed = chrono::Utc::now().timestamp_millis().to_string();
+            let mut params = vec![
+                ("blocks", blocks.as_str()),
+                ("attachments", "[]"),
+                ("destinations", destinations.as_str()),
+                ("file_ids", "[]"),
+                ("is_from_composer", "false"),
+            ];
+            let method = match &id {
+                Some(id) => {
+                    params.push(("draft_id", id.as_str()));
+                    params.push(("client_last_updated_ts", changed.as_str()));
+                    "drafts.update"
+                }
+                None => {
+                    params.push(("client_msg_id", client_msg_id.as_str()));
+                    "drafts.create"
+                }
+            };
+            match client.call(method, &params).await {
+                Ok(value) => match ServerDraft::from_json(&value["draft"]) {
+                    Some(draft) => events.emit(Event::DraftSaved { key, draft }),
+                    None => events.emit(Event::DraftNotSaved {
+                        key,
+                        error: format!("{method}: no draft in the answer"),
+                    }),
+                },
+                Err(error) => events.emit(Event::DraftNotSaved {
+                    key,
+                    error: format!("{error:#}"),
+                }),
+            }
         }
         Command::DeleteDraft(id) => {
             // Slack takes the change only when it is newer than the draft's.

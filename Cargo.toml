@@ -20,6 +20,8 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 # paints the colour picture over them.
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.38", features = ["image", "svg", "gif", "webp", "datepicker"] }
+# Paste from a text field's right-click menu (eframe's own clipboard crate).
+arboard = "3.7"
 # The date type of egui_extras' date picker ("Jump to a specific date").
 jiff = { version = "1", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

@@ -410,6 +410,7 @@ fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
                     .desired_width(f32::INFINITY)
                     .margin(vec2(10.0, 9.0)),
             );
+            super::textmenu::field(&response);
             ui.add_space(14.0);
             response
         };

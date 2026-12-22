@@ -79,6 +79,7 @@ impl App {
             .expect("tokio runtime");
         let images = RemoteImages::new(runtime.handle().clone());
         theme::install(&cc.egui_ctx, &images);
+        cc.egui_ctx.add_plugin(crate::ui::textmenu::TextMenus::default());
         let mut app = Self {
             workspaces: Vec::new(),
             active: 0,
@@ -318,10 +319,14 @@ impl eframe::App for App {
         fastframe_titlebar::align_traffic_lights(frame, ui.ctx(), crate::ui::TOP_BAR);
         crate::ui::thread_windows(self, &ui.ctx().clone());
         let focused = ui.input(|input| input.focused);
+        let ctx = ui.ctx().clone();
+        let save_drafts = self.snapshot.as_ref().is_none_or(|snapshot| snapshot.save_drafts);
         for (index, ws) in self.workspaces.iter_mut().enumerate() {
             ws.tick(focused && index == self.active);
+            if save_drafts && let Some(wait) = ws.sync_drafts() {
+                ctx.request_repaint_after(wait);
+            }
         }
-        let ctx = ui.ctx().clone();
         self.update_title(&ctx);
         if let Some(mut snapshot) = self.snapshot.take() {
             snapshot.tick(self, &ctx);

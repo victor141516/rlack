@@ -44,7 +44,10 @@
 //! - `RLACK_KEYS=alt+down,alt+up` presses those keys in turn once the
 //!   conversation has loaded, each after the last one's has.
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
-//!   the keys.
+//!   the keys; `right:x,y` with the right button, `drag:x,y:x,y` drags
+//!   from the one point to the other, and `;` runs several in turn.
+//! - `RLACK_SAVE_DRAFTS=1` lets the composers' text go to Slack as drafts
+//!   (snapshots keep it to themselves otherwise).
 //! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
 //!   running (snapshots don't check otherwise).
 //!
@@ -88,6 +91,8 @@ pub struct Snapshot {
     press: Vec<egui::Event>,
     /// When the last input went in.
     pressed_at: f64,
+    /// `RLACK_SAVE_DRAFTS`: the composers' text goes to Slack.
+    pub save_drafts: bool,
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
@@ -124,6 +129,7 @@ impl Snapshot {
             inputs: inputs(),
             press: Vec::new(),
             pressed_at: 0.0,
+            save_drafts: std::env::var_os("RLACK_SAVE_DRAFTS").is_some(),
             settled_since: None,
             requested: false,
             done: Arc::default(),
@@ -381,20 +387,43 @@ fn inputs() -> Vec<Vec<egui::Event>> {
                 .collect()
         })
         .unwrap_or_default();
-    let click = std::env::var("RLACK_CLICK").ok().and_then(|at| {
+    let point = |at: &str| {
         let (x, y) = at.split_once(',')?;
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
-    });
-    if let Some(pos) = click {
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        // Moving there first, a frame ahead, for the target to be hovered.
-        inputs.push(vec![egui::Event::PointerMoved(pos)]);
-        inputs.push(vec![button(true), button(false)]);
+    };
+    let button = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for step in std::env::var("RLACK_CLICK").unwrap_or_default().split(';').filter(|step| !step.trim().is_empty()) {
+        let (kind, at) = step.trim().split_once(':').unwrap_or(("left", step.trim()));
+        match kind {
+            "drag" => {
+                let Some((from, to)) = at.split_once(':').and_then(|(from, to)| Some((point(from)?, point(to)?))) else {
+                    log::warn!("RLACK_CLICK: bad drag {step}");
+                    continue;
+                };
+                let primary = egui::PointerButton::Primary;
+                inputs.push(vec![egui::Event::PointerMoved(from)]);
+                inputs.push(vec![button(from, primary, true)]);
+                inputs.push(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+                inputs.push(vec![egui::Event::PointerMoved(to)]);
+                inputs.push(vec![button(to, primary, false)]);
+            }
+            "left" | "right" => {
+                let Some(pos) = point(at) else {
+                    log::warn!("RLACK_CLICK: bad point {step}");
+                    continue;
+                };
+                let which = if kind == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+                // Moving there first, a frame ahead, for the target to be hovered.
+                inputs.push(vec![egui::Event::PointerMoved(pos)]);
+                inputs.push(vec![button(pos, which, true), button(pos, which, false)]);
+            }
+            _ => log::warn!("RLACK_CLICK: unknown step {step}"),
+        }
     }
     inputs.reverse();
     inputs

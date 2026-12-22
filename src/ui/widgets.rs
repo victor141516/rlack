@@ -339,6 +339,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, id: egui::Id) ->
                 bottom: 9,
             }),
     );
+    super::textmenu::field(&response);
     paint_icon(
         ui,
         Icon::Search,

@@ -384,6 +384,7 @@ fn search_box(ui: &mut Ui, query: &mut String) -> egui::Response {
             .align(Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY),
     );
+    super::textmenu::field(&response);
     if !response.has_focus() && !response.lost_focus() {
         response.request_focus();
     }

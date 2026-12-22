@@ -22,6 +22,7 @@ pub mod saved;
 pub mod search;
 pub mod sidebar;
 pub mod text;
+pub mod textmenu;
 pub mod thread;
 pub mod threads_view;
 pub mod topbar;
@@ -124,8 +125,8 @@ pub enum Action {
     /// Closes the conversation beside the Saved list.
     CloseSplit,
     /// Opens the conversation (and thread) of a draft; a Slack draft
-    /// comes as `(id, text)` to move into that composer.
-    OpenDraft { channel: String, thread_ts: Option<String>, saved: Option<(String, String)> },
+    /// comes as its id, to move into that composer.
+    OpenDraft { channel: String, thread_ts: Option<String>, saved: Option<String> },
     /// Deletes a Slack draft or scheduled message by id.
     DeleteDraft(String),
     /// Adds a message to your Saved list (`true`) or takes it out.
@@ -236,12 +237,8 @@ fn overlays(
             match target {
                 PickerTarget::Reaction { channel, ts } => actions.push(Action::React { channel, ts, name }),
                 PickerTarget::Composer { key } => {
-                    let draft = view.draft(&key);
-                    if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
-                        draft.text.push(' ');
-                    }
-                    draft.text.push_str(&format!(":{name}: "));
-                    view.focus = Some(key);
+                    let emoji = crate::richtext::emoji_by_name(&name, None).unwrap_or_else(|| format!(":{name}:"));
+                    composer::insert(ui.ctx(), view, &key, &emoji);
                 }
                 PickerTarget::Status => {
                     if let Some(form) = &mut view.status {

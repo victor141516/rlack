@@ -670,6 +670,7 @@ fn status_field(ui: &mut Ui, ws: &Workspace, form: &mut StatusForm, picker_open:
                         .char_limit(100)
                         .desired_width(ui.available_width() - if filled { 32.0 } else { 0.0 }),
                 );
+                super::textmenu::field(&field);
                 if !picker_open && ui.memory(|memory| memory.focused().is_none()) {
                     field.request_focus();
                 }

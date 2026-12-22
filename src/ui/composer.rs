@@ -56,12 +56,16 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     attachments::intake(ui, ws, &spec.channel, &spec.key, spec.thread_ts.is_some(), focused, actions);
     let staged = ws.staged.get(&spec.key).map_or(&[][..], Vec::as_slice);
 
+    // The suggestions are for the word just before the caret.
+    let caret = egui::TextEdit::load_state(ui.ctx(), edit_id)
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| range.primary.index.0);
     let suggestions = {
         let draft = view.draft(&spec.key);
         if draft.dismissed.as_ref().is_some_and(|text| *text == draft.text) {
             Vec::new()
         } else {
-            suggest(ws, &spec.channel, &draft.text)
+            suggest(ws, &spec.channel, &draft.text[..byte_at(&draft.text, caret)])
         }
     };
     let mut accept: Option<usize> = None;
@@ -99,6 +103,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     let mut open_picker: Option<egui::Pos2> = None;
     let mut changed = false;
     let mut refocus = false;
+    // Where the word being typed starts on screen, for the suggestions.
+    let mut token_at: Option<egui::Pos2> = None;
     egui::Frame::NONE
         .inner_margin(egui::Margin {
             left: margin as i8,
@@ -155,6 +161,13 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                                         .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                                         .show(ui);
                                     changed = output.response.changed();
+                                    super::textmenu::field(&output.response);
+                                    if let Some(range) = output.cursor_range {
+                                        let end = byte_at(&draft.text, Some(range.primary.index.0));
+                                        let start = draft.text[..token_start(&draft.text[..end])].chars().count();
+                                        let at = output.galley.pos_from_cursor(CCursor::new(start));
+                                        token_at = Some(output.galley_pos + at.min.to_vec2());
+                                    }
                                 });
                         });
                     // Files can't go to the channel from a thread.
@@ -291,8 +304,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     if view.focus.as_deref() == Some(spec.key.as_str()) {
         view.focus = None;
         ui.memory_mut(|memory| memory.request_focus(edit_id));
-        let text = view.draft(&spec.key).text.clone();
-        move_cursor_to_end(ui, edit_id, &text);
+        let end = view.draft(&spec.key).text.chars().count();
+        move_cursor(ui, edit_id, end);
     }
 
     if let Some(pos) = open_picker {
@@ -302,25 +315,28 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     // Suggestions float above the box.
     if !suggestions.is_empty() && focused {
         let selected = view.draft(&spec.key).suggestion.min(suggestions.len() - 1);
-        if let Some(clicked) = suggestion_list(ui, frame_rect, &suggestions, selected) {
+        let at = token_at.unwrap_or(frame_rect.left_top());
+        if let Some(clicked) = suggestion_list(ui, at, frame_rect, &suggestions, selected) {
             accept = Some(clicked);
         }
     }
     if let Some(index) = accept
         && let Some(suggestion) = suggestions.get(index)
     {
+        // The word before the caret becomes the suggestion; what follows
+        // the caret stays.
         let draft = view.draft(&spec.key);
-        let start = token_start(&draft.text);
-        draft.text.truncate(start);
-        draft.text.push_str(&suggestion.insert);
+        let end = byte_at(&draft.text, caret);
+        let start = token_start(&draft.text[..end]);
+        draft.text.replace_range(start..end, &suggestion.insert);
         if let Some(mention) = &suggestion.mention
             && !draft.mentions.contains(mention)
         {
             draft.mentions.push(mention.clone());
         }
         draft.suggestion = 0;
-        let text = draft.text.clone();
-        move_cursor_to_end(ui, edit_id, &text);
+        let after = draft.text[..start + suggestion.insert.len()].chars().count();
+        move_cursor(ui, edit_id, after);
         ui.memory_mut(|memory| memory.request_focus(edit_id));
     }
 
@@ -350,12 +366,41 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     }
 }
 
-fn move_cursor_to_end(ui: &Ui, id: Id, text: &str) {
+/// Puts `text` (an emoji from the picker) at the composer's caret, a space
+/// apart from the words around it, the caret after it and the keyboard
+/// back in the composer.
+pub fn insert(ctx: &egui::Context, view: &mut ViewState, key: &str, text: &str) {
+    let edit_id = Id::unique(("composer", key));
+    let mut state = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+    let draft = view.draft(key);
+    let at = byte_at(&draft.text, state.cursor.char_range().map(|range| range.primary.index.0));
+    let mut piece = String::new();
+    if draft.text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+        piece.push(' ');
+    }
+    piece.push_str(text);
+    piece.push(' ');
+    draft.text.insert_str(at, &piece);
+    let after = draft.text[..at + piece.len()].chars().count();
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(after))));
+    state.store(ctx, edit_id);
+    ctx.memory_mut(|memory| memory.request_focus(edit_id));
+}
+
+/// Puts the caret before the character at `index`.
+fn move_cursor(ui: &Ui, id: Id, index: usize) {
     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-        let end = CCursor::new(text.chars().count());
-        state.cursor.set_char_range(Some(CCursorRange::one(end)));
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
         state.store(ui.ctx(), id);
     }
+}
+
+/// The byte offset of the character at `caret` (a character index) in
+/// `text`; its end without a caret.
+fn byte_at(text: &str, caret: Option<usize>) -> usize {
+    caret
+        .and_then(|caret| text.char_indices().nth(caret).map(|(at, _)| at))
+        .unwrap_or(text.len())
 }
 
 /// Where the word being typed starts.
@@ -471,7 +516,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 matched: found(&label, &query, 1),
                 label,
                 detail: String::new(),
-                insert: format!(":{code}: "),
+                insert: format!("{} ", emoji.as_str()),
                 mention: None,
                 picture: Picture::Emoji(emoji.as_str().to_owned()),
                 active: false,
@@ -489,7 +534,11 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 matched: found(&label, &query, 1),
                 label,
                 detail: String::new(),
-                insert: format!(":{name}: "),
+                // An alias of a standard emoji goes in as that emoji.
+                insert: match target {
+                    CustomEmoji::Url(_) => format!(":{name}: "),
+                    CustomEmoji::Unicode(text) => format!("{text} "),
+                },
                 mention: None,
                 picture: match target {
                     CustomEmoji::Url(url) => Picture::Url(url.clone()),
@@ -502,14 +551,23 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
     out
 }
 
-/// The suggestions above the box, as Slack lists them: the selected row
-/// lighter with an "Enter" key cap, the typed part highlighted, and the
-/// keys to use at the foot.
-fn suggestion_list(ui: &Ui, anchor: Rect, suggestions: &[Suggestion], selected: usize) -> Option<usize> {
+/// The suggestions above the word being typed (`at`, its top left), as
+/// Slack lists them: the selected row lighter with an "Enter" key cap,
+/// the typed part highlighted, and the keys to use at the foot. Near the
+/// right of the window they grow to the left of the word instead.
+fn suggestion_list(ui: &Ui, at: egui::Pos2, composer: Rect, suggestions: &[Suggestion], selected: usize) -> Option<usize> {
+    const WIDTH: f32 = 440.0;
+    let width = WIDTH.min(composer.width());
+    let window = ui.ctx().content_rect();
+    let left = if at.x - 16.0 + width <= window.right() - 8.0 {
+        at.x - 16.0
+    } else {
+        (at.x + 16.0 - width).max(window.left() + 8.0)
+    };
     let mut clicked = None;
     egui::Area::new(Id::unique("composer-suggestions"))
         .order(egui::Order::Foreground)
-        .fixed_pos(anchor.left_top() - vec2(0.0, 4.0))
+        .fixed_pos(pos2(left, at.y - 6.0))
         .pivot(Align2::LEFT_BOTTOM)
         .show(ui.ctx(), |ui| {
             Frame::new()
@@ -518,7 +576,7 @@ fn suggestion_list(ui: &Ui, anchor: Rect, suggestions: &[Suggestion], selected: 
                 .corner_radius(CornerRadius::same(8))
                 .shadow(ui.visuals().popup_shadow)
                 .show(ui, |ui| {
-                    ui.set_width(anchor.width().min(420.0));
+                    ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(6.0);
                     for (index, suggestion) in suggestions.iter().enumerate() {

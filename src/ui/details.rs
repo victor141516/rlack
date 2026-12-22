@@ -304,6 +304,7 @@ fn edit_field(
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 8)),
     );
+    super::textmenu::field(&response);
     if field == ChannelField::Name {
         *text = browse::normalize(text);
     }

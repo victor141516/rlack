@@ -15,6 +15,8 @@ use crate::model::{
 use crate::richtext::{Block, Inline};
 use crate::ui::view::{DirectoryTab, ViewState};
 
+mod drafts;
+
 /// The draft key (and staged files key) of the New message pane's composer.
 pub const NEW_MESSAGE: &str = "new-message";
 
@@ -292,9 +294,8 @@ pub struct Workspace {
     pub creating: Creating,
     pub followed: FollowedThreads,
     pub outbox: Outbox,
-    /// Slack drafts opened in a composer: draft key → draft id, deleted
-    /// from Slack once that composer sends.
-    adopted: HashMap<String, String>,
+    /// The composers' texts kept on Slack as drafts.
+    draft_sync: drafts::DraftSync,
     /// The recipient search's query and the people Slack found for it.
     pub people: (String, Vec<String>),
     members: HashMap<String, Members>,
@@ -377,7 +378,7 @@ impl Workspace {
             creating: Creating::default(),
             followed: FollowedThreads::default(),
             outbox: Outbox::default(),
-            adopted: HashMap::new(),
+            draft_sync: drafts::DraftSync::default(),
             people: (String::new(), Vec::new()),
             members: HashMap::new(),
             wanted_members: RefCell::default(),
@@ -801,10 +802,7 @@ impl Workspace {
             Some(ts) => format!("{channel}/{ts}"),
             None => channel.to_owned(),
         };
-        if let Some(id) = self.adopted.remove(&key) {
-            self.outbox.drafts.retain(|draft| draft.id != id);
-            self.backend.send(Command::DeleteDraft(id));
-        }
+        self.end_draft(&key);
         let Some(files) = self.staged.remove(&key).filter(|files| !files.is_empty()) else {
             self.send(channel, thread_ts, text, broadcast, mentions);
             return;
@@ -1327,21 +1325,15 @@ impl Workspace {
         self.backend.send(Command::LoadSent { user: self.self_id.clone() });
     }
 
-    /// Opens the conversation (and thread) a draft is for; a Slack draft's
-    /// `(id, text)` moves into that composer unless it holds text already.
-    pub fn open_draft(&mut self, channel: &str, thread_ts: Option<&str>, saved: Option<(String, String)>) {
+    /// Opens the conversation (and thread) a draft is for; the Slack draft
+    /// `saved` moves into that composer unless it holds text already.
+    pub fn open_draft(&mut self, channel: &str, thread_ts: Option<&str>, saved: Option<String>) {
         let key = match thread_ts {
             Some(ts) => format!("{channel}/{ts}"),
             None => channel.to_owned(),
         };
-        if let Some((id, text)) = saved
-            && self.outbox.drafts.iter().any(|draft| draft.id == id)
-        {
-            self.adopted.insert(key.clone(), id);
-            let composer = self.view.draft(&key);
-            if composer.text.trim().is_empty() {
-                composer.text = text;
-            }
+        if let Some(id) = saved {
+            self.adopt_draft(&id);
         }
         if let Some(ts) = thread_ts {
             self.open_thread(channel, ts);
@@ -1351,8 +1343,7 @@ impl Workspace {
 
     /// Deletes a Slack draft or scheduled message.
     pub fn delete_draft(&mut self, id: &str) {
-        self.outbox.drafts.retain(|draft| draft.id != id);
-        self.adopted.retain(|_, adopted| adopted != id);
+        self.draft_gone(id);
         self.backend.send(Command::DeleteDraft(id.to_owned()));
     }
 
@@ -1622,6 +1613,7 @@ impl Workspace {
                 self.followed.loading = true;
                 self.backend.send(Command::LoadThreads);
                 self.backend.send(Command::LoadSaved);
+                self.backend.send(Command::LoadDrafts);
                 self.notify = boot.notify;
                 self.status = Status::Ready;
                 // Keep the saved credentials in step with the workspace.
@@ -1918,6 +1910,8 @@ impl Workspace {
                 }
                 if state == ConnState::Connected && self.was_offline {
                     self.was_offline = false;
+                    // Drafts written elsewhere meanwhile.
+                    self.backend.send(Command::LoadDrafts);
                     // Catch up on what arrived while we were away: the
                     // conversation on screen now, the others once opened.
                     for (channel, history) in &mut self.histories {
@@ -1991,9 +1985,12 @@ impl Workspace {
                 }
             }
             Event::Drafts(drafts) => {
+                self.take_drafts(&drafts);
                 self.outbox.drafts = drafts;
                 self.outbox.loading = false;
             }
+            Event::DraftSaved { key, draft } => self.draft_saved(&key, draft),
+            Event::DraftNotSaved { key, error } => self.draft_not_saved(&key, &error),
             Event::SentMessages(hits) => {
                 self.outbox.sent = hits;
                 self.outbox.sent_loading = false;
@@ -2308,6 +2305,11 @@ impl Workspace {
             }
             Rtm::NotifyPrefs(prefs) => self.notify = prefs,
             Rtm::Dnd(dnd) => self.dnd = dnd,
+            Rtm::Draft(draft) => {
+                self.take_draft(&draft);
+                self.keep_listed(draft);
+            }
+            Rtm::DraftGone(id) => self.draft_gone(&id),
         }
     }
 
