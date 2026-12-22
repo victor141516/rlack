@@ -18,7 +18,8 @@
 //!   or User Groups tab), `create`, `new-message[:query or user id]`,
 //!   `profile[:user id]`
 //!   (the profile panel, yourself by default), `preferences[:appearance]`
-//!   (Preferences, on Notifications or Appearance), `status[:text]` (your
+//!   or `preferences:agents` (Preferences, on Notifications, Appearance or
+//!   AI agents), `status[:text]` (your
 //!   profile with the Set a status dialog, `text` typed in it),
 //!   `search:query`, `details` or `members` (the
 //!   open conversation's), `files[:query]` (the rail's Files view, searching
@@ -53,6 +54,8 @@
 //!   otherwise).
 //! - `RLACK_HOLD=60` keeps the window open that many seconds once ready,
 //!   then takes the picture: time for messages to come in and notify.
+//! - `RLACK_MCP=47526:token` runs the agents' MCP server on that port with
+//!   that token (snapshots leave the settings' one alone).
 //! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
 //!   running (snapshots don't check otherwise).
 //!
@@ -474,7 +477,11 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
         "groups" => ui::apply(ws, Action::Directory(DirectoryTab::Groups), ctx),
         "create" => ws.view.modal = Some(Modal::CreateChannel(NewChannel::default())),
         "preferences" => {
-            let section = if argument == "appearance" { PrefsSection::Appearance } else { PrefsSection::Notifications };
+            let section = match argument {
+                "appearance" => PrefsSection::Appearance,
+                "agents" => PrefsSection::Agents,
+                _ => PrefsSection::Notifications,
+            };
             ws.view.modal = Some(Modal::Preferences(Preferences { section, keywords: None }));
         }
         "new-message" => {

@@ -73,8 +73,9 @@ pub struct Thread {
 /// A message whose files are on their way to Slack.
 pub struct Sending {
     pub channel: String,
-    /// The composer it came from, which gets the files back on failure.
-    pub key: String,
+    /// The composer it came from, if any, which gets the files back on
+    /// failure.
+    pub key: Option<String>,
     pub text: String,
     pub files: Vec<StagedFile>,
     pub sent: u64,
@@ -816,10 +817,23 @@ impl Workspace {
             None => channel.to_owned(),
         };
         self.end_draft(&key);
-        let Some(files) = self.staged.remove(&key).filter(|files| !files.is_empty()) else {
-            self.send(channel, thread_ts, text, broadcast, mentions);
-            return;
-        };
+        match self.staged.remove(&key).filter(|files| !files.is_empty()) {
+            Some(files) => self.send_files(channel, thread_ts, text, mentions, files, Some(key)),
+            None => self.send(channel, thread_ts, text, broadcast, mentions),
+        }
+    }
+
+    /// Uploads `files` and shares them in one message with `text`, shown at
+    /// once. Should it fail they go back to the composer `key`, if any.
+    pub fn send_files(
+        &mut self,
+        channel: &str,
+        thread_ts: Option<String>,
+        text: &str,
+        mentions: &[(String, String)],
+        files: Vec<StagedFile>,
+        key: Option<String>,
+    ) {
         let emoji = &self.emoji;
         let is_custom = |name: &str| emoji.contains_key(name);
         let blocks = (!text.is_empty()).then(|| crate::richtext::to_blocks(text, mentions, &is_custom));
@@ -952,10 +966,10 @@ impl Workspace {
         }
     }
 
-    pub fn edit(&mut self, channel: &str, ts: &str, text: &str) {
+    pub fn edit(&mut self, channel: &str, ts: &str, text: &str, mentions: &[(String, String)]) {
         let emoji = &self.emoji;
         let is_custom = |name: &str| emoji.contains_key(name);
-        let blocks = crate::richtext::to_blocks(text, &[], &is_custom);
+        let blocks = crate::richtext::to_blocks(text, mentions, &is_custom);
         self.backend.send(Command::Edit {
             channel: channel.to_owned(),
             ts: ts.to_owned(),
@@ -979,6 +993,12 @@ impl Workspace {
                 add = !reaction.users.contains(&me);
             }
         });
+        self.set_reaction(channel, ts, name, add);
+    }
+
+    /// Adds our reaction to a message, or takes it back; shown at once.
+    pub fn set_reaction(&mut self, channel: &str, ts: &str, name: &str, add: bool) {
+        let me = self.self_id.clone();
         self.apply_reaction(channel, ts, name, &me, add);
         self.backend.send(Command::React {
             channel: channel.to_owned(),
@@ -1111,11 +1131,14 @@ impl Workspace {
     /// Stars or unstars a conversation; the sidebar's Starred section
     /// follows at once.
     pub fn toggle_star(&mut self, channel: &str) {
-        let on = !self.starred.iter().any(|id| id == channel);
+        self.set_starred(channel, !self.starred.iter().any(|id| id == channel));
+    }
+
+    /// Stars a conversation (`true`) or takes the star off.
+    pub fn set_starred(&mut self, channel: &str, on: bool) {
+        self.starred.retain(|id| id != channel);
         if on {
             self.starred.push(channel.to_owned());
-        } else {
-            self.starred.retain(|id| id != channel);
         }
         self.backend.send(Command::Star {
             channel: channel.to_owned(),
@@ -1254,6 +1277,7 @@ impl Workspace {
                 channel: item.channel.clone(),
                 thread_ts: item.ts.clone(),
                 ts: latest.ts.clone(),
+                read: true,
             });
         }
     }
@@ -1480,6 +1504,59 @@ impl Workspace {
         });
     }
 
+    /// Marks `channel` read up to `ts`.
+    pub fn mark_read(&mut self, channel: &str, ts: &str) {
+        if self.held_unread.as_deref() == Some(channel) {
+            self.held_unread = None;
+        }
+        self.show_read(channel, ts);
+        self.marked.insert(channel.to_owned(), ts.to_owned());
+        self.backend.send(Command::Mark {
+            channel: channel.to_owned(),
+            ts: ts.to_owned(),
+        });
+    }
+
+    fn show_read(&mut self, channel: &str, ts: &str) {
+        if let Some(conversation) = self.conversation_mut(channel) {
+            ts.clone_into(&mut conversation.last_read);
+            conversation.has_unreads = false;
+            conversation.mentions = 0;
+        }
+    }
+
+    /// Marks a thread's replies read up to `ts`.
+    pub fn mark_thread_read(&mut self, channel: &str, thread_ts: &str, ts: &str) {
+        if let Some(item) = self.followed.items.iter_mut().find(|item| item.channel == channel && item.ts == thread_ts) {
+            self.followed.unread = self.followed.unread.saturating_sub(item.unread);
+            item.unread = 0;
+        }
+        self.backend.send(Command::MarkThread {
+            channel: channel.to_owned(),
+            thread_ts: thread_ts.to_owned(),
+            ts: ts.to_owned(),
+            read: true,
+        });
+    }
+
+    /// Marks a thread's reply at `ts` and those after it unread.
+    pub fn mark_thread_unread(&mut self, channel: &str, thread_ts: &str, ts: &str) {
+        let key = (channel.to_owned(), thread_ts.to_owned());
+        let replies = self.threads.get(&key).map_or(0, |thread| {
+            thread.messages.iter().filter(|m| m.ts != thread_ts && m.time() >= crate::model::ts_seconds(ts)).count() as u32
+        });
+        if let Some(item) = self.followed.items.iter_mut().find(|item| item.channel == channel && item.ts == thread_ts) {
+            self.followed.unread = self.followed.unread.saturating_sub(item.unread) + replies;
+            item.unread = replies;
+        }
+        self.backend.send(Command::MarkThread {
+            channel: key.0,
+            thread_ts: key.1,
+            ts: ts.to_owned(),
+            read: false,
+        });
+    }
+
     /// Whether you are notified of the replies to the thread at
     /// `thread_ts`, as its parent says.
     pub fn thread_subscribed(&self, channel: &str, thread_ts: &str) -> bool {
@@ -1606,7 +1683,16 @@ impl Workspace {
         changed
     }
 
-    fn apply(&mut self, event: Event, ctx: &egui::Context) {
+    /// Keeps a conversation Slack told about: a new one, or one here that
+    /// is open again.
+    pub fn keep_conversation(&mut self, conversation: Conversation) {
+        match self.conversation_mut(&conversation.id) {
+            Some(existing) => existing.is_open = true,
+            None => self.conversations.push(conversation),
+        }
+    }
+
+    pub fn apply(&mut self, event: Event, ctx: &egui::Context) {
         match event {
             Event::Booted(boot) => {
                 let boot = *boot;
@@ -1749,10 +1835,7 @@ impl Workspace {
             }
             Event::Opened(conversation) => {
                 let id = conversation.id.clone();
-                match self.conversation_mut(&id) {
-                    Some(existing) => existing.is_open = true,
-                    None => self.conversations.push(conversation),
-                }
+                self.keep_conversation(conversation);
                 self.open(&id);
                 if let Some(first) = self.pending_message.take() {
                     if self.conversation_with(&first.users).is_some_and(|c| c.id == id) {
@@ -1954,9 +2037,7 @@ impl Workspace {
             }
             Event::Error(error) => self.toast(error, ctx),
             Event::Staged { key, files } => {
-                for file in files.iter().filter(|file| file.image.is_some()) {
-                    ctx.include_bytes(file.preview_uri(), egui::load::Bytes::Shared(file.bytes.clone()));
-                }
+                show_previews(&files, ctx);
                 self.staged.entry(key.clone()).or_default().extend(files);
                 self.view.focus = Some(key);
             }
@@ -1981,17 +2062,24 @@ impl Workspace {
             Event::UploadFailed { client_msg_id, error } => {
                 if let Some(sending) = self.uploads.remove(&client_msg_id) {
                     self.remove_local(&sending.channel, &client_msg_id);
-                    // The files and the text go back to their composer.
-                    let staged = self.staged.entry(sending.key.clone()).or_default();
-                    let later = std::mem::replace(staged, sending.files);
-                    staged.extend(later);
-                    let draft = self.view.draft(&sending.key);
-                    if draft.text.trim().is_empty() {
-                        draft.text = sending.text;
+                    match sending.key {
+                        // The files and the text go back to their composer.
+                        Some(key) => {
+                            let staged = self.staged.entry(key.clone()).or_default();
+                            let later = std::mem::replace(staged, sending.files);
+                            staged.extend(later);
+                            let draft = self.view.draft(&key);
+                            if draft.text.trim().is_empty() {
+                                draft.text = sending.text;
+                            }
+                        }
+                        None => forget_previews(&sending.files, ctx),
                     }
                 }
                 self.toast(format!("Upload failed: {error}"), ctx);
             }
+            // Only ever asked for, never shown.
+            Event::Downloaded { .. } => {}
             Event::Threads { threads, unread } => {
                 self.followed.loading = false;
                 self.followed.loaded = true;
@@ -2120,6 +2208,7 @@ impl Workspace {
                 channel: key.0,
                 thread_ts: key.1,
                 ts: ts.to_owned(),
+                read: true,
             });
         } else {
             self.followed.unread += 1;
@@ -2369,16 +2458,14 @@ impl Workspace {
                 .filter(|h| h.loaded)
                 .and_then(|h| h.messages.iter().rev().find(|m| !m.pending))
                 .map(|m| m.ts.clone())
-            && let Some(conversation) = self.conversation_mut(&channel)
+            && let Some(conversation) = self.conversation(&channel)
         {
             let behind = crate::model::ts_seconds(&conversation.last_read) < crate::model::ts_seconds(&latest);
             if behind || conversation.has_unreads || conversation.mentions > 0 {
-                conversation.last_read = latest.clone();
-                conversation.has_unreads = false;
-                conversation.mentions = 0;
-                if self.marked.get(&channel) != Some(&latest) {
-                    self.marked.insert(channel.clone(), latest.clone());
-                    self.backend.send(Command::Mark { channel, ts: latest });
+                if self.marked.get(&channel) == Some(&latest) {
+                    self.show_read(&channel, &latest);
+                } else {
+                    self.mark_read(&channel, &latest);
                 }
             }
         }
@@ -2457,6 +2544,13 @@ fn local_file(file: &StagedFile) -> serde_json::Value {
         value["thumb_480_h"] = height.into();
     }
     value
+}
+
+/// Registers the pictures among `files` for the interface to draw.
+pub fn show_previews(files: &[StagedFile], ctx: &egui::Context) {
+    for file in files.iter().filter(|file| file.image.is_some()) {
+        ctx.include_bytes(file.preview_uri(), egui::load::Bytes::Shared(file.bytes.clone()));
+    }
 }
 
 fn forget_previews(files: &[StagedFile], ctx: &egui::Context) {

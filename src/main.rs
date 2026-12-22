@@ -2,6 +2,7 @@
 
 //! rlack: a fast, native Slack client in Rust and egui.
 
+mod agent;
 mod app;
 mod auth;
 mod backend;

@@ -1343,8 +1343,12 @@ fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut S
                     _ => url.clone(),
                 },
             ),
-            // Mentions and emoji carry no marks of their own.
+            // Mentions and emoji carry no marks of their own, and are only
+            // text inside code.
             other => {
+                if let Some(code) = open.iter().position(|&mark| mark == '`') {
+                    out.extend(open.drain(code..).rev());
+                }
                 out.push_str(&pending);
                 pending.clear();
                 match other {
@@ -1674,6 +1678,12 @@ mod tests {
         let blocks = to_blocks(text, &[], &no_custom);
         let parsed = from_blocks(blocks.as_array().expect("blocks"));
         assert_eq!(composer_text(&parsed, &|_| String::new()), text);
+    }
+
+    #[test]
+    fn code_closes_before_an_emoji() {
+        let parsed = from_blocks(to_blocks("`code` 🎉 *`x` 🎉 y*", &[], &|_| false).as_array().unwrap());
+        assert_eq!(composer_text(&parsed, &|_| String::new()), "`code` 🎉 *`x` 🎉 y*");
     }
 
     #[test]

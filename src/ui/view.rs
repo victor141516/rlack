@@ -86,6 +86,7 @@ pub enum PrefsSection {
     #[default]
     Notifications,
     Appearance,
+    Agents,
 }
 
 /// The Preferences dialog: its section, and the keywords being typed

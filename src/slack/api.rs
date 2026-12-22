@@ -132,6 +132,26 @@ impl Client {
         Ok(())
     }
 
+    /// Fetches a private file's bytes from its `url_private`.
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
+        let url = reqwest::Url::parse(url).context("download: bad address")?;
+        // Only Slack's own hosts get the session, never a third party's.
+        let slack = url.host_str().is_some_and(|host| host == "slack.com" || host.ends_with(".slack.com"));
+        if url.scheme() != "https" || !slack {
+            bail!("the file is kept outside Slack, at {url}");
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::COOKIE, self.cookie_header())
+            .send()
+            .await
+            .context("download: request failed")?
+            .error_for_status()
+            .context("download")?;
+        Ok(response.bytes().await.context("download")?.to_vec())
+    }
+
     /// Calls an edge cache endpoint (`users/info`, `users/list`, ...).
     pub async fn edge(&self, path: &str, mut body: Value) -> Result<Value> {
         body["token"] = Value::String(self.creds.token.clone());

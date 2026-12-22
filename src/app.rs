@@ -23,6 +23,10 @@ pub enum AppAction {
     /// The desktop's window frame (`true`) or rlack's top bar as the title
     /// bar, saved for the next launches.
     SystemTitleBar(bool),
+    /// AI agents' access (the MCP server), on or off.
+    Agents(bool),
+    /// A new token for agents; the old one stops working.
+    NewAgentToken,
 }
 
 /// The sign-in screen's state.
@@ -69,6 +73,7 @@ pub struct App {
     pub updates: crate::update::Updates,
     /// Desktop notifications; snapshots show none unless `RLACK_NOTIFY`.
     notifier: Option<crate::notifications::Notifier>,
+    pub agents: crate::agent::Agents,
 }
 
 impl App {
@@ -82,6 +87,7 @@ impl App {
         let images = RemoteImages::new(runtime.handle().clone());
         theme::install(&cc.egui_ctx, &images);
         cc.egui_ctx.add_plugin(crate::ui::textmenu::TextMenus::default());
+        let agents = crate::agent::Agents::new(runtime.handle().clone(), cc.egui_ctx.clone());
         let mut app = Self {
             workspaces: Vec::new(),
             active: 0,
@@ -95,6 +101,7 @@ impl App {
             updates: crate::update::Updates::new(),
             notifier: (!crate::snapshot::enabled() || std::env::var_os("RLACK_NOTIFY").is_some())
                 .then(|| crate::notifications::Notifier::start(cc.egui_ctx.clone())),
+            agents,
         };
         for creds in auth::load() {
             app.add(creds, &cc.egui_ctx);
@@ -243,6 +250,8 @@ impl App {
                         log::error!("saving settings: {error:#}");
                     }
                 }
+                AppAction::Agents(on) => self.agents.set_enabled(on),
+                AppAction::NewAgentToken => self.agents.new_token(),
                 AppAction::Sidebar(mode) => {
                     if let Some(ws) = self.workspaces.get_mut(self.active) {
                         ws.view.sidebar = mode;
@@ -348,6 +357,7 @@ impl eframe::App for App {
             ws.foreground = index == self.active;
             ws.poll(ctx);
         }
+        crate::agent::work(self, ctx);
         self.notify(ctx);
         self.poll_login(ctx);
         self.updates.poll(self.runtime.handle(), ctx);

@@ -142,6 +142,27 @@ impl Workspace {
         });
     }
 
+    /// The text in a conversation's composer (or a thread's).
+    pub fn composer_text(&self, channel: &str, thread_ts: Option<&str>) -> &str {
+        self.view.drafts.get(&key_of(channel, thread_ts)).map_or("", |draft| draft.text.trim())
+    }
+
+    /// Whether a composer's draft is on its way to Slack.
+    pub fn draft_saving(&self, channel: &str, thread_ts: Option<&str>) -> bool {
+        self.draft_sync.kept.get(&key_of(channel, thread_ts)).is_some_and(|kept| kept.saving)
+    }
+
+    /// Writes `text` in a composer and keeps it on Slack as its draft at
+    /// once.
+    pub fn write_draft(&mut self, channel: &str, thread_ts: Option<&str>, text: &str, mentions: Vec<(String, String)>) {
+        let key = key_of(channel, thread_ts);
+        let composer = self.view.draft(&key);
+        text.clone_into(&mut composer.text);
+        composer.mentions = mentions;
+        self.draft_sync.changing.insert(key.clone(), (text.trim().to_owned(), Instant::now()));
+        self.save_draft(key);
+    }
+
     /// The composer `key` sent its message or emptied: its draft goes.
     pub(super) fn end_draft(&mut self, key: &str) {
         self.draft_sync.changing.remove(key);

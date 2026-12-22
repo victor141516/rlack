@@ -35,6 +35,7 @@ blink.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, or a DM's person (local time, email, full profile) with muting.
 - 🏢 Several workspaces at once.
+- 🤖 AI agents. An optional MCP server on your computer lets an agent read conversations, threads, reactions and files, search, write drafts, mark read or unread, and send. See [AI Agents](#ai-agents).
 - 🔔 Updates. rlack checks GitHub for a newer release and offers its download, to open, copy, put off or skip.
 
 ## How It Looks
@@ -68,6 +69,20 @@ Sessions are saved in your config folder:
 | Windows | `%APPDATA%\victor141516\rlack\config\workspaces.json` |
 | Linux | `~/.config/rlack/workspaces.json` |
 | macOS | `~/Library/Application Support/com.victor141516.rlack/workspaces.json` |
+
+## AI Agents
+
+While rlack runs, an AI agent on the same computer can use your open workspaces through [MCP](https://modelcontextprotocol.io). Turn it on in Preferences > AI agents, then copy the command for Claude Code, or give any MCP client that speaks Streamable HTTP the address (`http://127.0.0.1:47525/mcp`) and the token as an `Authorization: Bearer` header.
+
+Its tools come in three kinds, which each one states:
+
+- **Read**: conversations, threads, reactions, files, people, search. Nothing is marked read.
+- **Reversible**: only you see it and it can be undone. Drafts, read and unread, Saved, stars, following a thread.
+- **Lasting**: others see it, or it can't be undone. Sending, editing, deleting, forwarding, reacting, joining, leaving or creating a channel, cancelling a scheduled message.
+
+Agents are told to leave what they write as a draft for you to send, and to use a lasting tool only when you explicitly ask for it, quoting your words; without them the tool refuses. rlack can't check that the quote is true, so an agent that ignores its instructions can still send. Settings, your status and notifications are not exposed.
+
+The agent acts as you, and so does anyone who has the token: "New token" revokes it.
 
 ## Building
 

@@ -26,7 +26,10 @@ arboard = "3.7"
 jiff = { version = "1", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 # Async runtime for the backend thread (HTTP API and the real-time socket).
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "fs"] }
+# The local MCP server for AI agents, and its pictures' encoding.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # The platform TLS stack (SChannel, Security.framework, OpenSSL) for both.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "multipart", "form", "gzip", "http2", "stream"] }

@@ -2,12 +2,14 @@
 //! left, the chosen one's settings on the right. Notifications chooses
 //! what notifies you and how notifications read; Appearance the
 //! workspace's theme. Both are Slack's own preferences, shared with its
-//! other apps.
+//! other apps. AI agents is rlack's: the MCP server they connect to.
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::view::{Modal, Preferences, PrefsSection, ViewState};
 use super::{Action, widgets};
+use crate::agent::Agents;
+use crate::app::AppAction;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -16,7 +18,14 @@ const MARGIN: f32 = 48.0;
 /// The section list's width.
 const NAV: f32 = 220.0;
 
-pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
+pub fn show(
+    ctx: &egui::Context,
+    ws: &Workspace,
+    agents: &Agents,
+    view: &mut ViewState,
+    actions: &mut Vec<Action>,
+    app_actions: &mut Vec<AppAction>,
+) {
     let Some(Modal::Preferences(prefs)) = &mut view.modal else { return };
     let id = Id::unique("preferences");
     let height = (ctx.content_rect().height() - 2.0 * MARGIN).clamp(360.0, 720.0);
@@ -40,6 +49,7 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
                     for (section, icon, label) in [
                         (PrefsSection::Notifications, Icon::Bell, "Notifications"),
                         (PrefsSection::Appearance, Icon::Paintbrush, "Appearance"),
+                        (PrefsSection::Agents, Icon::Sparkles, "AI agents"),
                     ] {
                         if nav_row(ui, icon, label, prefs.section == section) {
                             prefs.section = section;
@@ -57,6 +67,7 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
                                 .show(ui, |ui| match prefs.section {
                                     PrefsSection::Notifications => notifications(ui, ws, prefs, actions),
                                     PrefsSection::Appearance => appearance(ui, ws, actions),
+                                    PrefsSection::Agents => ai_agents(ui, agents, app_actions),
                                 });
                         });
                     });
@@ -214,6 +225,64 @@ fn appearance(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>) {
             ui.add_space(gap);
         }
     }
+}
+
+/// AI agents: the MCP server on or off, and what a client needs to connect.
+fn ai_agents(ui: &mut Ui, agents: &Agents, actions: &mut Vec<AppAction>) {
+    // The checkbox keeps its box under the pointer.
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.hovered.bg_stroke = widgets.inactive.bg_stroke;
+    widgets.hovered.bg_fill = widgets.inactive.bg_fill;
+    heading(ui, "AI agents");
+    note(ui, "Lets an AI agent on this computer, like Claude Code, read and write in your open workspaces through MCP while rlack runs. It acts as you.");
+    ui.add_space(10.0);
+    if let Some(on) = toggle(ui, agents.enabled(), "Let AI agents use rlack") {
+        actions.push(AppAction::Agents(on));
+    }
+    if let Some(error) = &agents.error {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(error).font(theme::regular(13.0)).color(theme::DANGER));
+    }
+
+    divider(ui);
+    heading(ui, "What they can do");
+    for (kind, about) in [
+        ("Read", "Conversations, threads, reactions, files, search. Nothing is marked read."),
+        ("Private and undoable", "Drafts for you to review and send, read and unread, Saved, stars."),
+        ("Lasting", "Send, edit, delete, forward, react, join. Agents are told to do these only when you explicitly ask, and must quote your words; whether they obey is up to the agent."),
+    ] {
+        subheading(ui, kind);
+        note(ui, about);
+        ui.add_space(8.0);
+    }
+    note(ui, "Your settings, status and notifications are out of their reach.");
+
+    if !agents.enabled() {
+        return;
+    }
+    divider(ui);
+    heading(ui, "Connect one");
+    let (address, token) = (agents.address(), agents.token());
+    let command = format!("claude mcp add --transport http rlack {address} --header \"Authorization: Bearer {token}\"");
+    note(ui, &format!("Address: {address}, with the header \"Authorization: Bearer\" and your token. Whoever has the token can act as you."));
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        for (label, text) in [
+            ("Copy Claude Code command", &command),
+            ("Copy address", &address),
+            ("Copy token", &token),
+        ] {
+            if widgets::outline_button(ui, label).clicked() {
+                ui.ctx().copy_text(text.clone());
+            }
+        }
+        if widgets::outline_button(ui, "New token")
+            .on_hover_text("Agents using the old one are refused until you give them the new one")
+            .clicked()
+        {
+            actions.push(AppAction::NewAgentToken);
+        }
+    });
 }
 
 /// A theme's tile: its colours in a round swatch, and its name; whether

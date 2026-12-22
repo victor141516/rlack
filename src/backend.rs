@@ -3,6 +3,7 @@
 //! runtime) and [`Event`] (runtime to interface); every event wakes the
 //! window.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::mpsc as std_mpsc;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::Credentials;
 use crate::model::{
@@ -84,6 +85,8 @@ pub enum Command {
     StageImage { key: String, image: Arc<egui::ColorImage> },
     /// Uploads files and shares them in one message.
     Upload(Upload),
+    /// The file with this id and its bytes.
+    Download(String),
     /// Chooses a conversation's notifications (its header's bell).
     SetNotify { channel: String, notify: Notify },
     /// Mutes a conversation or unmutes it, keeping what it notifies about.
@@ -100,8 +103,8 @@ pub enum Command {
     SetAway(bool),
     /// The threads the user follows, for the Threads view.
     LoadThreads,
-    /// Marks a followed thread read up to `ts`.
-    MarkThread { channel: String, thread_ts: String, ts: String },
+    /// Marks a followed thread read up to `ts` (`read`), or unread from it.
+    MarkThread { channel: String, thread_ts: String, ts: String, read: bool },
     /// The drafts and scheduled messages saved on Slack.
     LoadDrafts,
     /// Keeps a composer's text on Slack as a draft: a new one, or the
@@ -194,6 +197,9 @@ const PEOPLE_PAGE: &str = "200";
 
 /// How many files the Files view asks for at a time.
 const FILE_PAGE: usize = 50;
+
+/// The largest file [`Command::Download`] fetches.
+const DOWNLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// Which kind of files the Files view lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -368,6 +374,7 @@ pub enum Event {
     /// The files are shared; the message itself arrives over the socket.
     Uploaded { client_msg_id: String, file_ids: Vec<String> },
     UploadFailed { client_msg_id: String, error: String },
+    Downloaded { file: FileInfo, bytes: Vec<u8> },
     /// The followed threads, and how many of their replies are unread.
     Threads { threads: Vec<FollowedThread>, unread: u32 },
     Drafts(Vec<ServerDraft>),
@@ -446,31 +453,86 @@ pub enum Rtm {
     DraftGone(String),
 }
 
+impl Event {
+    /// How the command it answers went, for the events that say so: the id
+    /// Slack gave (a message's `ts`, a draft's id…), or why it failed.
+    fn outcome(&self) -> Option<Result<String, String>> {
+        match self {
+            Event::Sent { message, .. } => Some(Ok(message.ts.clone())),
+            Event::Uploaded { file_ids, .. } => Some(Ok(file_ids.join(","))),
+            Event::DraftSaved { draft, .. } => Some(Ok(draft.id.clone())),
+            Event::Forwarded(channel) => Some(Ok(channel.clone())),
+            Event::HistoryFailed { error, .. }
+            | Event::SearchFailed { error, .. }
+            | Event::ActivityFailed { error, .. }
+            | Event::FilesFailed { error, .. }
+            | Event::SendFailed { error, .. }
+            | Event::UploadFailed { error, .. }
+            | Event::DraftNotSaved { error, .. }
+            | Event::ListingFailed { error, .. }
+            | Event::CreateFailed(error)
+            | Event::ForwardFailed(error) => Some(Err(error.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// Sends events to the interface and wakes it.
 #[derive(Clone)]
 pub struct Events {
     tx: std_mpsc::Sender<Event>,
     ctx: egui::Context,
+    /// Also told how the command went, when somebody waits for it.
+    outcome: Option<std_mpsc::Sender<Result<String, String>>>,
 }
 
 impl Events {
     pub fn emit(&self, event: Event) {
+        if let Some(outcome) = &self.outcome
+            && let Some(result) = event.outcome()
+        {
+            let _ = outcome.send(result);
+        }
         if self.tx.send(event).is_ok() {
             self.ctx.request_repaint();
         }
     }
 }
 
+/// Who, besides the interface, waits for a command.
+enum Waiter {
+    Nobody,
+    /// Takes the events themselves; the interface doesn't get them.
+    Events(oneshot::Sender<Result<Vec<Event>>>),
+    /// Hears how it went, with the id Slack gave if any; the interface gets
+    /// the events as ever.
+    Outcome(oneshot::Sender<Result<Option<String>>>),
+}
+
+struct Job {
+    command: Command,
+    waiter: Waiter,
+}
+
+/// How a command sent on somebody's behalf went, once it is done.
+pub type Receipt = oneshot::Receiver<Result<Option<String>>>;
+
 pub struct Backend {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::UnboundedSender<Job>,
     events: std_mpsc::Receiver<Event>,
+    /// Since [`Backend::keep_receipts`]: the receipts of what was sent.
+    receipts: RefCell<Option<Vec<Receipt>>>,
 }
 
 impl Backend {
     pub fn start(creds: Credentials, ctx: egui::Context) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
-        let events = Events { tx: event_tx, ctx };
+        let events = Events {
+            tx: event_tx,
+            ctx,
+            outcome: None,
+        };
         std::thread::Builder::new()
             .name(format!("slack-{}", creds.domain))
             .spawn(move || {
@@ -485,11 +547,42 @@ impl Backend {
         Self {
             commands: command_tx,
             events: event_rx,
+            receipts: RefCell::default(),
         }
     }
 
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        let mut receipts = self.receipts.borrow_mut();
+        let waiter = match receipts.as_mut() {
+            Some(receipts) => {
+                let (tx, rx) = oneshot::channel();
+                receipts.push(rx);
+                Waiter::Outcome(tx)
+            }
+            None => Waiter::Nobody,
+        };
+        let _ = self.commands.send(Job { command, waiter });
+    }
+
+    /// Runs `command` for its answer alone: its events go to the caller and
+    /// change nothing the interface shows.
+    pub fn ask(&self, command: Command) -> oneshot::Receiver<Result<Vec<Event>>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.commands.send(Job {
+            command,
+            waiter: Waiter::Events(tx),
+        });
+        rx
+    }
+
+    /// From here to [`Backend::take_receipts`], every command sent leaves a
+    /// receipt.
+    pub fn keep_receipts(&self) {
+        *self.receipts.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn take_receipts(&self) -> Vec<Receipt> {
+        self.receipts.borrow_mut().take().unwrap_or_default()
     }
 
     pub fn poll(&self) -> std_mpsc::TryIter<'_, Event> {
@@ -497,7 +590,7 @@ impl Backend {
     }
 }
 
-async fn worker(creds: Credentials, mut commands: mpsc::UnboundedReceiver<Command>, events: Events) {
+async fn worker(creds: Credentials, mut commands: mpsc::UnboundedReceiver<Job>, events: Events) {
     let client = match Client::new(creds) {
         Ok(client) => client,
         Err(error) => {
@@ -543,7 +636,7 @@ async fn worker(creds: Credentials, mut commands: mpsc::UnboundedReceiver<Comman
     let (socket_tx, socket_rx) = mpsc::unbounded_channel();
     tokio::spawn(crate::slack::rtm::run(client.clone(), events.clone(), socket_rx));
 
-    while let Some(command) = commands.recv().await {
+    while let Some(Job { command, waiter }) = commands.recv().await {
         match command {
             Command::Typing { channel, thread_ts } => {
                 let mut message = json!({"type": "user_typing", "channel": channel});
@@ -556,15 +649,43 @@ async fn worker(creds: Credentials, mut commands: mpsc::UnboundedReceiver<Comman
                 let _ = socket_tx.send(json!({"type": "presence_sub", "ids": ids}));
             }
             command => {
-                let client = client.clone();
-                let events = events.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle(&client, &events, command).await {
-                        log::warn!("{error:#}");
-                        events.emit(Event::Error(format!("{error:#}")));
-                    }
-                });
+                tokio::spawn(run(client.clone(), events.clone(), command, waiter));
             }
+        }
+    }
+}
+
+/// Runs a command, for the interface and whoever waits for it.
+async fn run(client: Client, mut events: Events, command: Command, waiter: Waiter) {
+    let (outcome_tx, outcome_rx) = std_mpsc::channel();
+    let (private_tx, private_rx) = std_mpsc::channel();
+    match waiter {
+        Waiter::Nobody => {}
+        Waiter::Outcome(_) => events.outcome = Some(outcome_tx),
+        Waiter::Events(_) => {
+            events.outcome = Some(outcome_tx);
+            events.tx = private_tx;
+        }
+    }
+    let result = handle(&client, &events, command).await;
+    if let Err(error) = &result {
+        log::warn!("{error:#}");
+        if !matches!(waiter, Waiter::Events(_)) {
+            events.emit(Event::Error(format!("{error:#}")));
+        }
+    }
+    let outcome = result.and_then(|()| match outcome_rx.try_iter().last() {
+        Some(Ok(id)) => Ok(Some(id)),
+        Some(Err(error)) => Err(anyhow::Error::msg(error)),
+        None => Ok(None),
+    });
+    match waiter {
+        Waiter::Nobody => {}
+        Waiter::Outcome(tx) => {
+            let _ = tx.send(outcome);
+        }
+        Waiter::Events(tx) => {
+            let _ = tx.send(outcome.map(|_| private_rx.try_iter().collect()));
         }
     }
 }
@@ -1231,6 +1352,19 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 error: format!("{error:#}"),
             }),
         },
+        Command::Download(id) => {
+            let value = client.call("files.info", &[("file", id.as_str())]).await?;
+            let file = FileInfo::from_json(&value["file"]).context("files.info: no file")?;
+            anyhow::ensure!(
+                file.size <= DOWNLOAD_LIMIT,
+                "{} is larger than {} MB",
+                file.name,
+                DOWNLOAD_LIMIT / (1024 * 1024)
+            );
+            let url = file.url_private.as_deref().context("the file has no contents on Slack")?;
+            let bytes = client.download(url).await?;
+            events.emit(Event::Downloaded { file, bytes });
+        }
         Command::LoadThreads => {
             let value = match client.call("subscriptions.thread.getView", &[("limit", "25")]).await {
                 Ok(value) => value,
@@ -1249,7 +1383,7 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 unread: value["total_unread_replies"].as_u64().unwrap_or(0) as u32,
             });
         }
-        Command::MarkThread { channel, thread_ts, ts } => {
+        Command::MarkThread { channel, thread_ts, ts, read } => {
             client
                 .call(
                     "subscriptions.thread.mark",
@@ -1257,7 +1391,7 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                         ("channel", channel.as_str()),
                         ("thread_ts", thread_ts.as_str()),
                         ("ts", ts.as_str()),
-                        ("read", "1"),
+                        ("read", if read { "1" } else { "0" }),
                     ],
                 )
                 .await?;
@@ -1328,15 +1462,22 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             }
         }
         Command::DeleteDraft(id) => {
-            // Slack takes the change only when it is newer than the draft's.
-            let now = chrono::Utc::now();
-            let changed = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
-            client
-                .call(
-                    "drafts.delete",
-                    &[("draft_id", id.as_str()), ("client_last_updated_ts", changed.as_str())],
-                )
-                .await?;
+            // Slack takes the change only when it is newer than the draft's,
+            // which a draft saved this second can fail by the clocks'
+            // difference: a moment later it is.
+            let mut tries = 0;
+            loop {
+                let now = chrono::Utc::now();
+                let changed = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
+                let params = [("draft_id", id.as_str()), ("client_last_updated_ts", changed.as_str())];
+                match client.call("drafts.delete", &params).await {
+                    Err(error) if tries < 3 && format!("{error}").contains("draft_has_conflict") => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    result => break result.map(|_| ())?,
+                }
+            }
         }
         Command::LoadSent { user } => {
             let query = format!("from:<@{user}>");

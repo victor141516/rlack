@@ -202,6 +202,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     view.claim_overlays(before, None);
     overlays(ui, ws, &mut view, &mut actions, None);
+    preferences::show(ui.ctx(), ws, &app.agents, &mut view, &mut actions, &mut app_actions);
     toast(ui, ws);
     window_controls(ui);
 
@@ -264,7 +265,6 @@ fn overlays(
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
-        preferences::show(ui.ctx(), ws, view, actions);
         saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
@@ -655,7 +655,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         } => ws.submit(&channel, thread_ts, &text, broadcast, &mentions),
         Action::Resend { channel, ts } => ws.resend(&channel, &ts),
         Action::React { channel, ts, name } => ws.toggle_reaction(&channel, &ts, &name),
-        Action::Edit { channel, ts, text } => ws.edit(&channel, &ts, &text),
+        Action::Edit { channel, ts, text } => ws.edit(&channel, &ts, &text, &[]),
         Action::Delete { channel, ts } => ws.delete(&channel, &ts),
         Action::OpenUrl(url) => {
             if let Err(error) = open::that_detached(&url) {

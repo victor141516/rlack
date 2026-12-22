@@ -10,6 +10,28 @@ pub struct Settings {
     pub system_title_bar: bool,
     /// The release "Skip this version" chose not to be offered again.
     pub skipped_version: Option<String>,
+    pub agents: Agents,
+}
+
+/// AI agents' access to the open workspaces (the MCP server).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agents {
+    pub enabled: bool,
+    /// On this computer alone; clients are set up with it, so it stays.
+    pub port: u16,
+    /// What clients must carry; made when first enabled.
+    pub token: String,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 47525,
+            token: String::new(),
+        }
+    }
 }
 
 fn path() -> std::path::PathBuf {
@@ -31,4 +53,20 @@ pub fn save(settings: &Settings) -> anyhow::Result<()> {
     }
     std::fs::write(path, serde_json::to_vec_pretty(settings)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_stay_out_until_enabled_and_keep_their_token() {
+        let mut settings: Settings = serde_json::from_str(r#"{"system_title_bar": true}"#).unwrap();
+        assert!(settings.system_title_bar && !settings.agents.enabled);
+        settings.agents.enabled = true;
+        settings.agents.token = "abc".to_owned();
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(saved.agents.enabled);
+        assert_eq!((saved.agents.port, saved.agents.token.as_str()), (47525, "abc"));
+    }
 }
