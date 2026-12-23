@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use crate::blockkit::Element;
 use crate::richtext::{self, Block, Inline};
 
 #[derive(Clone, Debug, Default)]
@@ -454,6 +455,9 @@ impl FileInfo {
 /// A legacy attachment (bots, link unfurls).
 #[derive(Clone, Debug)]
 pub struct Attachment {
+    pub id: String,
+    /// What its app calls it.
+    pub callback_id: String,
     pub color: Option<String>,
     pub service_name: String,
     pub service_icon: Option<String>,
@@ -562,19 +566,24 @@ impl Attachment {
         } else {
             mrkdwn("text")
         };
-        let buttons: Vec<richtext::Button> = value["actions"]
+        let elements: Vec<Element> = value["actions"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|action| Some(richtext::Button::from_json(action, action["text"].as_str()?)))
+            .filter_map(Element::from_attachment)
             .collect();
-        if !buttons.is_empty() {
-            body.push(Block::Buttons(buttons));
+        if !elements.is_empty() {
+            body.push(Block::Actions(elements));
         }
         if body.is_empty() && value["title"].is_null() {
             body = mrkdwn("fallback");
         }
         Self {
+            id: match &value["id"] {
+                Value::String(id) => id.clone(),
+                id => id.as_i64().unwrap_or(1).to_string(),
+            },
+            callback_id: value["callback_id"].as_str().unwrap_or_default().to_owned(),
             color: value["color"].as_str().map(str::to_owned),
             service_name: text("service_name"),
             service_icon: value["service_icon"].as_str().map(str::to_owned),
@@ -638,6 +647,13 @@ pub struct Message {
     pub subscribed: Option<bool>,
     pub edited: bool,
     pub client_msg_id: Option<String>,
+    /// The app that sent it: its id and the workspace it is from.
+    pub app_id: Option<String>,
+    pub app_team: Option<String>,
+    /// The workflow step that sent it.
+    pub function: Option<String>,
+    /// Only you see it.
+    pub ephemeral: bool,
     /// Sent from here and not yet confirmed.
     pub pending: bool,
     /// Sending failed; the text stays so it can be retried.
@@ -737,6 +753,10 @@ impl Message {
             subscribed: value["subscribed"].as_bool(),
             edited: value["edited"].is_object(),
             client_msg_id: value["client_msg_id"].as_str().map(str::to_owned),
+            app_id: value["app_id"].as_str().map(str::to_owned),
+            app_team: value["bot_profile"]["team_id"].as_str().or_else(|| value["team"].as_str()).map(str::to_owned),
+            function: value["function_execution_id"].as_str().map(str::to_owned),
+            ephemeral: value["is_ephemeral"] == true,
             pending: false,
             failed: false,
             version: 0,
@@ -758,7 +778,7 @@ impl Message {
                 _ => false,
             })
         };
-        self.blocks.iter().any(|block| match block {
+        richtext::text_blocks(&self.blocks).any(|block| match block {
             Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
                 named(inlines)
             }

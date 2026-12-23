@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+use crate::blockkit::{Element, Input};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Style {
     pub bold: bool,
@@ -76,36 +78,25 @@ pub enum Block {
     Context(Vec<Inline>),
     Divider,
     Image { url: String, alt: String },
-    Buttons(Vec<Button>),
+    /// Buttons, menus and pickers in a row.
+    Actions(Vec<Element>),
+    /// A section with a button, menu or picker beside its text.
+    Accessory { body: Vec<Block>, element: Box<Element> },
+    /// A section with a small picture beside its text.
+    Thumb { body: Vec<Block>, url: String, alt: String },
+    /// A labelled field to fill in.
+    Input(Box<Input>),
     /// A section's fields, laid out two to a row.
     Fields(Vec<Vec<Block>>),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ButtonStyle {
-    #[default]
-    Default,
-    Primary,
-    Danger,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Button {
-    pub label: String,
-    pub style: ButtonStyle,
-}
-
-impl Button {
-    pub fn from_json(value: &Value, label: &str) -> Self {
-        Self {
-            label: label.to_owned(),
-            style: match value["style"].as_str() {
-                Some("primary") => ButtonStyle::Primary,
-                Some("danger") => ButtonStyle::Danger,
-                _ => ButtonStyle::Default,
-            },
-        }
-    }
+/// `blocks` with the text of sections that have an accessory taken out of
+/// them, for reading what a message says.
+pub fn text_blocks(blocks: &[Block]) -> impl Iterator<Item = &Block> {
+    blocks.iter().flat_map(|block| match block {
+        Block::Accessory { body, .. } | Block::Thumb { body, .. } => body.as_slice(),
+        _ => std::slice::from_ref(block),
+    })
 }
 
 /// A `<!date^ts^format|fallback>` token as Slack writes it in the reader's
@@ -240,6 +231,7 @@ fn unicode_from_hex(hex: &str) -> Option<String> {
 pub fn from_blocks(blocks: &[Value]) -> Vec<Block> {
     let mut out = Vec::new();
     for block in blocks {
+        let block_id = block["block_id"].as_str().unwrap_or_default();
         match block["type"].as_str().unwrap_or_default() {
             "rich_text" => {
                 for element in block["elements"].as_array().into_iter().flatten() {
@@ -247,8 +239,9 @@ pub fn from_blocks(blocks: &[Value]) -> Vec<Block> {
                 }
             }
             "section" => {
-                if let Some(text) = block["text"].as_object() {
-                    text_object(&Value::Object(text.clone()), &mut out);
+                let mut body = Vec::new();
+                if block["text"].is_object() {
+                    text_object(&block["text"], &mut body);
                 }
                 let fields: Vec<Vec<Block>> = block["fields"]
                     .as_array()
@@ -261,9 +254,19 @@ pub fn from_blocks(blocks: &[Value]) -> Vec<Block> {
                     })
                     .collect();
                 if !fields.is_empty() {
-                    out.push(Block::Fields(fields));
+                    body.push(Block::Fields(fields));
+                }
+                let accessory = &block["accessory"];
+                if let Some(url) = accessory["image_url"].as_str() {
+                    let alt = accessory["alt_text"].as_str().unwrap_or_default().to_owned();
+                    out.push(Block::Thumb { body, url: url.to_owned(), alt });
+                } else if let Some(element) = Element::from_json(accessory, block_id) {
+                    out.push(Block::Accessory { body, element: Box::new(element) });
+                } else {
+                    out.append(&mut body);
                 }
             }
+            "input" => out.extend(Input::from_json(block).map(|input| Block::Input(Box::new(input)))),
             "header" => {
                 let text = block["text"]["text"].as_str().unwrap_or_default();
                 out.push(Block::Header(plain(text)));
@@ -296,14 +299,14 @@ pub fn from_blocks(blocks: &[Value]) -> Vec<Block> {
                 }
             }
             "actions" => {
-                let buttons: Vec<Button> = block["elements"]
+                let elements: Vec<Element> = block["elements"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|element| Some(Button::from_json(element, element["text"]["text"].as_str()?)))
+                    .filter_map(|element| Element::from_json(element, block_id))
                     .collect();
-                if !buttons.is_empty() {
-                    out.push(Block::Buttons(buttons));
+                if !elements.is_empty() {
+                    out.push(Block::Actions(elements));
                 }
             }
             _ => {}
@@ -1281,7 +1284,7 @@ fn lists_json(text: &str, run: &[Piece], inlines: &dyn Fn(&str) -> Vec<Value>, o
 /// become marks again. `name` writes a mention (`@label`, `#channel`).
 pub fn composer_text(blocks: &[Block], name: &dyn Fn(&Inline) -> String) -> String {
     let mut out = String::new();
-    for (index, block) in blocks.iter().enumerate() {
+    for (index, block) in text_blocks(blocks).enumerate() {
         if index > 0 {
             out.push('\n');
         }
@@ -1319,7 +1322,13 @@ pub fn composer_text(blocks: &[Block], name: &dyn Fn(&Inline) -> String) -> Stri
                     marked_text(item, name, &mut out);
                 }
             }
-            Block::Divider | Block::Image { .. } | Block::Buttons(_) | Block::Fields(_) => {}
+            Block::Divider
+            | Block::Image { .. }
+            | Block::Actions(_)
+            | Block::Accessory { .. }
+            | Block::Thumb { .. }
+            | Block::Input(_)
+            | Block::Fields(_) => {}
         }
     }
     out
@@ -1457,6 +1466,7 @@ fn inline_json(inlines: &[Inline]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blockkit::{ButtonStyle, Kind};
 
     /// 2014-02-18 12:00 UTC: the same calendar day in nearly every zone,
     /// and a past year, so dates carry it.
@@ -1495,9 +1505,26 @@ mod tests {
         ]);
         let Block::Fields(fields) = &blocks[0] else { panic!("fields") };
         assert_eq!(fields.len(), 2);
-        let Block::Buttons(buttons) = &blocks[1] else { panic!("buttons") };
-        let styles: Vec<ButtonStyle> = buttons.iter().map(|b| b.style).collect();
+        let Block::Actions(buttons) = &blocks[1] else { panic!("buttons") };
+        let styles: Vec<ButtonStyle> = buttons
+            .iter()
+            .map(|button| match button.kind {
+                Kind::Button { style, .. } => style,
+                _ => panic!("a button"),
+            })
+            .collect();
         assert_eq!(styles, [ButtonStyle::Primary, ButtonStyle::Danger, ButtonStyle::Default]);
+    }
+
+    #[test]
+    fn a_section_keeps_its_text_beside_its_accessory() {
+        let blocks = from_blocks(&[json!({
+            "type": "section", "block_id": "s", "text": {"type": "mrkdwn", "text": "Hi <@U1>"},
+            "accessory": {"type": "button", "action_id": "go", "text": {"type": "plain_text", "text": "Go"}},
+        })]);
+        let Block::Accessory { element, .. } = &blocks[0] else { panic!("an accessory") };
+        assert_eq!((element.block_id.as_str(), element.action_id.as_str()), ("s", "go"));
+        assert_eq!(composer_text(&blocks, &|_| "@ann".to_owned()), "Hi @ann");
     }
 
     #[test]

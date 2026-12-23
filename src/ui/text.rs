@@ -9,13 +9,29 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, Galley, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-use crate::richtext::{Block, Button, ButtonStyle, Inline, Style};
+use super::controls;
+use crate::backend::ChannelQuery;
+use crate::blockkit::{Interaction, Kind, Origin};
+use crate::richtext::{Block, Inline, Style};
 use crate::theme;
 use crate::workspace::Workspace;
 
 /// Where a click in a body leads.
-#[derive(Clone, Debug)]
 pub enum Target {
+    Link(Link),
+    /// An app's element was used.
+    Use(Box<Interaction>),
+    /// An app's menu wants its options for the text typed in it.
+    Suggest(Box<Interaction>),
+    SearchPeople(String),
+    SearchChannels(ChannelQuery),
+    /// Whatever else a control does.
+    Do(Box<super::Action>),
+}
+
+/// Where a link in a text leads.
+#[derive(Clone, Debug)]
+pub enum Link {
     Url(String),
     User(String),
     Channel(String),
@@ -25,30 +41,31 @@ pub enum Target {
 const PLACEHOLDER: char = '\u{2003}';
 
 #[derive(Clone, Copy)]
-pub struct Base {
+pub struct Base<'a> {
     pub size: f32,
     pub color: Color32,
     pub line_height: f32,
     /// Bold drawn as Lato Black, as Slack's header blocks are.
     pub heavy: bool,
-    /// Whether buttons work: only apps' messages have live buttons;
-    /// elsewhere Slack draws them greyed.
-    pub interactive: bool,
+    /// Where the blocks are, for their buttons and menus to work: only
+    /// apps' messages and forms have live ones; elsewhere Slack draws them
+    /// greyed.
+    pub origin: Option<&'a Origin>,
 }
 
-impl Base {
-    pub const BODY: Base = Base {
+impl Base<'_> {
+    pub const BODY: Base<'static> = Base {
         size: 15.0,
         color: theme::TEXT,
         line_height: 22.0,
         heavy: false,
-        interactive: false,
+        origin: None,
     };
 }
 
 struct Rich {
     job: LayoutJob,
-    links: Vec<(Range<usize>, Target)>,
+    links: Vec<(Range<usize>, Link)>,
     customs: Vec<String>,
     /// Inline code runs, outlined after layout as Slack boxes them.
     codes: Vec<Range<usize>>,
@@ -156,7 +173,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 fmt.color = theme::LINK;
                 let label = text.clone().unwrap_or_else(|| pretty_url(url));
                 let range = rich.push(&label.replace(PLACEHOLDER, " "), fmt);
-                rich.links.push((range, Target::Url(url.clone())));
+                rich.links.push((range, Link::Url(url.clone())));
             }
             Inline::User { id } => {
                 let me = *id == ws.self_id;
@@ -164,7 +181,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 fmt.color = if me { theme::MENTION_SELF } else { theme::LINK };
                 fmt.background = if me { theme::MENTION_SELF_BG } else { theme::MENTION_BG };
                 let range = rich.push(&format!("@{}", ws.user_label(id)), fmt);
-                rich.links.push((range, Target::User(id.clone())));
+                rich.links.push((range, Link::User(id.clone())));
             }
             Inline::Channel { id, name } => {
                 let mut fmt = format(Style::default(), base);
@@ -172,7 +189,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 fmt.background = theme::MENTION_BG;
                 let label = name.clone().unwrap_or_else(|| ws.channel_label(id));
                 let range = rich.push(&format!("#{label}"), fmt);
-                rich.links.push((range, Target::Channel(id.clone())));
+                rich.links.push((range, Link::Channel(id.clone())));
             }
             Inline::UserGroup { id, name } => {
                 let mine = ws.my_groups.contains(id);
@@ -250,10 +267,10 @@ fn paragraph_with(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base, s
     let index = char_at(&galley, pointer - origin.to_vec2())?;
     let (_, target) = rich.links.iter().find(|(range, _)| range.contains(&index))?;
     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    if let Target::Url(url) = target {
+    if let Link::Url(url) = target {
         response.clone().on_hover_text_at_pointer(url.as_str());
     }
-    response.clicked().then(|| target.clone())
+    response.clicked().then(|| Target::Link(target.clone()))
 }
 
 /// The index of the character under `pos` (relative to the galley).
@@ -342,7 +359,15 @@ fn gap(previous: &Block, next: &Block) -> f32 {
     let kit = |block: &Block| {
         matches!(
             block,
-            Block::Header(_) | Block::Fields(_) | Block::Context(_) | Block::Divider | Block::Buttons(_) | Block::Image { .. }
+            Block::Header(_)
+                | Block::Fields(_)
+                | Block::Context(_)
+                | Block::Divider
+                | Block::Actions(_)
+                | Block::Accessory { .. }
+                | Block::Thumb { .. }
+                | Block::Input(_)
+                | Block::Image { .. }
         )
     };
     let boxed = |block: &Block| matches!(block, Block::Code(_) | Block::Quote(_));
@@ -416,17 +441,53 @@ pub fn blocks_edited(ui: &mut Ui, ws: &Workspace, blocks: &[Block], base: Base, 
                         .sense(Sense::click()),
                 );
                 let response = response.on_hover_text(alt.as_str());
-                response.clicked().then(|| Target::Url(url.clone()))
+                response.clicked().then(|| Target::Link(Link::Url(url.clone())))
             }
-            Block::Buttons(buttons) => {
+            Block::Actions(elements) => {
+                let mut hit = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for button in buttons {
-                        block_button(ui, button, base.interactive);
+                    for element in elements {
+                        hit = hit.take().or(controls::element(ui, ws, element, base.origin, controls::MENU));
                     }
                 });
-                None
+                hit
             }
+            Block::Accessory { body, element } => {
+                let under = matches!(element.kind, Kind::Radio | Kind::Checkboxes);
+                let width = match element.kind {
+                    _ if under => 0.0,
+                    Kind::Button { .. } | Kind::Workflow { .. } => {
+                        let label = element.label.clone();
+                        ui.painter().layout_no_wrap(label, theme::bold(13.0), theme::TEXT).size().x + 24.0
+                    }
+                    Kind::Overflow => 28.0,
+                    _ => controls::MENU,
+                };
+                beside(
+                    ui,
+                    width,
+                    |ui| blocks_edited(ui, ws, body, base, false),
+                    |ui| controls::element(ui, ws, element, base.origin, controls::MENU),
+                )
+            }
+            Block::Thumb { body, url, alt } => {
+                const SIDE: f32 = 88.0;
+                beside(
+                    ui,
+                    SIDE,
+                    |ui| blocks_edited(ui, ws, body, base, false),
+                    |ui| {
+                        let image = egui::Image::new(url.as_str())
+                            .fit_to_exact_size(Vec2::splat(SIDE))
+                            .corner_radius(8)
+                            .sense(Sense::click());
+                        let response = ui.add(image).on_hover_text(alt.as_str());
+                        response.clicked().then(|| Target::Link(Link::Url(url.clone())))
+                    },
+                )
+            }
+            Block::Input(input) => controls::input(ui, ws, input, base.origin, None),
         };
         clicked = clicked.or(hit);
     }
@@ -474,27 +535,33 @@ pub fn fields_grid(ui: &mut Ui, ws: &Workspace, fields: &[Vec<Block>], base: Bas
     hit
 }
 
-/// A Block Kit button: green primary, red danger, outlined default; greyed
-/// where it can't be pressed.
-fn block_button(ui: &mut Ui, button: &Button, interactive: bool) {
-    let (fill, text, stroke) = if !interactive {
-        (theme::BUTTON_DISABLED_BG, theme::TEXT_SECONDARY, Stroke::NONE)
-    } else {
-        match button.style {
-            ButtonStyle::Primary => (theme::SEND, Color32::WHITE, Stroke::NONE),
-            ButtonStyle::Danger => (Color32::TRANSPARENT, theme::DANGER, Stroke::new(1.0, theme::BUTTON_BORDER)),
-            ButtonStyle::Default => (Color32::TRANSPARENT, theme::TEXT_STRONG, Stroke::new(1.0, theme::BUTTON_BORDER)),
-        }
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(button.label.clone(), theme::bold(13.0), text);
-    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 28.0), Sense::hover());
-    ui.painter()
-        .rect(rect, CornerRadius::same(4), fill, stroke, egui::StrokeKind::Inside);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, text);
-    super::widgets::named(response, &button.label);
+/// A section's text with its accessory, `width` wide, at the right; under
+/// the text when it has no width of its own.
+fn beside(
+    ui: &mut Ui,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> Option<Target>,
+    accessory: impl FnOnce(&mut Ui) -> Option<Target>,
+) -> Option<Target> {
+    if width == 0.0 {
+        let hit = body(ui);
+        ui.add_space(8.0);
+        return hit.or(accessory(ui));
+    }
+    let gap = 16.0;
+    let column = (ui.available_width().min(600.0) - width - gap).max(80.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let hit = ui
+            .allocate_ui(vec2(column, 0.0), |ui| {
+                ui.set_width(column);
+                ui.vertical(body).inner
+            })
+            .inner;
+        ui.add_space(gap);
+        hit.or(ui.vertical(accessory).inner)
+    })
+    .inner
 }
 
 fn code_block(ui: &mut Ui, code: &str) {

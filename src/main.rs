@@ -6,6 +6,7 @@ mod agent;
 mod app;
 mod auth;
 mod backend;
+mod blockkit;
 mod images;
 mod model;
 mod notifications;

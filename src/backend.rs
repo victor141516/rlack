@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::Credentials;
+use crate::blockkit::{Answer, Choice, Request, View, choices};
 use crate::model::{
     ActivityItem, ActivityTab, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
     Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
@@ -132,6 +133,33 @@ pub enum Command {
     /// Shares the message at `ts` of `channel` in another conversation,
     /// with `text` above it.
     Forward { channel: String, ts: String, to: Recipient, text: String },
+    /// Tells an app one of its buttons or menus was used; `key` is the
+    /// element's.
+    Act { key: String, request: Request },
+    /// Asks an app for the options of one of its menus.
+    Suggest { key: String, query: String, request: Request },
+    /// Starts a workflow; its link opens in the browser if Slack wants
+    /// something of you first.
+    StartWorkflow { key: String, url: String, request: Request },
+    /// The form an app opened: a view, or an older dialog.
+    LoadForm { id: String, dialog: bool },
+    /// Sends a form as `answers`, once the files of its fields are up.
+    SubmitForm {
+        id: String,
+        dialog: bool,
+        answers: Value,
+        files: Vec<FormFiles>,
+        token: String,
+    },
+    /// A form was closed unsent; with `root`, every one stacked on it.
+    CloseForm { id: String, root: Option<String>, dialog: bool, token: String },
+}
+
+/// The files given in a form's field.
+pub struct FormFiles {
+    pub block_id: String,
+    pub action_id: String,
+    pub files: Vec<StagedFile>,
 }
 
 /// Where a message is forwarded: a conversation, or a person whose DM may
@@ -390,6 +418,12 @@ pub enum Event {
     /// A message was forwarded to this conversation.
     Forwarded(String),
     ForwardFailed(String),
+    /// The app was told of its element used, or couldn't be.
+    Acted { key: String },
+    Suggestions { key: String, query: String, options: Vec<Choice> },
+    /// A form asked for.
+    Form(Box<View>),
+    Answered { id: String, answer: Answer },
 }
 
 /// The lists of the Threads and Drafts & sent views.
@@ -453,6 +487,11 @@ pub enum Rtm {
     DraftGone(String),
     /// You were added to a user group (`true`) or taken out.
     MyGroup { id: String, member: bool },
+    /// An app opened a form: for whoever pressed with `token`, here or in
+    /// another client.
+    ViewOpened { id: String, token: String, view: Option<Box<View>> },
+    ViewUpdated { id: String, view: Option<Box<View>> },
+    DialogOpened { id: String, token: String },
 }
 
 impl Event {
@@ -1357,6 +1396,72 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 error: format!("{error:#}"),
             }),
         },
+        Command::Act { key, request: (method, params) } => {
+            let told = client.call(method, &borrowed(&params)).await;
+            events.emit(Event::Acted { key });
+            told.context("The app didn't take that")?;
+        }
+        Command::Suggest { key, query, request: (method, params) } => {
+            let found = client.call(method, &borrowed(&params)).await;
+            events.emit(Event::Suggestions {
+                key,
+                query,
+                options: found.as_ref().map(choices).unwrap_or_default(),
+            });
+            found.context("The app sent no options")?;
+        }
+        Command::StartWorkflow { key, url, request: (method, params) } => {
+            let started = client.answer(method, &borrowed(&params)).await;
+            events.emit(Event::Acted { key });
+            let answer = started?;
+            // Connecting an account, or agreeing to what it does: only
+            // Slack's own page asks for those.
+            if answer["ok"] != true {
+                log::warn!("{method}: {}", answer["error"]);
+                open::that_detached(&url).context("opening the workflow in the browser")?;
+            }
+        }
+        Command::LoadForm { id, dialog } => {
+            let view = if dialog {
+                let value = client.call("dialog.get", &[("dialog_id", id.as_str())]).await?;
+                View::from_dialog(&id, &value["dialog"])
+            } else {
+                let value = client.call("views.get", &[("view_id", id.as_str())]).await?;
+                View::from_json(&value["view"]).context("views.get: no view")?
+            };
+            events.emit(Event::Form(Box::new(view)));
+        }
+        Command::SubmitForm { id, dialog, mut answers, files, token } => {
+            let sent = async {
+                attach_files(client, &mut answers, files).await?;
+                if dialog {
+                    let submission = answers.to_string();
+                    client.answer("dialog.submit", &[("dialog_id", id.as_str()), ("submission", submission.as_str())]).await
+                } else {
+                    let state = json!({"values": answers}).to_string();
+                    let params =
+                        [("client_token", token.as_str()), ("view_id", id.as_str()), ("state", state.as_str())];
+                    client.answer("views.submit", &params).await
+                }
+            };
+            let answer = match sent.await {
+                Ok(value) => Answer::from_json(&value),
+                Err(error) => {
+                    log::warn!("{error:#}");
+                    Answer::Refused { fields: HashMap::new(), error: Some(format!("{error:#}")) }
+                }
+            };
+            events.emit(Event::Answered { id, answer });
+        }
+        Command::CloseForm { id, root, dialog, token } => {
+            if dialog {
+                client.call("dialog.notifyCancel", &[("dialog_id", id.as_str())]).await?;
+            } else {
+                let mut params = vec![("client_token", token.as_str()), ("view_id", id.as_str())];
+                params.extend(root.as_deref().map(|root| ("root_view_id", root)));
+                client.call("views.close", &params).await?;
+            }
+        }
         Command::Download(id) => {
             let value = client.call("files.info", &[("file", id.as_str())]).await?;
             let file = FileInfo::from_json(&value["file"]).context("files.info: no file")?;
@@ -1695,12 +1800,50 @@ async fn stage_paths(events: &Events, key: String, paths: Vec<PathBuf>) -> Resul
     Ok(())
 }
 
+fn borrowed<'a>(params: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    params.iter().map(|(key, value)| (*key, value.as_str())).collect()
+}
+
+/// Uploads the files of a form's fields, for only its app to see, and
+/// writes them into `answers`.
+async fn attach_files(client: &Client, answers: &mut Value, fields: Vec<FormFiles>) -> Result<()> {
+    for field in fields {
+        let (ids, titled) = upload_bytes(client, &field.files, |_, _| {}).await?;
+        client.call("files.completeUploadExternal", &[("files", titled.as_str())]).await?;
+        answers[&field.block_id][&field.action_id]["files"] = ids.iter().map(|id| json!({"id": id})).collect();
+    }
+    Ok(())
+}
+
 /// Shares `files` in one message as the web client does: each file gets an
 /// upload URL, its bytes go there, then one `files.completeUploadExternal`
 /// posts them all with the text. Returns the new files' ids.
 async fn upload(client: &Client, events: &Events, request: &Upload) -> Result<Vec<String>> {
+    let progress = |sent, total| {
+        events.emit(Event::UploadProgress {
+            client_msg_id: request.client_msg_id.clone(),
+            sent,
+            total,
+        });
+    };
+    let (ids, shared) = upload_bytes(client, &request.files, progress).await?;
+    let blocks = request.blocks.as_ref().map(Value::to_string);
+    let mut params = vec![("files", shared.as_str()), ("channel_id", request.channel.as_str())];
+    if let Some(thread_ts) = request.thread_ts.as_deref() {
+        params.push(("thread_ts", thread_ts));
+    }
+    if let Some(blocks) = blocks.as_deref() {
+        params.push(("blocks", blocks));
+    }
+    client.call("files.completeUploadExternal", &params).await?;
+    Ok(ids)
+}
+
+/// Sends the bytes of `files` to Slack, telling `progress` how many of how
+/// many are up; their ids, and the list `files.completeUploadExternal`
+/// takes to make them files.
+async fn upload_bytes(client: &Client, files: &[StagedFile], progress: impl Fn(u64, u64)) -> Result<(Vec<String>, String)> {
     const SLICE: usize = 256 * 1024;
-    let files = &request.files;
     let total: u64 = files.iter().map(|file| file.bytes.len() as u64).sum();
     let mut sent = 0u64;
     let mut ids = Vec::with_capacity(files.len());
@@ -1717,37 +1860,28 @@ async fn upload(client: &Client, events: &Events, request: &Upload) -> Result<Ve
         let id = value["file_id"].as_str().context("files.getUploadURLExternal: no file_id")?;
         // Slices leave as the connection takes them: that is the progress.
         let bytes = bytes::Bytes::from_owner(file.bytes.clone());
-        let events = events.clone();
-        let client_msg_id = request.client_msg_id.clone();
-        let before = sent;
+        let (left, mut leaving) = mpsc::unbounded_channel();
         let slices = futures_util::stream::iter((0..length).step_by(SLICE).map(move |start| {
             let end = (start + SLICE).min(length);
-            events.emit(Event::UploadProgress {
-                client_msg_id: client_msg_id.clone(),
-                sent: before + end as u64,
-                total,
-            });
+            let _ = left.send(end as u64);
             Ok::<_, std::io::Error>(bytes.slice(start..end))
         }));
-        client
-            .upload(url, length as u64, reqwest::Body::wrap_stream(slices))
-            .await
-            .with_context(|| format!("Uploading {}", file.name))?;
+        let sending = client.upload(url, length as u64, reqwest::Body::wrap_stream(slices));
+        tokio::pin!(sending);
+        loop {
+            tokio::select! {
+                Some(end) = leaving.recv() => progress(sent + end, total),
+                done = &mut sending => {
+                    done.with_context(|| format!("Uploading {}", file.name))?;
+                    break;
+                }
+            }
+        }
         sent += length as u64;
         shared.push(json!({"id": id, "title": file.name}));
         ids.push(id.to_owned());
     }
-    let shared = Value::Array(shared).to_string();
-    let blocks = request.blocks.as_ref().map(Value::to_string);
-    let mut params = vec![("files", shared.as_str()), ("channel_id", request.channel.as_str())];
-    if let Some(thread_ts) = request.thread_ts.as_deref() {
-        params.push(("thread_ts", thread_ts));
-    }
-    if let Some(blocks) = blocks.as_deref() {
-        params.push(("blocks", blocks));
-    }
-    client.call("files.completeUploadExternal", &params).await?;
-    Ok(ids)
+    Ok((ids, Value::Array(shared).to_string()))
 }
 
 /// What the Create a channel form says when Slack refuses the name.

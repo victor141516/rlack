@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
 
 use crate::backend::{ConnState, Event, Events, Rtm};
+use crate::blockkit::View;
 use crate::model::{Conversation, Dnd, Message, NotifyPrefs, ServerDraft, User};
 use crate::slack::api::{self, Client};
 
@@ -215,6 +216,19 @@ fn parse(value: &Value) -> Option<Rtm> {
         "dnd_updated" => Rtm::Dnd(Dnd::from_json(&value["dnd_status"])),
         "draft_create" | "draft_update" => Rtm::Draft(ServerDraft::from_json(&value["draft"])?),
         "draft_delete" | "draft_send" => Rtm::DraftGone(text(&value["draft_id"])),
+        "view_opened" => Rtm::ViewOpened {
+            id: text(&value["view_id"]),
+            token: text(&value["client_token"]),
+            view: View::from_json(&value["view"]).map(Box::new),
+        },
+        "view_updated" => Rtm::ViewUpdated {
+            id: text(&value["view_id"]),
+            view: View::from_json(&value["view"]).map(Box::new),
+        },
+        "dialog_opened" => Rtm::DialogOpened {
+            id: text(&value["dialog_id"]),
+            token: text(&value["client_token"]),
+        },
         "subteam_self_added" | "subteam_self_removed" => Rtm::MyGroup {
             id: text(&value["subteam_id"]),
             member: value["type"] == "subteam_self_added",

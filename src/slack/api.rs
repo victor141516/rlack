@@ -60,8 +60,14 @@ impl Client {
         cookie_header(&self.creds)
     }
 
-    /// Calls `method` with `params`, retrying once after a rate limit.
+    /// Calls `method` with `params`; an answer of Slack's that isn't ok is
+    /// an error.
     pub async fn call(&self, method: &str, params: &[(&str, &str)]) -> Result<Value> {
+        check(self.answer(method, params).await?)
+    }
+
+    /// Slack's answer to `method`, ok or not, retrying after a rate limit.
+    pub async fn answer(&self, method: &str, params: &[(&str, &str)]) -> Result<Value> {
         // The method and its conversation, never the token.
         let channel = params.iter().find(|(key, _)| *key == "channel").map_or("", |(_, value)| *value);
         log::debug!("api {method} {channel}");
@@ -108,7 +114,7 @@ impl Client {
                 .json()
                 .await
                 .with_context(|| format!("{method}: unreadable response"))?;
-            return check(value);
+            return Ok(value);
         }
         bail!("{method}: rate limited")
     }
@@ -215,6 +221,12 @@ fn reason(method: &str) -> &'static str {
         "users.channelSections.list" => "fetchChannelSections",
         "activity.feed" => "fetchActivityFeed",
         "drafts.create" | "drafts.update" | "drafts.delete" => "MessageInput:updateDraft",
+        "blocks.actions" => "dispatch_action_to_developer",
+        "blocks.suggestions" => "get_external_select_options",
+        "chat.attachmentAction" => "user_attachment_action_dispatch",
+        "views.get" => "fetchView",
+        "views.submit" => "submit-view",
+        "views.close" => "close-view",
         _ => "api",
     }
 }

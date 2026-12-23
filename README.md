@@ -29,6 +29,7 @@ blink.
 - 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own.
 - 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
+- 🧩 Apps. Their buttons, menus and date pickers work, and the forms they open show over the window, with every kind of field.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.

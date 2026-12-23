@@ -15,6 +15,7 @@ use crate::model::{
 use crate::ui::view::{DirectoryTab, ViewState};
 
 mod drafts;
+mod forms;
 mod notify;
 
 /// The draft key (and staged files key) of the New message pane's composer.
@@ -307,6 +308,8 @@ pub struct Workspace {
     pub outbox: Outbox,
     /// The composers' texts kept on Slack as drafts.
     draft_sync: drafts::DraftSync,
+    /// What apps' buttons, menus and forms are waiting for.
+    pub apps: forms::Apps,
     /// The recipient search's query and the people Slack found for it.
     pub people: (String, Vec<String>),
     members: HashMap<String, Members>,
@@ -397,6 +400,7 @@ impl Workspace {
             followed: FollowedThreads::default(),
             outbox: Outbox::default(),
             draft_sync: drafts::DraftSync::default(),
+            apps: forms::Apps::default(),
             people: (String::new(), Vec::new()),
             members: HashMap::new(),
             wanted_members: RefCell::default(),
@@ -2179,6 +2183,12 @@ impl Workspace {
                 }
                 self.toast(format!("Couldn't forward the message: {error}"), ctx);
             }
+            Event::Acted { key } => {
+                self.apps.acting.remove(&key);
+            }
+            Event::Suggestions { key, query, options } => self.suggested(&key, &query, options),
+            Event::Form(view) => self.form_loaded(*view, ctx),
+            Event::Answered { id, answer } => self.form_answered(&id, answer, ctx),
         }
     }
 
@@ -2452,6 +2462,9 @@ impl Workspace {
                     self.my_groups.remove(&id);
                 }
             }
+            Rtm::ViewOpened { id, token, view } => self.form_opened(id, &token, view.map(|view| *view), false, ctx),
+            Rtm::ViewUpdated { id, view } => self.form_updated(id, view.map(|view| *view), ctx),
+            Rtm::DialogOpened { id, token } => self.form_opened(id, &token, None, true, ctx),
         }
     }
 

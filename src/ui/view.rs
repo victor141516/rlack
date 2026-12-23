@@ -164,8 +164,37 @@ pub enum DraftsTab {
     Sent,
 }
 
+/// A form an app opened, over the window: what is filled in is kept by
+/// [`super::controls`].
+pub struct Form {
+    pub view: crate::blockkit::View,
+    /// On its way to the app.
+    pub busy: bool,
+    /// What is wrong with its fields, by block, and with it in general.
+    pub errors: HashMap<String, String>,
+    pub error: Option<String>,
+    /// Scroll to the first field with an error.
+    pub reveal: bool,
+}
+
+impl Form {
+    pub fn new(view: crate::blockkit::View) -> Self {
+        Self {
+            view,
+            busy: false,
+            errors: HashMap::new(),
+            error: None,
+            reveal: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ViewState {
+    /// The forms apps opened, each over the one before.
+    pub forms: Vec<Form>,
+    /// An app's element used, waiting for "Are you sure?".
+    pub confirm_use: Option<crate::blockkit::Interaction>,
     pub drafts: HashMap<String, Draft>,
     /// `pane:ts` → (message version, width, height).
     pub heights: HashMap<String, (u32, f32, f32)>,

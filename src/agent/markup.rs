@@ -6,7 +6,7 @@ use chrono::{Local, SecondsFormat, TimeZone};
 use serde_json::{Map, Value, json};
 
 use crate::model::{ConvKind, Conversation, FileInfo, Message, User, ts_seconds};
-use crate::richtext::{Block, Inline};
+use crate::richtext::{self, Block, Inline};
 use crate::workspace::Workspace;
 
 /// Where a text mentions somebody or a channel: `<@U123>`, `<@U123|Ana>`,
@@ -102,8 +102,11 @@ pub fn groups(message: &Message) -> Vec<String> {
 fn named_in(message: &Message, pick: impl Fn(&Inline) -> Option<String>) -> Vec<String> {
     let mut ids = Vec::new();
     let mut take = |inlines: &[Inline]| ids.extend(inlines.iter().filter_map(&pick));
-    let attached = message.attachments.iter().flat_map(|attachment| attachment.pretext.iter().chain(&attachment.body));
-    for block in message.blocks.iter().chain(attached) {
+    let attached = message
+        .attachments
+        .iter()
+        .flat_map(|attachment| attachment.pretext.iter().chain(richtext::text_blocks(&attachment.body)));
+    for block in richtext::text_blocks(&message.blocks).chain(attached) {
         match block {
             Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Header(inlines) | Block::Context(inlines) => {
                 take(inlines);

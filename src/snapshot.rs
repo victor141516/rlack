@@ -47,7 +47,9 @@
 //!   conversation has loaded, each after the last one's has.
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
 //!   the keys; `right:x,y` with the right button, `drag:x,y:x,y` drags
-//!   from the one point to the other, and `;` runs several in turn.
+//!   from the one point to the other, `type:text` types, `key:ctrl+Enter`
+//!   presses, `scroll:-300` turns the wheel, `wait:3` waits that many
+//!   seconds, and `;` runs several in turn.
 //! - `RLACK_SAVE_DRAFTS=1` lets the composers' text go to Slack as drafts
 //!   (snapshots keep it to themselves otherwise).
 //! - `RLACK_NOTIFY=1` shows desktop notifications (snapshots show none
@@ -390,15 +392,7 @@ fn inputs() -> Vec<Vec<egui::Event>> {
         .map(|keys| {
             keys.split(',')
                 .filter_map(parse_key)
-                .map(|(modifiers, key)| {
-                    vec![egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    }]
-                })
+                .map(key_press)
                 .collect()
         })
         .unwrap_or_default();
@@ -435,13 +429,37 @@ fn inputs() -> Vec<Vec<egui::Event>> {
                 let which = if kind == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                 // Moving there first, a frame ahead, for the target to be hovered.
                 inputs.push(vec![egui::Event::PointerMoved(pos)]);
-                inputs.push(vec![button(pos, which, true), button(pos, which, false)]);
+                // Pressed and let go in frames of their own, as a hand does:
+                // egui closes a popup opened by both in one.
+                inputs.push(vec![button(pos, which, true)]);
+                inputs.push(vec![button(pos, which, false)]);
             }
+            "type" => inputs.push(vec![egui::Event::Text(at.to_owned())]),
+            "key" => inputs.extend(parse_key(at).map(key_press)),
+            "scroll" => inputs.push(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, at.parse().unwrap_or_default()),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            // Steps are half a second apart.
+            "wait" => inputs.extend((0..2 * at.parse().unwrap_or(1)).map(|_| Vec::new())),
             _ => log::warn!("RLACK_CLICK: unknown step {step}"),
         }
     }
     inputs.reverse();
     inputs
+}
+
+fn key_press((modifiers, key): (egui::Modifiers, egui::Key)) -> Vec<egui::Event> {
+    vec![egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }]
 }
 
 /// `alt+down` as egui's modifiers and key.

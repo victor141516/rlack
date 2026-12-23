@@ -9,9 +9,10 @@ use egui::{
 };
 
 use super::Action;
-use super::text::{self, Base, Target};
+use super::text::{self, Base, Link, Target};
 use super::view::{ForwardForm, PickerTarget, ViewState};
 use super::{attachments, format, profile, widgets};
+use crate::blockkit::{self, Origin, Service};
 use crate::model::{Attachment, FileInfo, Message, SharedMessage};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
@@ -498,19 +499,11 @@ fn header(
 }
 
 fn body(ui: &mut Ui, ws: &Workspace, channel: &str, message: &Message, system: bool, actions: &mut Vec<Action>) {
-    // Only apps' messages carry buttons that work.
-    let interactive = message.bot_id.is_some() || message.bot.is_some();
-    let base = if message.pending || system {
-        Base {
-            color: theme::MUTED,
-            interactive,
-            ..Base::BODY
-        }
-    } else {
-        Base {
-            interactive,
-            ..Base::BODY
-        }
+    let origin = origin(channel, message, None);
+    let base = Base {
+        color: if message.pending || system { theme::MUTED } else { theme::TEXT },
+        origin: origin.as_ref(),
+        ..Base::BODY
     };
     if let Some(target) = text::blocks_edited(ui, ws, &message.blocks, base, message.edited) {
         actions.push(target_action(target));
@@ -540,7 +533,8 @@ fn body(ui: &mut Ui, ws: &Workspace, channel: &str, message: &Message, system: b
     }
     for attachment in &message.attachments {
         ui.add_space(8.0);
-        attachment_ui(ui, ws, attachment, base, actions);
+        let origin = self::origin(channel, message, Some(attachment));
+        attachment_ui(ui, ws, attachment, Base { origin: origin.as_ref(), ..base }, actions);
     }
     if !message.reactions.is_empty() {
         ui.add_space(6.0);
@@ -548,11 +542,39 @@ fn body(ui: &mut Ui, ws: &Workspace, channel: &str, message: &Message, system: b
     }
 }
 
+/// Where the elements of a message (or of one of its attachments) are, for
+/// their app: only apps' messages have elements that work.
+fn origin(channel: &str, message: &Message, attachment: Option<&Attachment>) -> Option<Origin> {
+    let blocks = attachment.map_or(&message.blocks, |attachment| &attachment.body);
+    if blockkit::elements(blocks).is_empty() {
+        return None;
+    }
+    Some(Origin::Message {
+        channel: channel.to_owned(),
+        ts: message.ts.clone(),
+        thread_ts: message.thread_ts.clone(),
+        ephemeral: message.ephemeral,
+        attachment: attachment.map(|attachment| (attachment.id.clone(), attachment.callback_id.clone())),
+        function: message.function.clone(),
+        service: Service {
+            bot: message.bot_id.clone()?,
+            team: message.app_team.clone(),
+            app: message.app_id.clone().unwrap_or_default(),
+            bot_user: message.user.clone().unwrap_or_default(),
+        },
+    })
+}
+
 pub fn target_action(target: Target) -> Action {
     match target {
-        Target::Url(url) => Action::OpenUrl(url),
-        Target::User(user) => Action::OpenDm(user),
-        Target::Channel(channel) => Action::Open(channel),
+        Target::Use(interaction) => Action::Use(interaction),
+        Target::Suggest(interaction) => Action::Suggest(interaction),
+        Target::SearchPeople(query) => Action::SearchPeople(query),
+        Target::SearchChannels(query) => Action::BrowseChannels(query),
+        Target::Do(action) => *action,
+        Target::Link(Link::Url(url)) => Action::OpenUrl(url),
+        Target::Link(Link::User(user)) => Action::OpenDm(user),
+        Target::Link(Link::Channel(channel)) => Action::Open(channel),
     }
 }
 
@@ -785,12 +807,12 @@ fn file_ui(ui: &mut Ui, ws: &Workspace, message: &Message, file: &FileInfo, acti
 }
 
 /// Text inside attachments: Slack's quieter 13px.
-const ATTACHMENT_TEXT: Base = Base {
+const ATTACHMENT_TEXT: Base<'static> = Base {
     size: 13.0,
     color: theme::TEXT_SECONDARY,
     line_height: 18.0,
     heavy: false,
-    interactive: false,
+    origin: None,
 };
 
 /// Paints `url` filling `rect` without stretching (CSS `object-fit: cover`).
@@ -986,7 +1008,7 @@ fn attachment_ui(ui: &mut Ui, ws: &Workspace, attachment: &Attachment, base: Bas
         && attachment.title.is_empty()
         && attachment.service_name.is_empty()
         && attachment.author.is_empty()
-        && attachment.body.iter().all(|block| matches!(block, crate::richtext::Block::Buttons(_)));
+        && attachment.body.iter().all(|block| matches!(block, crate::richtext::Block::Actions(_)));
     let top = ui.cursor().top();
     let left = ui.cursor().left();
     ui.horizontal_top(|ui| {
@@ -1405,7 +1427,7 @@ pub fn editable_mentions(ws: &Workspace, message: &Message) -> Vec<(String, Stri
             _ => None,
         }));
     };
-    for block in &message.blocks {
+    for block in crate::richtext::text_blocks(&message.blocks) {
         match block {
             Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
                 take(inlines);

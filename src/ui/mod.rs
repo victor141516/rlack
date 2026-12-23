@@ -7,10 +7,12 @@ pub mod attachments;
 pub mod browse;
 pub mod channel;
 pub mod composer;
+pub mod controls;
 pub mod details;
 pub mod drafts;
 pub mod files;
 pub mod format;
+pub mod forms;
 pub mod forward;
 pub mod login;
 pub mod message;
@@ -34,6 +36,7 @@ pub mod widgets;
 use egui::{Align, Align2, CornerRadius, Frame, Layout, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 use crate::app::{App, AppAction};
+use crate::blockkit::{self, Interaction};
 use crate::theme;
 use crate::workspace::{Pane, Status, Workspace};
 use view::{Modal, NewChannel, PickerTarget, SidebarMode, ViewState};
@@ -146,6 +149,15 @@ pub enum Action {
     /// Turns notifications for a thread's replies on or off.
     SubscribeThread { channel: String, thread_ts: String, on: bool },
     Forward { channel: String, ts: String, to: crate::backend::Recipient, text: String },
+    /// An app's button or menu was used, and maybe confirmed.
+    Use(Box<Interaction>),
+    Confirmed(Box<Interaction>),
+    /// Asks an app for its menu's options for the text typed in it.
+    Suggest(Box<Interaction>),
+    /// Sends the form with this id.
+    SubmitForm(String),
+    /// Closes the form on top, or all of them.
+    CloseForm { all: bool },
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -209,11 +221,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ws.view = view;
     let ctx = ui.ctx().clone();
     for action in actions {
+        own_forms(ws, &action, None);
         apply(ws, action, &ctx);
     }
     app.apply(app_actions, &ctx);
     if let Some(ws) = app.workspaces.get_mut(app.active) {
         ws.track_place();
+    }
+}
+
+/// The form an app opens for an element shows over the window it is in.
+fn own_forms(ws: &mut Workspace, action: &Action, window: Option<&(String, String)>) {
+    if matches!(action, Action::Use(_)) {
+        ws.view.overlay_owner = window.cloned();
     }
 }
 
@@ -260,6 +280,7 @@ fn overlays(
         confirm_delete(ui, view, actions);
         forward::show(ui.ctx(), ws, view, actions);
         profile::show(ui.ctx(), ws, view, actions);
+        forms::show(ui.ctx(), ws, view, actions);
         attachments::viewer(ui.ctx(), view, actions);
     }
     if window.is_none() {
@@ -300,6 +321,7 @@ pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
                 ui.input(|input| input.viewport().close_requested())
             });
             for action in actions {
+                own_forms(ws, &action, Some(&key));
                 apply(ws, action, ctx);
             }
             if closed {
@@ -657,6 +679,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::React { channel, ts, name } => ws.toggle_reaction(&channel, &ts, &name),
         Action::Edit { channel, ts, text, mentions } => ws.edit(&channel, &ts, &text, &mentions),
         Action::Delete { channel, ts } => ws.delete(&channel, &ts),
+        Action::OpenUrl(url) if blockkit::is_workflow_link(&url) => ws.start_workflow(&url, url.clone(), None),
         Action::OpenUrl(url) => {
             if let Err(error) = open::that_detached(&url) {
                 log::warn!("opening {url}: {error}");
@@ -711,6 +734,11 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::MarkUnread { channel, ts } => ws.mark_unread(&channel, &ts),
         Action::SubscribeThread { channel, thread_ts, on } => ws.set_thread_subscription(&channel, &thread_ts, on),
         Action::Forward { channel, ts, to, text } => ws.forward(&channel, &ts, to, &text),
+        Action::Use(interaction) => ws.interact(*interaction, ctx),
+        Action::Confirmed(interaction) => ws.act(&interaction, ctx),
+        Action::Suggest(interaction) => ws.suggest(&interaction),
+        Action::SubmitForm(id) => ws.submit_form(&id, ctx),
+        Action::CloseForm { all } => ws.close_form(all, ctx),
         Action::Picker(target, pos) => {
             ws.view.picker_query.clear();
             ws.view.picker = Some((target, pos));
