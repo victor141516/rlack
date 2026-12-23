@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::Credentials;
 use crate::blockkit::{Answer, Choice, Request, View, choices};
 use crate::model::{
-    ActivityItem, ActivityTab, AppCommand, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
-    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
+    ActivityItem, ActivityTab, AppCommand, Bookmark, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
+    Notify, NotifyPrefs, Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
     commands_from_json,
 };
 use crate::slack::api::{self, Client};
@@ -122,6 +122,20 @@ pub enum Command {
     DeleteDraft(String),
     /// Schedules a message, or moves one to another time.
     Schedule(Box<Schedule>),
+    /// What is pinned in a conversation, and its bookmarks.
+    LoadPins(String),
+    LoadBookmarks(String),
+    /// Pins a message, `by` yourself, or un-pins it.
+    Pin { channel: String, ts: String, by: Option<String> },
+    /// Adds a bookmark, or changes the one `id` names.
+    SaveBookmark {
+        channel: String,
+        id: Option<String>,
+        title: String,
+        link: String,
+        emoji: Option<String>,
+    },
+    RemoveBookmark { channel: String, id: String },
     /// The recent messages of `user` (yourself), for the Sent tab.
     LoadSent { user: String },
     /// Every message in your Saved list.
@@ -452,6 +466,10 @@ pub enum Event {
     /// A composer's draft as Slack keeps it now, or the save that failed.
     DraftSaved { key: String, draft: ServerDraft },
     Scheduled(Box<ServerDraft>),
+    Pins { channel: String, pins: Vec<Pin> },
+    /// A message pinned by someone, or no longer pinned.
+    Pinned { channel: String, ts: String, by: Option<String> },
+    Bookmarks { channel: String, bookmarks: Vec<Bookmark> },
     NotScheduled { request: Box<Schedule>, error: String },
     DraftNotSaved { key: String, error: String },
     SentMessages(Vec<SearchHit>),
@@ -546,6 +564,9 @@ pub enum Rtm {
     DialogOpened { id: String, token: String },
     /// Apps came, went or changed what they offer.
     AppsChanged,
+    Pinned { channel: String, ts: String, by: Option<String> },
+    /// A conversation's bookmarks changed.
+    Bookmarks(String),
 }
 
 impl Event {
@@ -1674,6 +1695,55 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 }),
             }
         }
+        // Some conversations have neither: nothing to tell.
+        Command::LoadPins(channel) => match client.call("pins.list", &[("channel", channel.as_str())]).await {
+            Ok(value) => {
+                let pins = value["items"].as_array().into_iter().flatten().filter_map(Pin::from_json).collect();
+                events.emit(Event::Pins { channel, pins });
+            }
+            Err(error) => log::warn!("the pins of {channel}: {error:#}"),
+        },
+        Command::LoadBookmarks(channel) => match bookmarks(client, &channel).await {
+            Ok(bookmarks) => events.emit(Event::Bookmarks { channel, bookmarks }),
+            Err(error) => log::warn!("the bookmarks of {channel}: {error:#}"),
+        },
+        Command::Pin { channel, ts, by } => {
+            let method = if by.is_some() { "pins.add" } else { "pins.remove" };
+            client
+                .call(method, &[("channel", channel.as_str()), ("timestamp", ts.as_str())])
+                .await
+                .context(if by.is_some() { "Couldn't pin the message" } else { "Couldn't un-pin the message" })?;
+            events.emit(Event::Pinned { channel, ts, by });
+        }
+        Command::SaveBookmark { channel, id, title, link, emoji } => {
+            let mut params = vec![
+                ("channel", channel.as_str()),
+                ("title", title.as_str()),
+                ("link", link.as_str()),
+                ("emoji", emoji.as_deref().unwrap_or_default()),
+            ];
+            let method = match &id {
+                Some(id) => {
+                    params.push(("bookmark", id.as_str()));
+                    "bookmarks.edit"
+                }
+                None => {
+                    params.push(("type", "link"));
+                    "bookmarks.add"
+                }
+            };
+            client.call(method, &params).await.context("Couldn't save the bookmark")?;
+            let bookmarks = bookmarks(client, &channel).await?;
+            events.emit(Event::Bookmarks { channel, bookmarks });
+        }
+        Command::RemoveBookmark { channel, id } => {
+            client
+                .call("bookmarks.remove", &[("channel", channel.as_str()), ("bookmark", id.as_str())])
+                .await
+                .context("Couldn't remove the bookmark")?;
+            let bookmarks = bookmarks(client, &channel).await?;
+            events.emit(Event::Bookmarks { channel, bookmarks });
+        }
         Command::Schedule(request) => match schedule(client, &request).await {
             Ok(draft) => events.emit(Event::Scheduled(Box::new(draft))),
             Err(error) => events.emit(Event::NotScheduled { request, error: format!("{error:#}") }),
@@ -1919,6 +1989,14 @@ async fn attach_files(client: &Client, answers: &mut Value, fields: Vec<FormFile
         answers[&field.block_id][&field.action_id]["files"] = ids.iter().map(|id| json!({"id": id})).collect();
     }
     Ok(())
+}
+
+/// A conversation's bookmarks and folders, in their order.
+async fn bookmarks(client: &Client, channel: &str) -> Result<Vec<Bookmark>> {
+    let value = client.call("bookmarks.list", &[("channel", channel), ("include_folders", "true")]).await?;
+    let mut listed: Vec<&Value> = value["bookmarks"].as_array().into_iter().flatten().collect();
+    listed.sort_by_key(|bookmark| bookmark["rank"].as_str().unwrap_or_default());
+    Ok(listed.into_iter().filter_map(Bookmark::from_json).collect())
 }
 
 /// Uploads `files` without sharing them anywhere yet; their ids.

@@ -24,7 +24,7 @@ egui_extras = { version = "0.38", features = ["image", "svg", "gif", "webp", "da
 arboard = "3.7"
 # The date type of egui_extras' date picker ("Jump to a specific date").
 jiff = { version = "1", default-features = false, features = ["std"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "gif", "webp"] }
 # Async runtime for the backend thread (HTTP API and the real-time socket).
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "fs"] }
 # The local MCP server for AI agents, and its pictures' encoding.

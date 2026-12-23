@@ -216,6 +216,15 @@ fn parse(value: &Value) -> Option<Rtm> {
         "dnd_updated" => Rtm::Dnd(Dnd::from_json(&value["dnd_status"])),
         "draft_create" | "draft_update" => Rtm::Draft(ServerDraft::from_json(&value["draft"])?),
         "draft_delete" | "draft_send" => Rtm::DraftGone(text(&value["draft_id"])),
+        "pin_added" | "pin_removed" => Rtm::Pinned {
+            channel: text(&value["channel_id"]),
+            ts: text(&value["item"]["message"]["ts"]),
+            by: (value["type"] == "pin_added").then(|| text(&value["user"])),
+        },
+        "bookmark_added" | "bookmark_updated" | "bookmark_removed" => {
+            let named = [&value["bookmark"]["channel_id"], &value["channel_id"], &value["channel"]];
+            Rtm::Bookmarks(named.into_iter().find_map(|channel| channel.as_str())?.to_owned())
+        }
         "view_opened" => Rtm::ViewOpened {
             id: text(&value["view_id"]),
             token: text(&value["client_token"]),

@@ -147,6 +147,8 @@ pub const SUGGESTION_SELECTED: Color32 = Color32::from_rgb(0x35, 0x37, 0x3b);
 pub const SEARCH_HIGHLIGHT: Color32 = Color32::from_rgb(0x5c, 0x4a, 0x14);
 /// Behind a message you saved: Slack's blue at 8% over `MAIN_BG`.
 pub const SAVED_BG: Color32 = Color32::from_rgb(0x1a, 0x27, 0x2f);
+/// Behind a pinned message: Slack's yellow at 6% over `MAIN_BG`.
+pub const PINNED_BG: Color32 = Color32::from_rgb(0x27, 0x26, 0x22);
 /// A Saved view item under the pointer, and the one open beside the list.
 pub const SAVED_ITEM_HOVER: Color32 = Color32::from_rgb(0x2d, 0x2f, 0x32);
 pub const SAVED_ITEM_OPEN: Color32 = Color32::from_rgb(0x32, 0x2d, 0x22);
@@ -344,6 +346,8 @@ fastframe_icons::icons! {
         SplitView => "columns-2",
         Paintbrush => "paintbrush",
         Eye => "eye",
+        Pin => "pin",
+        Folder => "folder",
     }
 }
 

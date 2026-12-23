@@ -9,7 +9,7 @@ use egui::{
 use super::composer::{self, Spec};
 use super::message::{self, Row};
 use super::view::ViewState;
-use super::{Action, widgets};
+use super::{Action, shelf, widgets};
 use crate::backend::ConnState;
 use crate::model::{ConvKind, Conversation, Message, Notify};
 use crate::theme::{self, Icon};
@@ -41,10 +41,14 @@ pub fn conversation(
     actions: &mut Vec<Action>,
 ) {
     let conversation = ws.conversation(channel);
-    header(ui, ws, conversation, channel, split, actions);
+    header(ui, ws, view, conversation, channel, split, actions);
     jump_picker(ui.ctx(), view);
     if ws.conn != ConnState::Connected {
         banner(ui, ws.conn);
+    }
+    if !split && shelf::shows_pins(ws, view, channel) {
+        shelf::pins(ui, ws, channel, actions);
+        return;
     }
 
     let placeholder = match conversation {
@@ -86,6 +90,7 @@ pub fn conversation(
 fn header(
     ui: &mut Ui,
     ws: &Workspace,
+    view: &mut ViewState,
     conversation: Option<&Conversation>,
     channel: &str,
     split: bool,
@@ -190,27 +195,7 @@ fn header(
         return;
     }
 
-    // Tabs: Messages (the only one), underlined.
-    let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    let label = ui
-        .painter()
-        .layout_no_wrap("Messages".into(), theme::bold(14.0), theme::TEXT_STRONG);
-    let start = tabs.left() + 16.0;
-    widgets::paint_icon(ui, Icon::MessageCircle, pos2(start + 8.0, tabs.center().y), 15.0, theme::TEXT_STRONG);
-    let label_width = label.size().x;
-    ui.painter().galley(
-        pos2(start + 22.0, tabs.center().y - label.size().y / 2.0),
-        label,
-        theme::TEXT_STRONG,
-    );
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            pos2(start - 4.0, tabs.bottom() - 2.0),
-            pos2(start + 22.0 + label_width + 6.0, tabs.bottom()),
-        ),
-        CornerRadius::same(1),
-        theme::TEXT_STRONG,
-    );
+    shelf::tabs(ui, ws, view, channel, actions);
     widgets::hline(ui, theme::DIVIDER);
 }
 

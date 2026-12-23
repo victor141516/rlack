@@ -9,13 +9,14 @@ use crate::backend::{
     Backend, ChannelQuery, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload,
 };
 use crate::model::{
-    ActivityItem, ActivityTab, AppCommand, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
-    Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
+    ActivityItem, ActivityTab, AppCommand, Bookmark, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
+    Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
 };
 use crate::ui::view::{DirectoryTab, ViewState};
 
 pub mod commands;
 pub mod schedule;
+mod shelf;
 mod drafts;
 mod forms;
 mod notify;
@@ -298,6 +299,10 @@ pub struct Workspace {
     pub typing: HashMap<String, Vec<Typist>>,
     pub view: ViewState,
     pub toast: Option<(String, f64)>,
+    /// By conversation, of those opened: what is pinned there, the last
+    /// first, and its bookmarks.
+    pins: HashMap<String, Vec<Pin>>,
+    bookmarks: HashMap<String, Vec<Bookmark>>,
     pub pane: Pane,
     pub directory: Directory,
     pub everyone: Everyone,
@@ -393,6 +398,8 @@ impl Workspace {
             typing: HashMap::new(),
             view: ViewState::default(),
             toast: None,
+            pins: HashMap::new(),
+            bookmarks: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
             everyone: Everyone::default(),
@@ -628,6 +635,7 @@ impl Workspace {
             conversation.is_open = true;
         }
         self.load_history(channel);
+        self.load_shelf(channel);
         if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
             self.thread = None;
         }
@@ -2051,6 +2059,7 @@ impl Workspace {
                     self.was_offline = false;
                     // Drafts written elsewhere meanwhile.
                     self.backend.send(Command::LoadDrafts);
+                    self.reload_shelves();
                     // Catch up on what arrived while we were away: the
                     // conversation on screen now, the others once opened.
                     for (channel, history) in &mut self.histories {
@@ -2136,6 +2145,13 @@ impl Workspace {
             Event::DraftSaved { key, draft } => self.draft_saved(&key, draft),
             Event::DraftNotSaved { key, error } => self.draft_not_saved(&key, &error),
             Event::Scheduled(draft) => self.message_scheduled(*draft, ctx),
+            Event::Pins { channel, pins } => {
+                self.pins.insert(channel, pins);
+            }
+            Event::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
+            Event::Bookmarks { channel, bookmarks } => {
+                self.bookmarks.insert(channel, bookmarks);
+            }
             Event::NotScheduled { request, error } => self.not_scheduled(*request, &error, ctx),
             Event::SentMessages(hits) => {
                 self.outbox.sent = hits;
@@ -2483,6 +2499,8 @@ impl Workspace {
                 self.keep_listed(draft);
             }
             Rtm::DraftGone(id) => self.draft_gone(&id),
+            Rtm::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
+            Rtm::Bookmarks(channel) => self.bookmarks_changed(channel),
             Rtm::MyGroup { id, member } => {
                 if member {
                     self.my_groups.insert(id);

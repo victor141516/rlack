@@ -24,6 +24,7 @@ pub mod rail;
 pub mod saved;
 pub mod schedule;
 pub mod search;
+pub mod shelf;
 pub mod sidebar;
 pub mod text;
 pub mod textmenu;
@@ -135,6 +136,10 @@ pub enum Action {
     Reschedule { id: String, at: i64 },
     SendScheduled(String),
     Unschedule { id: String, channel: String, thread_ts: Option<String> },
+    /// Pins a message for everyone in its conversation, or un-pins it.
+    Pin { channel: String, ts: String, on: bool },
+    SaveBookmark(Box<view::BookmarkForm>),
+    RemoveBookmark { channel: String, id: String },
     ShowSaved,
     /// Opens a saved message beside the Saved list (Slack's split view).
     OpenSaved { channel: String, ts: String },
@@ -308,6 +313,7 @@ fn overlays(
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
+        shelf::show(ui.ctx(), view, actions);
         saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
@@ -563,6 +569,7 @@ fn toast(ui: &mut Ui, ws: &mut Workspace) {
 pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
     match action {
         Action::Open(channel) => {
+            ws.view.pins = None;
             // A conversation goes with the channel list, as in Slack.
             if ws.view.sidebar == view::SidebarMode::Files {
                 ws.view.sidebar = view::SidebarMode::Home;
@@ -708,7 +715,13 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         }
         Action::OpenUrl(url) if blockkit::is_workflow_link(&url) => ws.start_workflow(&url, url.clone(), None),
         Action::OpenUrl(url) => {
-            if let Err(error) = open::that_detached(&url) {
+            if let Some((channel, ts, thread_ts)) = ws.own_link(&url) {
+                let place = match ts {
+                    Some(ts) => Action::OpenResult { channel, ts, thread_ts },
+                    None => Action::Open(channel),
+                };
+                apply(ws, place, ctx);
+            } else if let Err(error) = open::that_detached(&url) {
                 log::warn!("opening {url}: {error}");
             }
         }
@@ -723,6 +736,14 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Schedule { channel, thread_ts, at } => ws.schedule(&channel, thread_ts.as_deref(), at),
         Action::Reschedule { id, at } => ws.reschedule(&id, at),
         Action::SendScheduled(id) => ws.send_scheduled(&id),
+        Action::Pin { channel, ts, on } => ws.pin(&channel, &ts, on),
+        Action::SaveBookmark(form) => {
+            let view::BookmarkForm { channel, id, link, title, emoji } = *form;
+            ws.backend.send(crate::backend::Command::SaveBookmark { channel, id, title, link, emoji });
+        }
+        Action::RemoveBookmark { channel, id } => {
+            ws.backend.send(crate::backend::Command::RemoveBookmark { channel, id });
+        }
         Action::Unschedule { id, channel, thread_ts } => {
             ws.unschedule(&id, ctx);
             apply(ws, Action::OpenDraft { channel, thread_ts, saved: None }, ctx);

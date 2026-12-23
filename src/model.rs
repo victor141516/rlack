@@ -517,6 +517,60 @@ impl SharedMessage {
     }
 }
 
+/// A message pinned in a conversation (`pins.list`), and by whom.
+#[derive(Clone, Debug)]
+pub struct Pin {
+    pub message: Message,
+    pub by: String,
+}
+
+impl Pin {
+    /// `None` for the files Slack once let people pin on their own.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            message: Message::from_json(&value["message"])?,
+            by: value["created_by"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+}
+
+/// A link at the top of a conversation (`bookmarks.list`), or a folder of
+/// them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bookmark {
+    pub id: String,
+    pub title: String,
+    pub link: String,
+    /// `:name:`
+    pub emoji: Option<String>,
+    /// The site's icon.
+    pub icon: Option<String>,
+    pub folder: bool,
+    /// The folder it is in.
+    pub parent: Option<String>,
+}
+
+impl Bookmark {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let given = |key: &str| value[key].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+        let folder = value["type"] == "folder";
+        let link = given("link");
+        // Apps' shortcuts among them have nowhere to go from here.
+        if link.is_none() && !folder {
+            return None;
+        }
+        Some(Self {
+            id: given("id")?,
+            title: richtext::decode_entities(&given("title").unwrap_or_default()),
+            link: richtext::decode_entities(&link.unwrap_or_default()),
+            emoji: given("emoji"),
+            icon: given("icon_url"),
+            folder,
+            parent: given("parent_id"),
+        })
+    }
+}
+
 /// A message in your Saved list (`saved.list`): where it is, and when
 /// Slack reminds you of it (Unix seconds; 0 for no reminder).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -654,6 +708,8 @@ pub struct Message {
     pub function: Option<String>,
     /// Only you see it.
     pub ephemeral: bool,
+    /// Who pinned it where it is, if it is pinned.
+    pub pinned_by: Option<String>,
     /// Sent from here and not yet confirmed.
     pub pending: bool,
     /// Sending failed; the text stays so it can be retried.
@@ -761,6 +817,10 @@ impl Message {
             app_team: value["bot_profile"]["team_id"].as_str().or_else(|| value["team"].as_str()).map(str::to_owned),
             function: value["function_execution_id"].as_str().map(str::to_owned),
             ephemeral: value["is_ephemeral"] == true,
+            pinned_by: value["pinned_to"]
+                .as_array()
+                .filter(|places| !places.is_empty())
+                .map(|_| value["pinned_info"]["pinned_by"].as_str().unwrap_or_default().to_owned()),
             pending: false,
             failed: false,
             version: 0,

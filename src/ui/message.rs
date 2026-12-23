@@ -42,9 +42,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     let background = ui.painter().add(Shape::Noop);
     let system = false;
     let saved = ws.saved_due(row.channel, &message.ts);
-    // A saved message stands on its own, under its marker, as does one only
-    // you see.
-    let compact = row.compact && saved.is_none() && !message.ephemeral;
+    // A saved message stands on its own, under its marker, as does a pinned
+    // one and one only you see.
+    let compact = row.compact && saved.is_none() && !message.ephemeral && message.pinned_by.is_none();
     let pad_top = if compact { 4.0 } else { 8.0 };
     let pad_bottom = if compact { 4.0 } else { 8.0 };
 
@@ -62,6 +62,18 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     }
     if message.ephemeral {
         ephemeral_line(&mut content, left + GUTTER + AVATAR, row.channel, message, actions);
+    }
+    if let Some(by) = &message.pinned_by {
+        let (line, _) = content.allocate_exact_size(vec2(content.available_width(), 20.0), Sense::hover());
+        let icon = pos2(left + GUTTER + AVATAR - 7.0, line.center().y);
+        widgets::paint_icon(&content, Icon::Pin, icon, 13.0, theme::MUTED);
+        content.painter().text(
+            line.left_center(),
+            Align2::LEFT_CENTER,
+            super::shelf::pinned_by(ws, by),
+            theme::regular(13.0),
+            theme::MUTED,
+        );
     }
     let header_top = content.cursor().top();
 
@@ -140,6 +152,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
         Some(theme::MESSAGE_HIGHLIGHT)
     } else if saved.is_some() {
         Some(theme::SAVED_BG)
+    } else if message.pinned_by.is_some() {
+        Some(theme::PINNED_BG)
     } else if hovered {
         Some(theme::MESSAGE_HOVER)
     } else {
@@ -307,6 +321,7 @@ enum Act {
     Edit,
     MarkUnread,
     Save(bool),
+    Pin(bool),
     /// A reminder at this Unix time.
     Remind(i64),
     /// Notifications for the thread's replies on or off.
@@ -334,6 +349,7 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
         }
         Act::MarkUnread => actions.push(Action::MarkUnread { channel, ts }),
         Act::Save(on) => actions.push(Action::Save { channel, ts, on }),
+        Act::Pin(on) => actions.push(Action::Pin { channel, ts, on }),
         Act::Remind(due) => actions.push(Action::Remind { channel, ts, due }),
         Act::Replies(on) => {
             if let Some(thread_ts) = message.thread_ts.clone() {
@@ -369,6 +385,9 @@ fn shortcut(ui: &Ui, row: &Row<'_>, own: bool, saved: bool) -> Option<Act> {
         }
         if input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::S) {
             return Some(Act::Save(!saved));
+        }
+        if input.consume_key(Modifiers::NONE, Key::P) {
+            return Some(Act::Pin(message.pinned_by.is_none()));
         }
         if own && input.consume_key(Modifiers::NONE, Key::E) {
             return Some(Act::Edit);
@@ -1413,6 +1432,17 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
     }
     if item(ui, Icon::Format, "Copy message", "Ctrl+C") {
         act = Some(Act::CopyText);
+    }
+    menu_divider(ui);
+    let pinned = message.pinned_by.is_some();
+    let label = match (pinned, ws.conversation(row.channel).is_some_and(|c| c.is_channel())) {
+        (false, true) => "Pin to channel",
+        (true, true) => "Un-pin from channel",
+        (false, false) => "Pin to this conversation",
+        (true, false) => "Un-pin from this conversation",
+    };
+    if item(ui, Icon::Pin, label, "P") {
+        act = Some(Act::Pin(!pinned));
     }
     let shortcuts: Vec<(usize, &Shortcut)> =
         ws.shortcuts.iter().enumerate().filter(|(_, shortcut)| shortcut.on_message).collect();

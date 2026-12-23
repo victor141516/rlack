@@ -75,10 +75,22 @@ pub struct NewChannel {
     pub description: String,
 }
 
+/// The form of a conversation's bookmark: `id` names the one that changes.
+#[derive(Clone, Debug, Default)]
+pub struct BookmarkForm {
+    pub channel: String,
+    pub id: Option<String>,
+    pub link: String,
+    pub title: String,
+    pub emoji: Option<String>,
+}
+
 /// The dialog over the window, if any.
 #[derive(Clone, Debug)]
 pub enum Modal {
     CreateChannel(NewChannel),
+    /// Adding a bookmark, or changing one.
+    Bookmark(BookmarkForm),
     /// Preferences, on one of its sections.
     Preferences(Preferences),
     /// A channel's details: its about tab, or its members; and the name,
@@ -266,6 +278,8 @@ pub struct ViewState {
     /// The Forward this message dialog.
     pub forward: Option<ForwardForm>,
     pub schedule: Option<ScheduleForm>,
+    /// The conversation on its Pins tab.
+    pub pins: Option<String>,
     /// A message drawn as if the pointer were on it, toolbar and all (the
     /// snapshot mode's `RLACK_HOVER`).
     pub hover: Option<String>,
