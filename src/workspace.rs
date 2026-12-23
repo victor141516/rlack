@@ -304,6 +304,9 @@ pub struct Workspace {
     /// first, and its bookmarks.
     pins: HashMap<String, Vec<Pin>>,
     bookmarks: HashMap<String, Vec<Bookmark>>,
+    /// The sound or video file playing, and whether they play muted.
+    pub player: Option<crate::media::Player>,
+    pub muted: bool,
     /// By conversation: what the apps' DMs opened offer.
     pub homes: HashMap<String, crate::blockkit::AppHome>,
     pub pane: Pane,
@@ -403,6 +406,9 @@ impl Workspace {
             toast: None,
             pins: HashMap::new(),
             bookmarks: HashMap::new(),
+            player: None,
+            // Snapshots are taken without disturbing.
+            muted: crate::snapshot::enabled(),
             homes: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
@@ -716,6 +722,8 @@ impl Workspace {
         if self.places.shown.as_ref() == Some(&place) {
             return;
         }
+        // What played stays behind with its controls.
+        self.player = None;
         if let Some(previous) = self.places.shown.replace(place.clone())
             && !self.places.travelling
         {

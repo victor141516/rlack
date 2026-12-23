@@ -12,8 +12,9 @@ use egui::{
 };
 
 use super::view::ViewState;
-use super::{Action, widgets};
+use super::{Action, player, widgets};
 use crate::backend::{Command, StagedFile};
+use crate::media::{Player, Stage};
 use crate::model::FileInfo;
 use crate::theme::{self, Icon};
 use crate::workspace::{Sending, Workspace};
@@ -24,9 +25,16 @@ pub enum FileAction {
     Drop { key: String, paths: Vec<PathBuf> },
     Paste { key: String, image: Arc<egui::ColorImage> },
     Remove { key: String, id: String },
-    /// Opens a file: pictures in the viewer, the rest in Slack in the
-    /// browser.
+    /// Opens a file: pictures, sound and video in the viewer, the rest in
+    /// Slack in the browser.
     View(Box<FileInfo>),
+    /// Plays a file, or pauses it.
+    Play(Box<FileInfo>),
+    /// Goes to a second of the file playing.
+    Seek(f64),
+    Mute(bool),
+    /// Lets go of the file playing.
+    Stop,
 }
 
 /// How many files the Files view's Recently viewed remembers.
@@ -45,11 +53,38 @@ pub fn apply(ws: &mut Workspace, action: FileAction, ctx: &egui::Context) {
             recent.truncate(RECENT_FILES);
             if file.is_image() {
                 ws.view.viewer = Some(*file);
+            } else if file.playback.is_some() {
+                if ws.player.as_ref().is_none_or(|player| player.file != file.id) {
+                    play(ws, &file, ctx);
+                }
+                ws.view.viewer = Some(*file);
             } else if let Some(link) = file.permalink.or(file.url_private) {
                 super::apply(ws, Action::OpenUrl(link), ctx);
             }
         }
+        FileAction::Play(file) => match &ws.player {
+            Some(player) if player.file == file.id && !matches!(player.stage(), Stage::Failed(_)) => player.toggle(),
+            _ => play(ws, &file, ctx),
+        },
+        FileAction::Seek(at) => {
+            if let Some(player) = &ws.player {
+                player.seek(at);
+            }
+        }
+        FileAction::Mute(on) => {
+            ws.muted = on;
+            if let Some(player) = &ws.player {
+                player.mute(on);
+            }
+        }
+        FileAction::Stop => ws.player = None,
     }
+}
+
+/// Plays a file from its start, in place of any other.
+fn play(ws: &mut Workspace, file: &FileInfo, ctx: &egui::Context) {
+    let Some(source) = file.playback.clone() else { return };
+    ws.player = Some(Player::open(&file.id, source, ws.backend.fetcher(), ws.muted, ctx));
 }
 
 /// How Slack marks a kind of file: its icon, the tile's colour and a name
@@ -328,10 +363,11 @@ pub fn staged_strip(ui: &mut Ui, files: &[StagedFile], key: &str, actions: &mut 
     });
 }
 
-/// The picture viewer over the whole window: the full-size picture on a
-/// dark backdrop. Esc or a click beside the picture closes it.
-pub fn viewer(ctx: &egui::Context, view: &mut ViewState, actions: &mut Vec<Action>) {
+/// The viewer over the whole window: the full-size picture, or the video
+/// playing, on a dark backdrop. Esc or a click beside it closes it.
+pub fn viewer(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
     let Some(file) = view.viewer.as_ref() else { return };
+    let playing = ws.player.as_ref().filter(|player| player.file == file.id && file.playback.is_some());
     let mut close = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     let screen = ctx.content_rect();
     egui::Area::new(Id::unique("file-viewer"))
@@ -376,6 +412,12 @@ pub fn viewer(ctx: &egui::Context, view: &mut ViewState, actions: &mut Vec<Actio
                 pos2(screen.left() + 40.0, bar.bottom() + 4.0),
                 pos2(screen.right() - 40.0, screen.bottom() - 40.0),
             );
+            if file.playback.is_some() {
+                let shown = playback(ui, ws, file, playing, area, actions);
+                let beside = |pos| !shown.contains(pos) && !bar.contains(pos);
+                close |= backdrop.clicked() && backdrop.interact_pointer_pos().is_some_and(beside);
+                return;
+            }
             let full = file.url_private.as_deref().map(|url| egui::Image::new(url).show_loading_spinner(false));
             let full_size = full
                 .as_ref()
@@ -408,6 +450,65 @@ pub fn viewer(ctx: &egui::Context, view: &mut ViewState, actions: &mut Vec<Actio
             }
         });
     if close {
+        if file.playback.is_some() {
+            actions.push(Action::Files(FileAction::Stop));
+        }
         view.viewer = None;
     }
+}
+
+/// The file playing in the viewer, with its controls: where it is drawn.
+fn playback(
+    ui: &Ui,
+    ws: &Workspace,
+    file: &FileInfo,
+    playing: Option<&Player>,
+    area: Rect,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    const CONTROLS: f32 = 56.0;
+    let room = area.with_max_y(area.bottom() - CONTROLS);
+    let picture = playing.and_then(Player::picture);
+    let still = file.thumb.as_ref().map(|(_, width, height)| vec2(*width, *height));
+    let natural = picture.as_ref().map(egui::TextureHandle::resolution_vec2).or(still).unwrap_or(vec2(480.0, 270.0));
+    // A small one fills the room as well as it can, up to twice its size.
+    let scale = (room.width() / natural.x.max(1.0)).min(room.height() / natural.y.max(1.0)).min(2.0);
+    let frame = Rect::from_center_size(room.center(), natural * scale);
+    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    match (&picture, &file.thumb) {
+        (Some(picture), _) => drop(ui.painter().image(picture.id(), frame, whole, Color32::WHITE)),
+        (None, Some((thumb, ..))) => egui::Image::new(thumb.as_str()).show_loading_spinner(false).paint_at(ui, frame),
+        (None, None) => widgets::paint_icon(ui, kind(&file.filetype, &file.mimetype).icon, frame.center(), 72.0, theme::MUTED),
+    }
+    match playing.map(Player::stage) {
+        Some(Stage::Failed(error)) => {
+            let text = format!("rlack can't play this: {error}. Open it in the browser instead.");
+            let said = ui.painter().layout(text, theme::regular(15.0), theme::TEXT_STRONG, 420.0);
+            let place = Align2::CENTER_CENTER.anchor_size(frame.center(), said.size());
+            ui.painter().rect_filled(place.expand(14.0), CornerRadius::same(8), Color32::from_black_alpha(200));
+            ui.painter().galley(place.min, said, theme::TEXT_STRONG);
+        }
+        Some(Stage::Loading) => {
+            let place = Rect::from_center_size(frame.center(), Vec2::splat(36.0));
+            egui::Spinner::new().color(Color32::WHITE).paint_at(ui, place);
+        }
+        _ => {}
+    }
+    // A click on the picture plays and pauses it, as the space bar does.
+    let response = ui.interact(frame, Id::unique("player-picture"), Sense::click());
+    let (space, back, on) = ui.input_mut(|input| {
+        let mut key = |key| input.consume_key(Modifiers::NONE, key);
+        (key(Key::Space), key(Key::ArrowLeft), key(Key::ArrowRight))
+    });
+    if response.clicked() || space {
+        actions.push(Action::Files(FileAction::Play(Box::new(file.clone()))));
+    }
+    if let Some(player) = playing.filter(|_| back != on) {
+        let at = player.progress().0 + if on { 5.0 } else { -5.0 };
+        actions.push(Action::Files(FileAction::Seek(at)));
+    }
+    let width = frame.width().clamp(area.width().min(480.0), area.width());
+    let controls = Rect::from_center_size(pos2(area.center().x, frame.bottom() + CONTROLS / 2.0), vec2(width, CONTROLS));
+    player::controls(ui, ws, file, controls, actions);
+    frame.union(controls)
 }

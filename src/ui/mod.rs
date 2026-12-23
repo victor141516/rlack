@@ -19,6 +19,7 @@ pub mod members;
 pub mod message;
 pub mod new_message;
 pub mod picker;
+pub mod player;
 pub mod preferences;
 pub mod profile;
 pub mod rail;
@@ -334,7 +335,7 @@ fn overlays(
         schedule::show(ui.ctx(), ws, view, actions);
         profile::show(ui.ctx(), ws, view, actions);
         forms::show(ui.ctx(), ws, view, actions);
-        attachments::viewer(ui.ctx(), view, actions);
+        attachments::viewer(ui.ctx(), ws, view, actions);
     }
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);

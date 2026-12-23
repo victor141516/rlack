@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::blockkit::Element;
+use crate::media::Source;
 use crate::richtext::{self, Block, Inline};
 
 #[derive(Clone, Debug, Default)]
@@ -386,12 +387,38 @@ pub struct FileInfo {
     pub created: f64,
     /// The channels, private channels and DMs it was shared in.
     pub shared_in: Vec<String>,
+    /// For sound and video rlack can play: where from.
+    pub playback: Option<Source>,
+    /// How long it lasts in seconds, and how loud along the way (to 100).
+    pub duration: f64,
+    pub wave: Vec<u8>,
+}
+
+/// Where Slack has a file's sound or video in a form rlack plays: sound as
+/// AAC; video as an MP4, or for the larger ones and other formats as a
+/// stream. `None` while Slack prepares it, and for what it leaves as is.
+fn playback(value: &Value) -> Option<Source> {
+    /// The largest MP4 fetched whole.
+    const WHOLE: u64 = 32 << 20;
+    let address = |key: &str| value[key].as_str().map(str::to_owned);
+    let mimetype = value["mimetype"].as_str().unwrap_or_default();
+    if mimetype.starts_with("audio/") || value["media_display_type"] == "audio" {
+        let own = address("url_private").filter(|_| mimetype == "audio/mp4");
+        return address("aac").or(own).map(Source::Whole);
+    }
+    if !mimetype.starts_with("video/") {
+        return None;
+    }
+    let small = value["size"].as_u64().unwrap_or_default() <= WHOLE;
+    let whole = address("mp4").map(Source::Whole);
+    let stream = address("hls").map(Source::Stream);
+    if small { whole.or(stream) } else { stream.or(whole) }
 }
 
 impl FileInfo {
     pub fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
-        let thumb = ["thumb_480", "thumb_360", "thumb_720", "thumb_160"]
+        let thumb = ["thumb_480", "thumb_360", "thumb_720", "thumb_160", "thumb_video"]
             .iter()
             .find_map(|key| {
                 let url = value[*key].as_str()?;
@@ -417,7 +444,19 @@ impl FileInfo {
                 .flat_map(|key| value[*key].as_array().into_iter().flatten())
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect(),
+            playback: playback(value),
+            duration: value["duration_ms"].as_f64().unwrap_or_default() / 1000.0,
+            wave: value["audio_wave_samples"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tall| tall.as_f64().unwrap_or_default().clamp(0.0, 100.0) as u8)
+                .collect(),
         })
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.mimetype.starts_with("video/")
     }
 
     /// The files in a `files.list` response, a `search.files` response or

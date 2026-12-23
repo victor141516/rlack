@@ -348,6 +348,10 @@ fastframe_icons::icons! {
         Eye => "eye",
         Pin => "pin",
         Folder => "folder",
+        Play => "play",
+        Pause => "pause",
+        Volume => "volume-2",
+        Muted => "volume-x",
     }
 }
 

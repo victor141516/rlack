@@ -8,6 +8,7 @@ mod auth;
 mod backend;
 mod blockkit;
 mod images;
+mod media;
 mod model;
 mod notifications;
 mod protocol;

@@ -32,6 +32,7 @@ blink.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
 - 🧩 Apps. Their buttons, menus and date pickers work, and the forms they open show over the window, with every kind of field. Type `/` for slash commands and shortcuts; the ones for messages are in each message's More actions menu. An app's DM has its Home tab.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
+- ▶️ Sound and video. Audio files and clips play in the conversation, videos in the viewer, in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
@@ -96,8 +97,9 @@ cargo run --release
 Rust 1.98 is pinned in `rust-toolchain.toml` (fastframe needs it). On Linux
 install the usual windowing and TLS headers first (`libssl-dev`,
 `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libgl1-mesa-dev`,
-`libfontconfig1-dev`). Pushing a `v*` tag builds and publishes
-a release for every platform.
+`libfontconfig1-dev`, `libasound2-dev`). With [NASM](https://nasm.us) installed,
+videos decode faster. Pushing a `v*` tag builds and publishes a release for
+every platform.
 
 For development, `RLACK_SNAPSHOT=out.png` saves a picture of the window once
 the conversation has loaded and exits, without taking the keyboard focus:

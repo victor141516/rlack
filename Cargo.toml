@@ -25,6 +25,12 @@ arboard = "3.7"
 # The date type of egui_extras' date picker ("Jump to a specific date").
 jiff = { version = "1", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "gif", "webp"] }
+# Playing files' sound and video: reading MP4, decoding H.264 and AAC (with
+# the HE-AAC Slack's streams use), and the system's sound output.
+re_mp4 = "0.6"
+openh264 = "0.9"
+fdk-aac = "0.8"
+cpal = "0.18"
 # Async runtime for the backend thread (HTTP API and the real-time socket).
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "fs"] }
 # The local MCP server for AI agents, and its pictures' encoding.

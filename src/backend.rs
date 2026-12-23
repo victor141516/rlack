@@ -120,6 +120,8 @@ pub enum Command {
         blocks: serde_json::Value,
     },
     DeleteDraft(String),
+    /// A file's contents, or a piece of a stream, for whoever plays it.
+    Fetch { url: String, to: std_mpsc::Sender<Result<Vec<u8>>> },
     /// What an app's DM offers, its Home tab with it.
     LoadHome(String),
     /// Tells an app its DM opened, on its Home tab or its messages: apps
@@ -725,6 +727,17 @@ impl Backend {
         let _ = self.commands.send(Job { command, waiter });
     }
 
+    /// Fetches Slack's files for a player, on its own thread.
+    pub fn fetcher(&self) -> crate::media::Fetch {
+        let commands = self.commands.clone();
+        Box::new(move |url| {
+            let (to, coming) = std_mpsc::channel();
+            let command = Command::Fetch { url: url.to_owned(), to };
+            let _ = commands.send(Job { command, waiter: Waiter::Nobody });
+            coming
+        })
+    }
+
     /// Runs `command` for its answer alone: its events go to the caller and
     /// change nothing the interface shows.
     pub fn ask(&self, command: Command) -> oneshot::Receiver<Result<Vec<Event>>> {
@@ -1188,6 +1201,8 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             client.call("conversations.leave", &[("channel", channel.as_str())]).await?;
             events.emit(Event::Rtm(Rtm::Left(channel)));
         }
+        // The player may be gone by the time it is here.
+        Command::Fetch { url, to } => drop(to.send(client.download(&url).await)),
         Command::LoadHome(channel) => {
             let params = [("channel", channel.as_str()), ("return_app_home", "true")];
             if let Some(home) = AppHome::from_json(&client.call("conversations.info", &params).await?) {

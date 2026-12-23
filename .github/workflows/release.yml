@@ -34,7 +34,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev \
-            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev \
+            libasound2-dev nasm
+      # Without it OpenH264 builds too, only slower at decoding video.
+      - name: Install NASM
+        if: runner.os == 'Windows' || matrix.target == 'x86_64-apple-darwin'
+        uses: ilammy/setup-nasm@v1
       # Installs the toolchain rust-toolchain.toml pins, then the target for it.
       - name: Install Rust
         run: |

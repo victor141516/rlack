@@ -11,7 +11,7 @@ use egui::{
 use super::Action;
 use super::text::{self, Base, Link, Target};
 use super::view::{ForwardForm, PickerTarget, ViewState};
-use super::{attachments, format, profile, widgets};
+use super::{attachments, format, player, profile, widgets};
 use crate::blockkit::{self, Origin, Service};
 use crate::model::{Attachment, FileInfo, Message, SharedMessage, Shortcut};
 use crate::theme::{self, Icon};
@@ -806,9 +806,10 @@ pub fn paint_emoji(ui: &Ui, ws: &Workspace, name: &str, rect: Rect) {
     }
 }
 
-/// A shared file as Slack draws it: a picture (named above it) that opens
-/// the viewer, or a card with the file's kind, name, type and size that
-/// opens the file in Slack. Files still uploading show their progress.
+/// A shared file as Slack draws it: a picture (named above it) or a
+/// video's still that opens the viewer, sound to play, or a card with the
+/// file's kind, name, type and size that opens the file in Slack. Files
+/// still uploading show their progress.
 fn file_ui(ui: &mut Ui, ws: &Workspace, message: &Message, file: &FileInfo, actions: &mut Vec<Action>) {
     let progress = message
         .client_msg_id
@@ -841,6 +842,14 @@ fn file_ui(ui: &mut Ui, ws: &Workspace, message: &Message, file: &FileInfo, acti
             .clicked()
         {
             actions.push(Action::Files(attachments::FileAction::View(Box::new(file.clone()))));
+        }
+        return;
+    }
+    if file.playback.is_some() {
+        if file.is_video() {
+            player::video_still(ui, file, name, actions);
+        } else {
+            player::audio_card(ui, ws, file, name, actions);
         }
         return;
     }
