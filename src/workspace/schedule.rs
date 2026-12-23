@@ -108,7 +108,7 @@ impl Workspace {
             return;
         }
         let text = crate::ui::message::editable_text(self, &draft.message).trim().to_owned();
-        let mentions = crate::ui::message::editable_mentions(self, &draft.message);
+        let mentions = crate::ui::message::mentions(self, &draft.message.blocks);
         self.write_draft(channel, thread_ts, &text, mentions);
         self.view.draft(&super::drafts::key_of(channel, thread_ts)).broadcast = draft.broadcast;
         self.delete_draft(id);

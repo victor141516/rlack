@@ -11,9 +11,11 @@ use egui::{
 use super::Action;
 use super::text::{self, Base, Link, Target};
 use super::view::{ForwardForm, PickerTarget, ViewState};
+use super::clip::{self, Clip};
 use super::{attachments, format, player, profile, widgets};
 use crate::blockkit::{self, Origin, Service};
 use crate::model::{Attachment, FileInfo, Message, SharedMessage, Shortcut};
+use crate::richtext::{Block, Inline};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -87,7 +89,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
         .as_ref()
         .is_some_and(|editing| editing.channel == row.channel && editing.ts == message.ts);
     if editing {
-        editor(&mut content, view, row.channel, &message.ts, actions);
+        editor(&mut content, ws, view, row.channel, &message.ts, actions);
     } else {
         body(&mut content, ws, row.channel, message, system, actions);
         if !row.in_thread {
@@ -344,7 +346,7 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
                 channel,
                 ts,
                 text: editable_text(ws, message),
-                mentions: editable_mentions(ws, message),
+                mentions: mentions(ws, &message.blocks),
             });
         }
         Act::MarkUnread => actions.push(Action::MarkUnread { channel, ts }),
@@ -357,7 +359,8 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
             }
         }
         Act::CopyLink => ui.ctx().copy_text(permalink(ws, row.channel, message)),
-        Act::CopyText => ui.ctx().copy_text(editable_text(ws, message)),
+        Act::CopyText if message.blocks.is_empty() => ui.ctx().copy_text(message.text.clone()),
+        Act::CopyText => clip::copy(ui.ctx(), Clip::of(ws, &message.blocks)),
         Act::Forward => view.forward = Some(ForwardForm::new(&channel, &ts)),
         Act::Shortcut(index) => {
             let shortcut = ws.shortcuts.get(index).cloned();
@@ -375,9 +378,7 @@ fn shortcut(ui: &Ui, row: &Row<'_>, own: bool, saved: bool) -> Option<Act> {
     if ctx.egui_wants_keyboard_input() {
         return None;
     }
-    let selecting = ctx
-        .with_plugin(|selection: &mut egui::text_selection::LabelSelectionState| selection.has_selection())
-        .unwrap_or(false);
+    let selecting = super::textmenu::selecting(ctx);
     let message = row.message;
     ui.input_mut(|input| {
         if !selecting && input.events.iter().any(|event| matches!(event, egui::Event::Copy)) {
@@ -1222,10 +1223,13 @@ fn attachment_fields(ui: &mut Ui, ws: &Workspace, fields: &[(String, Vec<crate::
     }
 }
 
-fn editor(ui: &mut Ui, view: &mut ViewState, channel: &str, ts: &str, actions: &mut Vec<Action>) {
+fn editor(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts: &str, actions: &mut Vec<Action>) {
     let Some(super::view::Editing { text, mentions, .. }) = view.editing.as_mut() else { return };
     let id = egui::Id::unique(("edit-message", channel, ts));
     let request = if ui.memory(|memory| memory.has_focus(id)) { format::shortcut(ui) } else { None };
+    if ui.memory(|memory| memory.has_focus(id)) {
+        clip::paste(ui, ws, id, text, mentions);
+    }
     let mut save = false;
     let mut cancel = false;
     egui::Frame::new()
@@ -1539,13 +1543,7 @@ fn menu_divider(ui: &mut Ui) {
 
 /// The message as a person would type it, for editing and copying.
 pub fn editable_text(ws: &Workspace, message: &Message) -> String {
-    use crate::richtext::Inline;
-    let out = crate::richtext::composer_text(&message.blocks, &|inline| match inline {
-        Inline::User { id } => format!("@{}", ws.user_label(id)),
-        Inline::Channel { id, name } => format!("#{}", name.clone().unwrap_or_else(|| ws.channel_label(id))),
-        Inline::UserGroup { id, name } => ws.group_label(id, name.as_deref()),
-        _ => String::new(),
-    });
+    let out = crate::richtext::composer_text(&message.blocks, &|inline| mention_text(ws, inline));
     if out.is_empty() {
         message.text.clone()
     } else {
@@ -1553,31 +1551,27 @@ pub fn editable_text(ws: &Workspace, message: &Message) -> String {
     }
 }
 
-/// `(label, id)` of the people, user groups and channels a message names,
-/// for [`editable_text`] to mention them again when it is sent. Namesakes
-/// are left out: the text can't say which is which.
-pub fn editable_mentions(ws: &Workspace, message: &Message) -> Vec<(String, String)> {
-    use crate::richtext::{Block, Inline};
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut take = |inlines: &[Inline]| {
-        out.extend(inlines.iter().filter_map(|inline| match inline {
-            Inline::User { id } => Some((ws.user_label(id), id.clone())),
-            Inline::Channel { id, name } => Some((name.clone().unwrap_or_else(|| ws.channel_label(id)), id.clone())),
-            Inline::UserGroup { id, name } => {
-                Some((ws.group_label(id, name.as_deref()).trim_start_matches('@').to_owned(), id.clone()))
-            }
-            _ => None,
-        }));
-    };
-    for block in crate::richtext::text_blocks(&message.blocks) {
-        match block {
-            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
-                take(inlines);
-            }
-            Block::List { items, .. } => items.iter().for_each(|item| take(item)),
-            _ => {}
-        }
+/// What a mention says: `@Ana`, `#general`.
+pub fn mention_text(ws: &Workspace, inline: &Inline) -> String {
+    match inline {
+        Inline::User { id } => format!("@{}", ws.user_label(id)),
+        Inline::Channel { id, name } => format!("#{}", name.clone().unwrap_or_else(|| ws.channel_label(id))),
+        Inline::UserGroup { id, name } => ws.group_label(id, name.as_deref()),
+        _ => String::new(),
     }
+}
+
+/// `(label, id)` of the people, user groups and channels some text names,
+/// for its composer text to mention them again when it is sent. Namesakes
+/// are left out: the text can't say which is which.
+pub fn mentions(ws: &Workspace, blocks: &[Block]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = crate::richtext::text_blocks(blocks)
+        .flat_map(Block::inlines)
+        .filter_map(|inline| {
+            let id = inline.mentioned()?;
+            Some((mention_text(ws, inline).trim_start_matches(['@', '#']).to_owned(), id.to_owned()))
+        })
+        .collect();
     let all = out.clone();
     out.retain(|(label, id)| !all.iter().any(|(other, other_id)| other == label && other_id != id));
     out

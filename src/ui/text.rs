@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, CornerRadius, CursorIcon, Galley, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-use super::controls;
+use super::{clip, controls};
 use crate::backend::ChannelQuery;
 use crate::blockkit::{Interaction, Kind, Origin};
 use crate::richtext::{Block, Inline, Style};
@@ -73,6 +73,8 @@ struct Rich {
     /// Space before the next run: inline code keeps a little air around
     /// its box.
     pad: f32,
+    /// Where each inline is.
+    places: Vec<Range<usize>>,
 }
 
 impl Rich {
@@ -87,6 +89,7 @@ impl Rich {
             codes: Vec::new(),
             chars: 0,
             pad: 0.0,
+            places: Vec::new(),
         }
     }
 
@@ -159,6 +162,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
     let emoji_size = if big { 32.0 } else { base.size * 22.0 / 15.0 };
     let emoji_line = if big { 38.0 } else { base.line_height };
     for inline in inlines {
+        let start = rich.chars;
         match inline {
             Inline::Text { text, style } => {
                 let text = text.replace(PLACEHOLDER, " ");
@@ -221,6 +225,7 @@ fn build(ws: &Workspace, inlines: &[Inline], base: &Base, wrap: f32) -> Rich {
                 }
             }
         }
+        rich.places.push(start..rich.chars);
     }
     rich
 }
@@ -232,11 +237,19 @@ fn pretty_url(url: &str) -> String {
 /// Draws `inlines` as one selectable paragraph and returns where a click
 /// on a link or mention leads.
 pub fn paragraph(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base) -> Option<Target> {
-    paragraph_with(ui, ws, inlines, base, None)
+    paragraph_with(ui, ws, inlines, base, None, &Block::Paragraph)
 }
 
 /// A paragraph with a small muted `suffix`, as Slack writes "(edited)".
-fn paragraph_with(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base, suffix: Option<&str>) -> Option<Target> {
+/// Copied, it is the block `copied` makes of its text.
+fn paragraph_with(
+    ui: &mut Ui,
+    ws: &Workspace,
+    inlines: &[Inline],
+    base: Base,
+    suffix: Option<&str>,
+    copied: &dyn Fn(Vec<Inline>) -> Block,
+) -> Option<Target> {
     if inlines.is_empty() && suffix.is_none() {
         return None;
     }
@@ -255,6 +268,11 @@ fn paragraph_with(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base, s
     }
     let galley = ui.painter().layout_job(rich.job);
     let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    clip::gather(ui, Some(ws), &galley, &response, |range| {
+        let end = rich.places.last()?.end;
+        let part = clip::slice(inlines, &rich.places, &range);
+        (!part.is_empty()).then(|| (copied(part), range.start == 0 && range.end >= end))
+    });
     super::textmenu::label(&response);
     let origin = response.rect.min;
     paint_customs(ui, &galley, origin, &rich.customs);
@@ -391,7 +409,7 @@ pub fn blocks_edited(ui: &mut Ui, ws: &Workspace, blocks: &[Block], base: Base, 
         }
         let hit = match block {
             Block::Paragraph(inlines) if inline_mark && index == last => {
-                paragraph_with(ui, ws, inlines, base, Some(" (edited)"))
+                paragraph_with(ui, ws, inlines, base, Some(" (edited)"), &Block::Paragraph)
             }
             Block::Paragraph(inlines) => paragraph(ui, ws, inlines, base),
             Block::Header(inlines) => paragraph(
@@ -583,7 +601,12 @@ fn code_block(ui: &mut Ui, code: &str) {
             );
             job.wrap.max_width = ui.available_width();
             let galley = ui.painter().layout_job(job);
-            let response = ui.add(egui::Label::new(galley).selectable(true));
+            let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
+            clip::gather(ui, None, &galley, &response, |range| {
+                let part: String = code.chars().skip(range.start).take(range.len()).collect();
+                let whole = part.len() == code.len();
+                Some((Block::Code(part), whole))
+            });
             super::textmenu::label(&response);
         });
 }
@@ -595,7 +618,7 @@ fn quote(ui: &mut Ui, ws: &Workspace, inlines: &[Inline], base: Base) -> Option<
     ui.horizontal_top(|ui| {
         ui.add_space(16.0);
         ui.vertical(|ui| {
-            hit = paragraph(ui, ws, inlines, base);
+            hit = paragraph_with(ui, ws, inlines, base, None, &Block::Quote);
         });
     });
     let bottom = ui.min_rect().bottom();
@@ -685,7 +708,9 @@ fn list(
                 };
             }
             ui.vertical(|ui| {
-                if let Some(target) = paragraph(ui, ws, item, base) {
+                let start = if ordered { start + index as u32 } else { 1 };
+                let copied = |part| Block::List { ordered, indent, start, items: vec![part] };
+                if let Some(target) = paragraph_with(ui, ws, item, base, None, &copied) {
                     hit = Some(target);
                 }
             });

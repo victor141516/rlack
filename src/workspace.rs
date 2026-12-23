@@ -1013,7 +1013,7 @@ impl Workspace {
         if let Some(message) = found {
             let broadcast = message.subtype.as_deref() == Some("thread_broadcast");
             let text = crate::ui::message::editable_text(self, &message);
-            let mentions = crate::ui::message::editable_mentions(self, &message);
+            let mentions = crate::ui::message::mentions(self, &message.blocks);
             self.send(channel, message.thread_ts.clone(), &text, broadcast, &mentions);
         }
     }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use egui::text::CCursorRange;
 use egui::{Event, Id, Key, Modifiers, PointerButton, Popup, RawInput, Response, SetOpenCommand, ViewportId};
 
+use super::clip::{self, Clip};
 use super::widgets;
 use crate::theme;
 
@@ -41,10 +42,14 @@ pub struct TextMenus {
     /// A field's chosen item, played as input at the next frame's start
     /// on the selection the menu opened with.
     queued: HashMap<ViewportId, (Id, Option<CCursorRange>, Event)>,
-    /// The selected message text, as egui last reported it.
-    selected: String,
-    /// Whether message text is selected, as of the last frame.
-    label_selection: bool,
+    /// Per window: the message text selected, as this frame's labels say…
+    pub gathering: HashMap<ViewportId, Clip>,
+    /// …and as the last frame's said.
+    selected: HashMap<ViewportId, Clip>,
+    /// To copy at the frame's end.
+    pub copying: HashMap<ViewportId, Clip>,
+    /// What was last copied here, as text and as HTML.
+    copied: Option<(String, String)>,
 }
 
 impl egui::Plugin for TextMenus {
@@ -58,7 +63,7 @@ impl egui::Plugin for TextMenus {
             .hovered
             .get(&viewport)
             .copied()
-            .filter(|(_, kind)| *kind == Kind::Field || self.label_selection);
+            .filter(|(_, kind)| *kind == Kind::Field || self.selected.contains_key(&viewport));
         input.events.retain(|event| {
             let Event::PointerButton { button: PointerButton::Secondary, pressed, .. } = event else {
                 return true;
@@ -77,6 +82,7 @@ impl egui::Plugin for TextMenus {
         let ctx = ui.ctx().clone();
         let viewport = ctx.viewport_id();
         self.current.remove(&viewport);
+        self.gathering.remove(&viewport);
         if let Some((id, range, event)) = self.queued.remove(&viewport) {
             if let Some(mut state) = egui::TextEdit::load_state(&ctx, id) {
                 state.cursor.set_char_range(range);
@@ -95,20 +101,69 @@ impl egui::Plugin for TextMenus {
             None => self.hovered.remove(&viewport),
         };
         self.requested.remove(&viewport);
-        let settled = ctx.output(|output| {
-            output.commands.iter().rev().find_map(|command| match command {
-                egui::OutputCommand::TextSelectionSettled(text) => Some(text.clone()),
-                _ => None,
-            })
-        });
-        if let Some(text) = settled {
-            self.selected = text;
+        let asked = ctx.input(|input| input.events.iter().any(|event| matches!(event, Event::Copy)));
+        let mut copying = self.copying.remove(&viewport);
+        match self.gathering.remove(&viewport) {
+            Some(clip) => {
+                if asked {
+                    copying = Some(clip.clone());
+                }
+                self.selected.insert(viewport, clip);
+            }
+            None => {
+                self.selected.remove(&viewport);
+            }
         }
-        self.label_selection = ctx
-            .plugin::<egui::text_selection::LabelSelectionState>()
-            .lock()
-            .has_selection();
+        if let Some(clip) = copying {
+            // egui copies a selection too, as bare text.
+            let is_text = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::CopyText(_));
+            ctx.output_mut(|output| output.commands.retain(|command| !is_text(command)));
+            let (text, html) = clip.written();
+            store(&ctx, &text, &html);
+            self.copied = Some((text, html));
+        }
     }
+}
+
+/// Whether HTML can go to the clipboard and come from it. Not on Wayland,
+/// where only the window's own connection reaches it, for text alone; nor
+/// in snapshots, which leave it be. Those keep what was copied here.
+fn takes_html() -> bool {
+    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    !wayland && !crate::snapshot::enabled()
+}
+
+fn store(ctx: &egui::Context, text: &str, html: &str) {
+    if crate::snapshot::enabled() {
+        return;
+    }
+    if takes_html() {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_html(html, Some(text))) {
+            Ok(()) => return,
+            Err(error) => log::warn!("clipboard: {error}"),
+        }
+    }
+    ctx.copy_text(text.to_owned());
+}
+
+/// The HTML that came with `pasted`, the clipboard's text.
+pub fn copied_html(ctx: &egui::Context, pasted: &str) -> Option<String> {
+    if takes_html() {
+        return arboard::Clipboard::new().ok()?.get().html().ok();
+    }
+    let menus = ctx.plugin::<TextMenus>();
+    let menus = menus.lock();
+    menus.copied.as_ref().filter(|(text, _)| text == pasted).map(|(_, html)| html.clone())
+}
+
+/// The text last copied here, for snapshots to paste.
+pub fn copied_text(ctx: &egui::Context) -> Option<String> {
+    ctx.plugin::<TextMenus>().lock().copied.as_ref().map(|(text, _)| text.clone())
+}
+
+/// Whether message text is selected in this window.
+pub fn selecting(ctx: &egui::Context) -> bool {
+    ctx.plugin::<TextMenus>().lock().selected.contains_key(&ctx.viewport_id())
 }
 
 /// `⌘X` on a Mac, `Ctrl+X` elsewhere.
@@ -189,7 +244,7 @@ pub fn field(response: &Response) {
 
 /// What Paste puts in: the clipboard's text, or its picture (which the
 /// composer stages as a file).
-fn clipboard() -> Option<Event> {
+pub fn clipboard() -> Option<Event> {
     let mut clipboard = match arboard::Clipboard::new() {
         Ok(clipboard) => clipboard,
         Err(error) => {
@@ -213,7 +268,7 @@ pub fn label(response: &Response) {
     let ctx = response.ctx.clone();
     let menu = response.id.with("text-menu");
     if opening {
-        let selected = ctx.plugin::<TextMenus>().lock().selected.clone();
+        let selected = ctx.plugin::<TextMenus>().lock().selected.get(&ctx.viewport_id()).cloned().unwrap_or_default();
         ctx.data_mut(|data| data.insert_temp(menu, selected));
     }
     Popup::menu(response)
@@ -222,9 +277,9 @@ pub fn label(response: &Response) {
         .at_pointer_fixed()
         .width(MENU_WIDTH)
         .show(|ui| {
-            let text: String = ctx.data(|data| data.get_temp(menu)).unwrap_or_default();
-            if item(ui, !text.is_empty(), "Copy", "C") {
-                ctx.copy_text(text);
+            let selected: Clip = ctx.data(|data| data.get_temp(menu)).unwrap_or_default();
+            if item(ui, !selected.is_empty(), "Copy", "C") {
+                clip::copy(&ctx, selected);
                 ui.close();
             }
         });

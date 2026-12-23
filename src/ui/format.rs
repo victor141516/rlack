@@ -168,7 +168,7 @@ pub fn linking(ctx: &egui::Context, id: Id) -> bool {
 
 /// The selection of text box `id` in byte offsets; the end of the text
 /// when it has none yet.
-fn selection(ctx: &egui::Context, id: Id, text: &str) -> Range<usize> {
+pub fn selection(ctx: &egui::Context, id: Id, text: &str) -> Range<usize> {
     match egui::TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range()) {
         Some(range) => {
             let chars = range.as_sorted_char_range();

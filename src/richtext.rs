@@ -2,6 +2,8 @@
 //! and receives), the older `mrkdwn` text, and the composer's text turned
 //! back into `rich_text` the way the web client's editor does.
 
+pub mod html;
+
 use std::ops::Range;
 
 use serde_json::{Value, json};
@@ -88,6 +90,30 @@ pub enum Block {
     Input(Box<Input>),
     /// A section's fields, laid out two to a row.
     Fields(Vec<Vec<Block>>),
+}
+
+impl Inline {
+    /// The id of who or what it mentions.
+    pub fn mentioned(&self) -> Option<&str> {
+        match self {
+            Inline::User { id } | Inline::Channel { id, .. } | Inline::UserGroup { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+impl Block {
+    /// The text of a paragraph, a quote or a list.
+    pub fn inlines(&self) -> impl Iterator<Item = &Inline> {
+        let (own, items): (&[Inline], &[Vec<Inline>]) = match self {
+            Block::Paragraph(inlines) | Block::Quote(inlines) | Block::Context(inlines) | Block::Header(inlines) => {
+                (inlines, &[])
+            }
+            Block::List { items, .. } => (&[], items),
+            _ => (&[], &[]),
+        };
+        own.iter().chain(items.iter().flatten())
+    }
 }
 
 /// Puts the text of `blocks` in italics.
@@ -1230,10 +1256,15 @@ pub fn to_blocks(text: &str, mentions: &[(String, String)], is_custom: IsCustom<
                 "type": "rich_text_quote",
                 "elements": inlines(&body()),
             })),
-            PieceKind::Text => elements.push(json!({
-                "type": "rich_text_section",
-                "elements": inlines(&body()),
-            })),
+            PieceKind::Text => {
+                let mut body = body();
+                // The break before a list, a quote or code is no blank line:
+                // one typed there takes another.
+                if !rest.is_empty() && (body.is_empty() || body.ends_with('\n')) {
+                    body.push('\n');
+                }
+                elements.push(json!({"type": "rich_text_section", "elements": inlines(&body)}));
+            }
             PieceKind::List { .. } => lists_json(text, run, &inlines, &mut elements),
         }
     }
@@ -1365,7 +1396,11 @@ fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut S
             Inline::Link { url, text, style } => (
                 *style,
                 match text {
-                    Some(text) if text != url => format!("[{text}]({url})"),
+                    // A label can't have brackets in it, nor an address a
+                    // closing parenthesis.
+                    Some(text) if text != url => {
+                        format!("[{}]({})", text.replace('[', "(").replace(']', ")"), url.replace(')', "%29"))
+                    }
                     _ => url.clone(),
                 },
             ),

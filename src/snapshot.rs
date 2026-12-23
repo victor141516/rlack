@@ -48,7 +48,8 @@
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
 //!   the keys; `right:x,y` with the right button, `drag:x,y:x,y` drags
 //!   from the one point to the other, `type:text` types, `key:ctrl+Enter`
-//!   presses, `scroll:-300` turns the wheel, `wait:3` waits that many
+//!   presses, `copy` and `paste` copy and paste (without the system's
+//!   clipboard), `scroll:-300` turns the wheel, `wait:3` waits that many
 //!   seconds, and `;` runs several in turn.
 //! - `RLACK_SAVE_DRAFTS=1` lets the composers' text go to Slack as drafts
 //!   (snapshots keep it to themselves otherwise).
@@ -331,6 +332,11 @@ impl Snapshot {
                 && let Some(events) = self.inputs.pop()
             {
                 self.press = events;
+                for event in &mut self.press {
+                    if let egui::Event::Paste(text) = event {
+                        *text = ui::textmenu::copied_text(ctx).unwrap_or_default();
+                    }
+                }
                 self.pressed_at = now;
             }
             self.settled_since = None;
@@ -407,8 +413,13 @@ fn inputs() -> Vec<Vec<egui::Event>> {
         modifiers: egui::Modifiers::NONE,
     };
     for step in std::env::var("RLACK_CLICK").unwrap_or_default().split(';').filter(|step| !step.trim().is_empty()) {
-        let (kind, at) = step.trim().split_once(':').unwrap_or(("left", step.trim()));
+        let (kind, at) = match step.trim() {
+            step @ ("copy" | "paste") => (step, ""),
+            step => step.split_once(':').unwrap_or(("left", step)),
+        };
         match kind {
+            "copy" => inputs.push(vec![egui::Event::Copy]),
+            "paste" => inputs.push(vec![egui::Event::Paste(String::new())]),
             "drag" => {
                 let Some((from, to)) = at.split_once(':').and_then(|(from, to)| Some((point(from)?, point(to)?))) else {
                     log::warn!("RLACK_CLICK: bad drag {step}");

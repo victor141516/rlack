@@ -239,7 +239,7 @@ impl Workspace {
             }
         };
         if fill {
-            let mentions = crate::ui::message::editable_mentions(self, &draft.message);
+            let mentions = crate::ui::message::mentions(self, &draft.message.blocks);
             let composer = self.view.draft(&key);
             composer.text = text;
             composer.mentions = mentions;

@@ -11,7 +11,7 @@ use egui::{
 };
 
 use super::view::{PickerTarget, ScheduleForm, Scheduling, ViewState};
-use super::{Action, attachments, format, schedule, widgets};
+use super::{Action, attachments, clip, format, schedule, widgets};
 use crate::backend::CustomEmoji;
 use crate::model::{ConvKind, Conversation, Shortcut};
 use crate::theme::{self, Icon};
@@ -86,7 +86,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                 if input.consume_key(Modifiers::NONE, Key::Tab) {
                     accept = Some(draft.suggestion);
                 }
-                if input.consume_key(Modifiers::NONE, Key::Enter) {
+                if take_enter(input) {
                     // A command typed whole runs.
                     let chosen = &suggestions[draft.suggestion];
                     if draft.text.starts_with('/') && chosen.shortcut.is_none() && chosen.insert.trim_end() == draft.text {
@@ -100,8 +100,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                 }
             });
         } else {
-            send = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+            send = ui.input_mut(take_enter);
         }
+        clip::paste(ui, ws, edit_id, &draft.text, &mut draft.mentions);
     }
 
     let mut format_request = if focused { format::shortcut(ui) } else { None };
@@ -450,6 +451,16 @@ pub fn insert(ctx: &egui::Context, view: &mut ViewState, key: &str, text: &str) 
     state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(after))));
     state.store(ctx, edit_id);
     ctx.memory_mut(|memory| memory.request_focus(edit_id));
+}
+
+/// Takes a press of Enter alone. `consume_key` would take Shift+Enter for
+/// it, which breaks the line.
+fn take_enter(input: &mut egui::InputState) -> bool {
+    let alone = |event: &egui::Event| {
+        matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none())
+    };
+    let at = input.events.iter().position(alone);
+    at.map(|at| input.events.remove(at)).is_some()
 }
 
 /// Puts the caret before the character at `index`.

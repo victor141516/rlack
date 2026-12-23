@@ -6,6 +6,7 @@ pub mod activity;
 pub mod attachments;
 pub mod browse;
 pub mod channel;
+pub mod clip;
 pub mod composer;
 pub mod controls;
 pub mod details;
