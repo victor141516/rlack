@@ -16,16 +16,14 @@ jobs:
         include:
           - name: windows-x86_64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
           - name: linux-x86_64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - name: macos-arm64
+            targets: x86_64-unknown-linux-gnu
+          # Both Macs share a machine: GitHub has few, and a build it finds none for fails.
+          - name: macos
             os: macos-latest
-            target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -38,25 +36,29 @@ jobs:
             libasound2-dev nasm
       # Without it OpenH264 builds too, only slower at decoding video.
       - name: Install NASM
-        if: runner.os == 'Windows' || matrix.target == 'x86_64-apple-darwin'
+        if: runner.os != 'Linux'
         uses: ilammy/setup-nasm@v1
-      # Installs the toolchain rust-toolchain.toml pins, then the target for it.
+      # Installs the toolchain rust-toolchain.toml pins, then the targets for it.
       - name: Install Rust
         run: |
           rustup toolchain install
-          rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+          done
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $name = "rlack-$env:GITHUB_REF_NAME-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rlack.exe" "dist/$name/"
+          Copy-Item "target/${{ matrix.targets }}/release/rlack.exe" "dist/$name/"
           Copy-Item README.md "dist/$name/"
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
       - name: Package (Linux)
@@ -64,17 +66,12 @@ jobs:
         run: |
           name="rlack-$GITHUB_REF_NAME-${{ matrix.name }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/rlack" README.md packaging/linux/rlack.desktop "dist/$name/"
+          cp "target/${{ matrix.targets }}/release/rlack" README.md packaging/linux/rlack.desktop "dist/$name/"
           cp assets/app/rlack.png "dist/$name/rlack.png"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          name="rlack-$GITHUB_REF_NAME-${{ matrix.name }}"
-          app="dist/$name/Rlack.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/rlack" "$app/Contents/MacOS/rlack"
-          sed "s/@VERSION@/${GITHUB_REF_NAME#v}/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           iconset="dist/rlack.iconset"
           mkdir -p "$iconset"
           for size in 16 32 128 256 512; do
@@ -82,9 +79,20 @@ jobs:
             double=$((size * 2))
             sips -z $double $double assets/app/rlack.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
           done
-          iconutil -c icns "$iconset" -o "$app/Contents/Resources/rlack.icns"
-          codesign --force --deep --sign - "$app"
-          ditto -c -k --keepParent "$app" "dist/$name.zip"
+          for target in ${{ matrix.targets }}; do
+            case "$target" in
+              aarch64-*) arch=arm64 ;;
+              x86_64-*) arch=x86_64 ;;
+            esac
+            name="rlack-$GITHUB_REF_NAME-macos-$arch"
+            app="dist/$name/Rlack.app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            cp "target/$target/release/rlack" "$app/Contents/MacOS/rlack"
+            sed "s/@VERSION@/${GITHUB_REF_NAME#v}/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+            iconutil -c icns "$iconset" -o "$app/Contents/Resources/rlack.icns"
+            codesign --force --deep --sign - "$app"
+            ditto -c -k --keepParent "$app" "dist/$name.zip"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
