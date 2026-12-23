@@ -62,6 +62,10 @@ pub fn conversation(
         .show_separator_line(false)
         .frame(Frame::NONE)
         .show(ui, |ui| {
+            if let Some(conversation) = conversation.filter(|c| c.is_channel() && c.is_archived) {
+                archived_bar(ui, conversation, actions);
+                return;
+            }
             // A channel opened from the browser without joining: a preview.
             if let Some(conversation) = conversation.filter(|c| c.is_channel() && !c.is_member) {
                 join_bar(ui, conversation, actions);
@@ -199,8 +203,20 @@ fn header(
     widgets::hline(ui, theme::DIVIDER);
 }
 
-/// Slack's bar in place of the composer while previewing a channel.
-fn join_bar(ui: &mut Ui, conversation: &Conversation, actions: &mut Vec<Action>) {
+/// In place of the composer: nobody writes in an archived channel.
+fn archived_bar(ui: &mut Ui, conversation: &Conversation, actions: &mut Vec<Action>) {
+    bar(ui, |ui| {
+        let title = format!("#{} is archived", conversation.name);
+        ui.label(egui::RichText::new(title).font(theme::black(17.0)).color(theme::TEXT_STRONG));
+        ui.add_space(8.0);
+        if widgets::outline_button(ui, "Unarchive Channel").clicked() {
+            actions.push(Action::Archive { channel: conversation.id.clone(), on: false });
+        }
+    });
+}
+
+/// The box a channel shows in place of the composer.
+fn bar(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(theme::COMPOSER_BG)
         .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
@@ -212,29 +228,32 @@ fn join_bar(ui: &mut Ui, conversation: &Conversation, actions: &mut Vec<Action>)
             top: 4,
             bottom: 20,
         })
-        .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("You are viewing #{}", conversation.name))
-                        .font(theme::black(17.0))
-                        .color(theme::TEXT_STRONG),
-                );
-                if !conversation.purpose.is_empty() {
-                    ui.label(
-                        egui::RichText::new(crate::richtext::decode_entities(&conversation.purpose))
-                            .font(theme::regular(14.0))
-                            .color(theme::MUTED),
-                    );
-                }
-                ui.add_space(8.0);
-                if widgets::primary_button(ui, "Join channel", theme::SEND, true).clicked() {
-                    actions.push(Action::Membership {
-                        channel: conversation.id.clone(),
-                        join: true,
-                    });
-                }
+        .show(ui, |ui| ui.vertical_centered(contents));
+}
+
+/// Slack's bar in place of the composer while previewing a channel.
+fn join_bar(ui: &mut Ui, conversation: &Conversation, actions: &mut Vec<Action>) {
+    bar(ui, |ui| {
+        ui.label(
+            egui::RichText::new(format!("You are viewing #{}", conversation.name))
+                .font(theme::black(17.0))
+                .color(theme::TEXT_STRONG),
+        );
+        if !conversation.purpose.is_empty() {
+            ui.label(
+                egui::RichText::new(crate::richtext::decode_entities(&conversation.purpose))
+                    .font(theme::regular(14.0))
+                    .color(theme::MUTED),
+            );
+        }
+        ui.add_space(8.0);
+        if widgets::primary_button(ui, "Join channel", theme::SEND, true).clicked() {
+            actions.push(Action::Membership {
+                channel: conversation.id.clone(),
+                join: true,
             });
-        });
+        }
+    });
 }
 
 /// Stars the conversation (Slack's "Starred" sidebar section); filled
@@ -416,6 +435,12 @@ fn more_menu(
             && ui.button("View full profile").clicked()
         {
             actions.push(Action::ShowProfile(user.to_owned()));
+            ui.close();
+        }
+        if conversation.is_some_and(|c| c.is_channel() && c.is_member && !c.is_archived)
+            && ui.button("Add people to channel").clicked()
+        {
+            actions.push(Action::AddPeople(channel.to_owned()));
             ui.close();
         }
         if ui.button("Copy link").clicked() {

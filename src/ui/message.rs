@@ -457,6 +457,8 @@ fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Acti
     let sentence = match message.subtype.as_deref() {
         Some("channel_join" | "group_join") => Some(format!("{name} joined {place}.")),
         Some("channel_leave" | "group_leave") => Some(format!("{name} left {place}.")),
+        Some("channel_archive" | "group_archive") => Some(format!("{name} archived {place}.")),
+        Some("channel_unarchive" | "group_unarchive") => Some(format!("{name} unarchived {place}.")),
         _ => None,
     };
     content.horizontal_wrapped(|ui| {

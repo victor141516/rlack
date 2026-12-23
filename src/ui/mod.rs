@@ -15,6 +15,7 @@ pub mod format;
 pub mod forms;
 pub mod forward;
 pub mod login;
+pub mod members;
 pub mod message;
 pub mod new_message;
 pub mod picker;
@@ -93,6 +94,12 @@ pub enum Action {
     BrowseChannels(crate::backend::ChannelQuery),
     MoreChannels,
     Membership { channel: String, join: bool },
+    /// Opens the Add people dialog for a channel.
+    AddPeople(String),
+    Invite { channel: String, users: Vec<String> },
+    Kick { channel: String, user: String },
+    /// Archives a channel for everyone, or opens it again.
+    Archive { channel: String, on: bool },
     Star(String),
     /// An emoji picked: it joins the picker's Frequently Used.
     EmojiUsed(String),
@@ -314,6 +321,7 @@ fn overlays(
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
         shelf::show(ui.ctx(), view, actions);
+        members::show(ui.ctx(), ws, view, actions);
         saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
@@ -614,6 +622,12 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::BrowseChannels(query) => ws.browse_channels(query),
         Action::MoreChannels => ws.more_channels(),
         Action::Membership { channel, join } => ws.set_membership(&channel, join),
+        Action::AddPeople(channel) => {
+            ws.view.modal = Some(Modal::AddPeople(view::AddPeople { channel, ..Default::default() }));
+        }
+        Action::Invite { channel, users } => ws.backend.send(crate::backend::Command::Invite { channel, users }),
+        Action::Kick { channel, user } => ws.backend.send(crate::backend::Command::Kick { channel, user }),
+        Action::Archive { channel, on } => ws.backend.send(crate::backend::Command::Archive { channel, on }),
         Action::Star(channel) => ws.toggle_star(&channel),
         Action::EmojiUsed(name) => {
             let base = name.split_once("::skin-tone-").map_or(name.as_str(), |(base, _)| base);

@@ -85,12 +85,31 @@ pub struct BookmarkForm {
     pub emoji: Option<String>,
 }
 
+/// The Add people dialog: the channel, who is chosen and the search.
+#[derive(Clone, Debug, Default)]
+pub struct AddPeople {
+    pub channel: String,
+    pub people: Vec<String>,
+    pub query: String,
+    pub suggestion: usize,
+}
+
+/// A change to a channel everyone there sees, asked about first.
+#[derive(Clone, Debug)]
+pub enum ChannelChange {
+    /// Takes this person out.
+    Remove(String),
+    Archive,
+}
+
 /// The dialog over the window, if any.
 #[derive(Clone, Debug)]
 pub enum Modal {
     CreateChannel(NewChannel),
     /// Adding a bookmark, or changing one.
     Bookmark(BookmarkForm),
+    AddPeople(AddPeople),
+    Change { channel: String, change: ChannelChange },
     /// Preferences, on one of its sections.
     Preferences(Preferences),
     /// A channel's details: its about tab, or its members; and the name,

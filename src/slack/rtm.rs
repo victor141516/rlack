@@ -198,8 +198,10 @@ fn parse(value: &Value) -> Option<Rtm> {
             }
             Rtm::Joined(conversation)
         }
-        "channel_left" | "group_left" | "channel_deleted" | "group_close" | "channel_archive"
-        | "group_archive" => Rtm::Left(channel()),
+        "channel_left" | "group_left" | "channel_deleted" | "group_close" => Rtm::Left(channel()),
+        "channel_archive" | "group_archive" => Rtm::Archived { channel: channel(), on: true },
+        "channel_unarchive" | "group_unarchive" => Rtm::Archived { channel: channel(), on: false },
+        "member_joined_channel" | "member_left_channel" => Rtm::MembersChanged(channel()),
         "channel_rename" | "group_rename" => Rtm::Renamed {
             channel: text(&value["channel"]["id"]),
             name: text(&value["channel"]["name"]),

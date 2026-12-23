@@ -120,6 +120,11 @@ pub enum Command {
         blocks: serde_json::Value,
     },
     DeleteDraft(String),
+    /// Adds people to a channel, or takes one out.
+    Invite { channel: String, users: Vec<String> },
+    Kick { channel: String, user: String },
+    /// Archives a channel for everyone, or opens it again.
+    Archive { channel: String, on: bool },
     /// Schedules a message, or moves one to another time.
     Schedule(Box<Schedule>),
     /// What is pinned in a conversation, and its bookmarks.
@@ -567,6 +572,9 @@ pub enum Rtm {
     Pinned { channel: String, ts: String, by: Option<String> },
     /// A conversation's bookmarks changed.
     Bookmarks(String),
+    /// Someone came into a conversation or left it.
+    MembersChanged(String),
+    Archived { channel: String, on: bool },
 }
 
 impl Event {
@@ -1144,6 +1152,35 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         Command::Leave(channel) => {
             client.call("conversations.leave", &[("channel", channel.as_str())]).await?;
             events.emit(Event::Rtm(Rtm::Left(channel)));
+        }
+        Command::Invite { channel, users } => {
+            let ids = users.join(",");
+            // Those it can't add don't keep the others out.
+            let params = [("channel", channel.as_str()), ("users", ids.as_str()), ("force", "true")];
+            let answer = client.answer("conversations.invite", &params).await?;
+            events.emit(Event::Rtm(Rtm::MembersChanged(channel)));
+            let mut refused: Vec<&str> =
+                answer["errors"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str()).collect();
+            if answer["ok"] != true && refused.is_empty() {
+                refused.push(answer["error"].as_str().unwrap_or("no answer"));
+            }
+            if !refused.is_empty() {
+                refused.dedup();
+                anyhow::bail!("Not everyone could be added: {}", refused.join(", ").replace('_', " "));
+            }
+        }
+        Command::Kick { channel, user } => {
+            let params = [("channel", channel.as_str()), ("user", user.as_str())];
+            client.call("conversations.kick", &params).await.context("Couldn't remove them")?;
+            events.emit(Event::Rtm(Rtm::MembersChanged(channel)));
+        }
+        Command::Archive { channel, on } => {
+            let method = if on { "conversations.archive" } else { "conversations.unarchive" };
+            client
+                .call(method, &[("channel", channel.as_str())])
+                .await
+                .context(if on { "Couldn't archive the channel" } else { "Couldn't unarchive the channel" })?;
+            events.emit(Event::Rtm(Rtm::Archived { channel, on }));
         }
         Command::SetNotify { channel, notify } => {
             let (name, value) = notify.pref();

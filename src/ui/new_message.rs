@@ -17,7 +17,7 @@ use crate::workspace::{NEW_MESSAGE, Workspace};
 
 const MAX_SUGGESTIONS: usize = 8;
 
-enum Suggestion<'a> {
+pub(super) enum Suggestion<'a> {
     Person(String),
     Channel(&'a Conversation),
 }
@@ -190,16 +190,16 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
 }
 
 /// The search text without the `@` or `#` Slack lets people type first.
-fn query_text(query: &str) -> &str {
+pub(super) fn query_text(query: &str) -> &str {
     query.trim().trim_start_matches(['@', '#'])
 }
 
-/// People (from the workspace and Slack's people search) and, before
-/// anyone is chosen, channels, whose names match the query.
-fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
-    let form = &view.new_message;
-    let raw = form.query.trim();
-    let query = query_text(raw).to_lowercase();
+/// The people (from the workspace and Slack's people search) whose names
+/// match `query` and `taken` doesn't leave out, those starting with it
+/// first.
+pub(super) fn people(ws: &Workspace, query: &str, taken: impl Fn(&String) -> bool) -> Vec<String> {
+    let raw = query_text(query);
+    let query = raw.to_lowercase();
     if query.is_empty() {
         return Vec::new();
     }
@@ -209,23 +209,32 @@ fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
             .any(|name| name.to_lowercase().contains(&query))
     };
     let mut people: Vec<(bool, String)> = Vec::new();
-    if !raw.starts_with('#') {
-        let found = ws.people.1.iter().filter(|_| ws.people.0 == query_text(raw));
-        let local = ws.users.values().filter(|user| !user.deleted && matches(user)).map(|user| &user.id);
-        for id in found.chain(local) {
-            if form.recipients.contains(id) || people.iter().any(|(_, known)| known == id) {
-                continue;
-            }
-            let prefix = ws.users.get(id).is_some_and(|user| user.label().to_lowercase().starts_with(&query));
-            people.push((prefix, id.clone()));
+    let found = ws.people.1.iter().filter(|_| ws.people.0 == raw);
+    let local = ws.users.values().filter(|user| !user.deleted && matches(user)).map(|user| &user.id);
+    for id in found.chain(local) {
+        if taken(id) || people.iter().any(|(_, known)| known == id) {
+            continue;
         }
+        let prefix = ws.users.get(id).is_some_and(|user| user.label().to_lowercase().starts_with(&query));
+        people.push((prefix, id.clone()));
     }
     people.sort_by_key(|(prefix, _)| !*prefix);
-    let mut out: Vec<Suggestion<'a>> = people
-        .into_iter()
-        .map(|(_, id)| Suggestion::Person(id))
-        .take(MAX_SUGGESTIONS)
-        .collect();
+    people.into_iter().map(|(_, id)| id).take(MAX_SUGGESTIONS).collect()
+}
+
+/// People and, before anyone is chosen, channels, whose names match the
+/// query.
+fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
+    let form = &view.new_message;
+    let raw = form.query.trim();
+    let query = query_text(raw).to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Suggestion<'a>> = Vec::new();
+    if !raw.starts_with('#') {
+        out.extend(people(ws, raw, |id| form.recipients.contains(id)).into_iter().map(Suggestion::Person));
+    }
     if form.recipients.is_empty() && !raw.starts_with('@') {
         let room = MAX_SUGGESTIONS.saturating_sub(out.len()).max(3);
         out.extend(
@@ -241,7 +250,7 @@ fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
 
 /// A chosen person: picture, name, and a cross to take them off. True
 /// when the cross was clicked.
-fn chip(ui: &mut Ui, ws: &Workspace, id: &str) -> bool {
+pub(super) fn chip(ui: &mut Ui, ws: &Workspace, id: &str) -> bool {
     let user = ws.user(id);
     let label = user.map_or(id, |u| u.label());
     let galley = ui
@@ -266,7 +275,7 @@ fn chip(ui: &mut Ui, ws: &Workspace, id: &str) -> bool {
 }
 
 /// One suggestion; true when clicked.
-fn suggestion_row(ui: &mut Ui, ws: &Workspace, suggestion: &Suggestion<'_>, selected: bool) -> bool {
+pub(super) fn suggestion_row(ui: &mut Ui, ws: &Workspace, suggestion: &Suggestion<'_>, selected: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let fill = if selected {
         theme::LINK.gamma_multiply(0.85)

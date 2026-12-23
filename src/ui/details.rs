@@ -7,7 +7,7 @@
 
 use egui::{Align2, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
-use super::view::{Modal, ViewState};
+use super::view::{ChannelChange, Modal, ViewState};
 use super::{Action, browse, profile, widgets};
 use crate::backend::ChannelField;
 use crate::model::{ConvKind, Conversation, User};
@@ -25,6 +25,7 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
         return;
     };
     let mut close = false;
+    let mut change = None;
     // Escape while editing cancels the edit, not the dialog.
     let was_editing = editing.is_some();
     let id = Id::unique("channel-details");
@@ -80,15 +81,17 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
                 .show(ui, |ui| {
                     ui.set_min_height(height - (ui.min_rect().top() - top) - 32.0);
                     if *members && count.is_some() {
-                        member_list(ui, ws, conversation, actions, &mut close);
+                        member_list(ui, ws, conversation, actions, &mut close, &mut change);
                     } else if conversation.is_channel() {
-                        about(ui, ws, conversation, editing, actions, &mut close);
+                        about(ui, ws, conversation, editing, actions, &mut close, &mut change);
                     } else {
                         dm_about(ui, ws, conversation, editing, actions, &mut close);
                     }
                 });
         });
-    if close || (modal.should_close() && !was_editing) {
+    if let Some(change) = change {
+        view.modal = Some(Modal::Change { channel: conversation.id.clone(), change });
+    } else if close || (modal.should_close() && !was_editing) {
         view.modal = None;
     }
 }
@@ -344,6 +347,7 @@ fn about(
     editing: &mut Option<(ChannelField, String)>,
     actions: &mut Vec<Action>,
     close: &mut bool,
+    change: &mut Option<ChannelChange>,
 ) {
     let channel = conversation.id.as_str();
     let mut rows = About { channel, editing, actions };
@@ -366,36 +370,35 @@ fn about(
             );
             row(ui, &mut rows, "Created by", &created, "", None);
         }
-        if conversation.is_member && !conversation.is_general {
-            widgets::hline(ui, theme::BORDER_SOFT);
-            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    rect.shrink(1.0),
-                    CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 },
-                    theme::MESSAGE_HOVER,
-                );
-            }
-            ui.painter().text(
-                pos2(rect.left() + 20.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                "Leave channel",
-                theme::bold(15.0),
-                theme::DANGER,
-            );
-            if widgets::named(response, "Leave channel")
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
+        // Nobody leaves or archives the channel everyone is in.
+        if conversation.is_member && !conversation.is_general && !conversation.is_archived {
+            if danger_row(ui, "Leave channel", false) {
                 rows.actions.push(Action::Membership {
                     channel: conversation.id.clone(),
                     join: false,
                 });
                 *close = true;
             }
+            if danger_row(ui, "Archive channel for everyone", true) {
+                *change = Some(ChannelChange::Archive);
+            }
         }
     });
     channel_id(ui, channel);
+}
+
+/// A row of the About tab that ends something, in red; true when clicked.
+fn danger_row(ui: &mut Ui, label: &str, last: bool) -> bool {
+    widgets::hline(ui, theme::BORDER_SOFT);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    if response.hovered() {
+        let round = if last { 8 } else { 0 };
+        let corners = CornerRadius { nw: 0, ne: 0, sw: round, se: round };
+        ui.painter().rect_filled(rect.shrink(1.0), corners, theme::MESSAGE_HOVER);
+    }
+    let at = pos2(rect.left() + 20.0, rect.center().y);
+    ui.painter().text(at, Align2::LEFT_CENTER, label, theme::bold(15.0), theme::DANGER);
+    widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// A DM's or group DM's About tab: the topic; for a DM, the person's local
@@ -486,7 +489,21 @@ fn channel_id(ui: &mut Ui, channel: &str) {
     });
 }
 
-fn member_list(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, actions: &mut Vec<Action>, close: &mut bool) {
+fn member_list(
+    ui: &mut Ui,
+    ws: &Workspace,
+    conversation: &Conversation,
+    actions: &mut Vec<Action>,
+    close: &mut bool,
+    change: &mut Option<ChannelChange>,
+) {
+    let mine = conversation.is_channel() && conversation.is_member && !conversation.is_archived;
+    if mine {
+        if widgets::outline_button(ui, "Add People").clicked() {
+            actions.push(Action::AddPeople(conversation.id.clone()));
+        }
+        ui.add_space(10.0);
+    }
     let Some(members) = ws.members(&conversation.id) else {
         let rect = ui.available_rect_before_wrap();
         ui.put(
@@ -497,14 +514,15 @@ fn member_list(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, actions
     };
     egui::ScrollArea::vertical()
         .id_salt("details-members")
-        .max_height(380.0)
+        .max_height(340.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for id in &members.ids {
                 let user = ws.user(id);
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-                if response.hovered() {
+                let near = ui.rect_contains_pointer(rect);
+                if near {
                     ui.painter().rect_filled(rect, CornerRadius::same(6), theme::MESSAGE_HOVER);
                 }
                 let avatar = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(36.0));
@@ -531,6 +549,19 @@ fn member_list(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, actions
                 if widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     actions.push(Action::OpenDm(id.clone()));
                     *close = true;
+                }
+                if near && mine && !conversation.is_general && *id != ws.self_id {
+                    let at = pos2(rect.right() - 16.0, rect.center().y);
+                    let galley = ui.painter().layout_no_wrap("Remove".to_owned(), theme::bold(13.0), theme::LINK);
+                    let link = Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+                    ui.painter().galley(link.min, galley, theme::LINK);
+                    let remove = ui.interact(link.expand(6.0), ui.scope_id().with(("remove", id)), Sense::click());
+                    if widgets::named(remove, &format!("Remove {label}"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *change = Some(ChannelChange::Remove(id.clone()));
+                    }
                 }
             }
             if members.count as usize > members.ids.len() {

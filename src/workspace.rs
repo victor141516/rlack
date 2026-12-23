@@ -2501,6 +2501,19 @@ impl Workspace {
             Rtm::DraftGone(id) => self.draft_gone(&id),
             Rtm::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
             Rtm::Bookmarks(channel) => self.bookmarks_changed(channel),
+            Rtm::MembersChanged(channel) => {
+                if self.members.contains_key(&channel) {
+                    self.refresh_members(&channel);
+                }
+            }
+            Rtm::Archived { channel, on } => {
+                if let Some(conversation) = self.conversation_mut(&channel) {
+                    conversation.is_archived = on;
+                }
+                if let Some(item) = self.directory.items.iter_mut().find(|item| item.id == channel) {
+                    item.archived = on;
+                }
+            }
             Rtm::MyGroup { id, member } => {
                 if member {
                     self.my_groups.insert(id);
