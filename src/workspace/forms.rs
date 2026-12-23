@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::Workspace;
 use crate::backend::{Command, FormFiles};
-use crate::blockkit::{self, Answer, Choice, Element, Interaction, Kind, Origin, View};
+use crate::blockkit::{self, Answer, AppHome, Choice, Element, Interaction, Kind, Origin, View};
 use crate::ui::controls;
-use crate::ui::view::Form;
+use crate::ui::view::{Form, Tab};
 
 /// How many uses' tokens are kept, as many as the web client does.
 const TOKENS: usize = 10;
@@ -120,7 +120,9 @@ impl Workspace {
                 }
             }
             Origin::View { id, .. } => {
-                self.view.forms.iter().find(|form| form.view.id == *id).map_or(&[], |form| form.view.blocks.as_slice())
+                let forms = self.view.forms.iter().map(|form| &form.view);
+                let homes = self.homes.values().filter_map(|home| home.view.as_ref());
+                forms.chain(homes).find(|view| view.id == *id).map_or(&[], |view| view.blocks.as_slice())
             }
         }
     }
@@ -158,9 +160,34 @@ impl Workspace {
     }
 
     pub(super) fn form_updated(&mut self, id: String, view: Option<View>, ctx: &egui::Context) {
+        let home = |home: &AppHome| home.view.as_ref().is_some_and(|view| view.id == id);
         if self.view.forms.iter().any(|form| form.view.id == id) {
             self.want_form(id, view, false, ctx);
+        } else if let Some((channel, home)) = self.homes.iter_mut().find(|(_, shown)| home(shown)) {
+            match view {
+                Some(view) => home.view = Some(view),
+                None => self.backend.send(Command::LoadHome(channel.clone())),
+            }
         }
+    }
+
+    /// A DM opened: an app's is told, and what it offers fetched.
+    pub(super) fn open_app(&mut self, channel: &str) {
+        let app = self
+            .conversation(channel)
+            .and_then(|conversation| conversation.im_user())
+            .and_then(|user| self.users.get(user))
+            .is_some_and(|user| user.is_app());
+        if app {
+            self.backend.send(Command::LoadHome(channel.to_owned()));
+            self.backend.send(Command::AppOpened { channel: channel.to_owned(), home: false });
+        }
+    }
+
+    /// Shows an app's Home tab, which the app may bring up to date.
+    pub fn show_home(&mut self, channel: &str) {
+        self.view.tab = Some((channel.to_owned(), Tab::Home));
+        self.backend.send(Command::AppOpened { channel: channel.to_owned(), home: true });
     }
 
     fn want_form(&mut self, id: String, view: Option<View>, dialog: bool, ctx: &egui::Context) {

@@ -1,13 +1,15 @@
 //! The forms apps open over the window (Slack's modals and older dialogs),
 //! and the confirmation some of their buttons ask for.
 
+use std::collections::HashMap;
+
 use egui::{Align, Context, Id, Key, Layout, Modifiers, vec2};
 
 use super::message::target_action;
 use super::text::{self, Base};
 use super::view::ViewState;
 use super::{Action, controls, widgets};
-use crate::blockkit::{ButtonStyle, Kind};
+use crate::blockkit::{ButtonStyle, Kind, View};
 use crate::richtext::Block;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -49,23 +51,7 @@ fn form(ctx: &Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<A
                 ui.set_width(WIDTH - 24.0);
                 ui.add_enabled_ui(!form.busy, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for block in &form.view.blocks {
-                        let base = Base { origin: Some(&form.view.origin), ..Base::BODY };
-                        let target = match block {
-                            Block::Input(input) => {
-                                let error = form.errors.get(&input.element.block_id).map(String::as_str);
-                                let top = ui.cursor();
-                                let target = controls::input(ui, ws, input, base.origin, error);
-                                if error.is_some() && std::mem::take(&mut form.reveal) {
-                                    ui.scroll_to_rect(top.with_max_y(ui.cursor().top()), Some(Align::Center));
-                                }
-                                target
-                            }
-                            block => text::blocks(ui, ws, std::slice::from_ref(block), base),
-                        };
-                        actions.extend(target.map(target_action));
-                        ui.add_space(18.0);
-                    }
+                    blocks(ui, ws, &form.view, &form.errors, &mut form.reveal, actions);
                 });
             });
         ui.add_space(6.0);
@@ -99,6 +85,35 @@ fn form(ctx: &Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<A
         actions.push(Action::CloseForm { all: true });
     } else if cancel || (escape && !asking && untouched()) {
         actions.push(Action::CloseForm { all: !stacked });
+    }
+}
+
+/// What an app put in a form or in its Home, fields and all, with what is
+/// wrong in them; the first of those is scrolled to on `reveal`.
+pub fn blocks(
+    ui: &mut egui::Ui,
+    ws: &Workspace,
+    view: &View,
+    errors: &HashMap<String, String>,
+    reveal: &mut bool,
+    actions: &mut Vec<Action>,
+) {
+    for block in &view.blocks {
+        let base = Base { origin: Some(&view.origin), ..Base::BODY };
+        let target = match block {
+            Block::Input(input) => {
+                let error = errors.get(&input.element.block_id).map(String::as_str);
+                let top = ui.cursor();
+                let target = controls::input(ui, ws, input, base.origin, error);
+                if error.is_some() && std::mem::take(reveal) {
+                    ui.scroll_to_rect(top.with_max_y(ui.cursor().top()), Some(Align::Center));
+                }
+                target
+            }
+            block => text::blocks(ui, ws, std::slice::from_ref(block), base),
+        };
+        actions.extend(target.map(target_action));
+        ui.add_space(18.0);
     }
 }
 

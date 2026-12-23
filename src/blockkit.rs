@@ -780,6 +780,32 @@ pub struct View {
     pub notify_cancel: bool,
 }
 
+/// What an app's DM offers (`conversations.info` with `return_app_home`).
+#[derive(Clone, Debug)]
+pub struct AppHome {
+    /// It has a Home tab, and what the app put in it for you.
+    pub tab: bool,
+    pub view: Option<View>,
+    /// It takes messages; if not, whether there are messages to read.
+    pub writable: bool,
+    pub messages: bool,
+}
+
+impl AppHome {
+    /// `None` for a DM that isn't an app's.
+    pub fn from_json(info: &Value) -> Option<Self> {
+        let home = info["app_home"].as_object()?;
+        let on = |key: &str| home.get(key).and_then(Value::as_bool);
+        let messages = on("messages_tab_enabled").unwrap_or(true);
+        Some(Self {
+            tab: on("home_tab_enabled") == Some(true),
+            view: View::from_json(&info["home_view"]),
+            writable: messages && on("messages_tab_read_only_enabled") != Some(true),
+            messages,
+        })
+    }
+}
+
 impl View {
     pub fn from_json(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?.to_owned();

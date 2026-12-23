@@ -232,6 +232,7 @@ fn parse(value: &Value) -> Option<Rtm> {
             let named = [&value["bookmark"]["channel_id"], &value["channel_id"], &value["channel"]];
             Rtm::Bookmarks(named.into_iter().find_map(|channel| channel.as_str())?.to_owned())
         }
+        "view_opened" if value["channel_id"].is_string() || value["view"]["type"] == "home" => Rtm::HomeOpened(channel()),
         "view_opened" => Rtm::ViewOpened {
             id: text(&value["view_id"]),
             token: text(&value["client_token"]),

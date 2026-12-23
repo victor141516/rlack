@@ -155,6 +155,8 @@ pub enum Action {
     Reschedule { id: String, at: i64 },
     SendScheduled(String),
     Unschedule { id: String, channel: String, thread_ts: Option<String> },
+    /// Shows the Home tab of an app's DM.
+    ShowHome(String),
     /// Pins a message for everyone in its conversation, or un-pins it.
     Pin { channel: String, ts: String, on: bool },
     SaveBookmark(Box<view::BookmarkForm>),
@@ -595,7 +597,7 @@ fn toast(ui: &mut Ui, ws: &mut Workspace) {
 pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
     match action {
         Action::Open(channel) => {
-            ws.view.pins = None;
+            ws.view.tab = None;
             // A conversation goes with the channel list, as in Slack.
             if ws.view.sidebar == view::SidebarMode::Files {
                 ws.view.sidebar = view::SidebarMode::Home;
@@ -775,6 +777,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Schedule { channel, thread_ts, at } => ws.schedule(&channel, thread_ts.as_deref(), at),
         Action::Reschedule { id, at } => ws.reschedule(&id, at),
         Action::SendScheduled(id) => ws.send_scheduled(&id),
+        Action::ShowHome(channel) => ws.show_home(&channel),
         Action::Pin { channel, ts, on } => ws.pin(&channel, &ts, on),
         Action::SaveBookmark(form) => {
             let view::BookmarkForm { channel, id, link, title, emoji } = *form;

@@ -212,6 +212,14 @@ pub enum DraftsTab {
     Sent,
 }
 
+/// A conversation's tabs beside its messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    /// An app's Home.
+    Home,
+    Pins,
+}
+
 /// The dialog that asks when a message goes out: which, and the date and
 /// time picked.
 pub struct ScheduleForm {
@@ -314,8 +322,8 @@ pub struct ViewState {
     /// The Forward this message dialog.
     pub forward: Option<ForwardForm>,
     pub schedule: Option<ScheduleForm>,
-    /// The conversation on its Pins tab.
-    pub pins: Option<String>,
+    /// The conversation showing another tab than its messages.
+    pub tab: Option<(String, Tab)>,
     /// A message drawn as if the pointer were on it, toolbar and all (the
     /// snapshot mode's `RLACK_HOVER`).
     pub hover: Option<String>,

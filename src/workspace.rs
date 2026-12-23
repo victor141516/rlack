@@ -304,6 +304,8 @@ pub struct Workspace {
     /// first, and its bookmarks.
     pins: HashMap<String, Vec<Pin>>,
     bookmarks: HashMap<String, Vec<Bookmark>>,
+    /// By conversation: what the apps' DMs opened offer.
+    pub homes: HashMap<String, crate::blockkit::AppHome>,
     pub pane: Pane,
     pub directory: Directory,
     pub everyone: Everyone,
@@ -401,6 +403,7 @@ impl Workspace {
             toast: None,
             pins: HashMap::new(),
             bookmarks: HashMap::new(),
+            homes: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
             everyone: Everyone::default(),
@@ -637,6 +640,7 @@ impl Workspace {
         }
         self.load_history(channel);
         self.load_shelf(channel);
+        self.open_app(channel);
         if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
             self.thread = None;
         }
@@ -2151,6 +2155,9 @@ impl Workspace {
             }
             Event::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
             Event::Sections(sections) => self.sections = sections,
+            Event::Home { channel, home } => {
+                self.homes.insert(channel, *home);
+            }
             Event::Bookmarks { channel, bookmarks } => {
                 self.bookmarks.insert(channel, bookmarks);
             }
@@ -2526,6 +2533,7 @@ impl Workspace {
             }
             Rtm::ViewOpened { id, token, view } => self.form_opened(id, &token, view.map(|view| *view), false, ctx),
             Rtm::ViewUpdated { id, view } => self.form_updated(id, view.map(|view| *view), ctx),
+            Rtm::HomeOpened(channel) => self.backend.send(Command::LoadHome(channel)),
             Rtm::DialogOpened { id, token } => self.form_opened(id, &token, None, true, ctx),
             Rtm::AppsChanged => self.backend.send(Command::LoadCommands),
         }
@@ -2554,7 +2562,9 @@ impl Workspace {
         if self.status != Status::Ready {
             return;
         }
+        // Another tab open, its messages aren't seen.
         if focused
+            && self.view.tab.is_none()
             && let Some(channel) = self.current.clone()
             && self.held_unread.as_ref() != Some(&channel)
             && let Some(latest) = self

@@ -4,7 +4,7 @@
 use egui::{CornerRadius, CursorIcon, Id, Popup, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::message::{self, Card};
-use super::view::{BookmarkForm, Modal, ViewState};
+use super::view::{BookmarkForm, Modal, Tab, ViewState};
 use super::{Action, widgets};
 use crate::model::{Bookmark, Pin};
 use crate::theme::{self, Icon};
@@ -13,11 +13,13 @@ use crate::workspace::Workspace;
 const HEIGHT: f32 = 40.0;
 /// The widest a bookmark's name gets.
 const NAME: f32 = 160.0;
+/// The widest an app's Home gets.
+const HOME: f32 = 760.0;
 
 /// One tab or bookmark at `x`: its icon and name, underlined when open.
 /// Its response, `None` when it doesn't fit before `limit`.
-fn tab(ui: &Ui, ws: &Workspace, x: f32, limit: f32, tab: Tab<'_>) -> Option<egui::Response> {
-    let Tab { look, name, id, open } = tab;
+fn tab(ui: &Ui, ws: &Workspace, x: f32, limit: f32, tab: Shown<'_>) -> Option<egui::Response> {
+    let Shown { look, name, id, open } = tab;
     let color = if open { theme::TEXT_STRONG } else { theme::MUTED };
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), theme::bold(14.0), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(NAME);
@@ -44,7 +46,7 @@ fn tab(ui: &Ui, ws: &Workspace, x: f32, limit: f32, tab: Tab<'_>) -> Option<egui
     Some(widgets::named(response, name).on_hover_cursor(CursorIcon::PointingHand))
 }
 
-struct Tab<'a> {
+struct Shown<'a> {
     look: Look<'a>,
     name: &'a str,
     id: Id,
@@ -78,23 +80,24 @@ pub fn tabs(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ac
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("tabs", channel)));
     let id = |part: &str| Id::unique(("shelf", channel, part));
-    let pins = ws.pins(channel);
-    // Its last pin gone, a conversation shows its messages.
-    let pinned = shows_pins(ws, view, channel);
+    let open = open_tab(ws, view, channel);
+    let home = ws.homes.get(channel);
     let mut x = rect.left() + 12.0;
-    if let Some(messages) = tab(ui, ws, x, f32::INFINITY, Tab { look: Look::Icon(Icon::MessageCircle), name: "Messages", id: id("messages"), open: !pinned }) {
-        if messages.clicked() {
-            view.pins = None;
+    let own = [
+        (home.is_some_and(|home| home.tab), Some(Tab::Home), Icon::House, "Home"),
+        (home.is_none_or(|home| home.messages), None, Icon::MessageCircle, "Messages"),
+        (!ws.pins(channel).is_empty(), Some(Tab::Pins), Icon::Pin, "Pins"),
+    ];
+    for (_, which, icon, name) in own.into_iter().filter(|(there, ..)| *there) {
+        let shown = Shown { look: Look::Icon(icon), name, id: id(name), open: open == which };
+        let Some(response) = tab(ui, ws, x, f32::INFINITY, shown) else { continue };
+        if response.clicked() {
+            match which {
+                Some(Tab::Home) => actions.push(Action::ShowHome(channel.to_owned())),
+                _ => view.tab = which.map(|which| (channel.to_owned(), which)),
+            }
         }
-        x = messages.rect.right() + 2.0;
-    }
-    if !pins.is_empty()
-        && let Some(tab) = tab(ui, ws, x, f32::INFINITY, Tab { look: Look::Icon(Icon::Pin), name: "Pins", id: id("pins"), open: pinned })
-    {
-        if tab.clicked() {
-            view.pins = Some(channel.to_owned());
-        }
-        x = tab.rect.right() + 2.0;
+        x = response.rect.right() + 2.0;
     }
 
     // Bookmarks as far as they fit, before the "+" and, if need be, a menu
@@ -106,7 +109,7 @@ pub fn tabs(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ac
     for (index, bookmark) in top.iter().enumerate() {
         let last = index + 1 == top.len();
         let limit = if last { end } else { end - 76.0 };
-        let Some(response) = tab(ui, ws, x, limit, Tab { look: Look::Bookmark(bookmark), name: &bookmark.title, id: id(&bookmark.id), open: false }) else {
+        let Some(response) = tab(ui, ws, x, limit, Shown { look: Look::Bookmark(bookmark), name: &bookmark.title, id: id(&bookmark.id), open: false }) else {
             break;
         };
         x = response.rect.right() + 2.0;
@@ -132,7 +135,7 @@ pub fn tabs(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ac
     }
     if shown < top.len() {
         let label = format!("{} more", top.len() - shown);
-        if let Some(more) = tab(ui, ws, x, end, Tab { look: Look::Icon(Icon::Ellipsis), name: &label, id: id("more"), open: false }) {
+        if let Some(more) = tab(ui, ws, x, end, Shown { look: Look::Icon(Icon::Ellipsis), name: &label, id: id("more"), open: false }) {
             x = more.rect.right() + 2.0;
             Popup::menu(&more).width(240.0).show(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -190,9 +193,38 @@ fn manage(response: &egui::Response, channel: &str, bookmark: &Bookmark, view: &
     });
 }
 
-/// Whether the pins show instead of the messages.
-pub fn shows_pins(ws: &Workspace, view: &ViewState, channel: &str) -> bool {
-    view.pins.as_deref() == Some(channel) && !ws.pins(channel).is_empty()
+/// The tab open instead of the messages. Its last pin gone, a conversation
+/// shows its messages; an app without them shows its Home.
+pub fn open_tab(ws: &Workspace, view: &ViewState, channel: &str) -> Option<Tab> {
+    let home = ws.homes.get(channel);
+    let chosen = view.tab.as_ref().filter(|(shown, _)| shown == channel).map(|(_, tab)| *tab);
+    chosen
+        .filter(|tab| match tab {
+            Tab::Home => home.is_some_and(|home| home.tab),
+            Tab::Pins => !ws.pins(channel).is_empty(),
+        })
+        .or_else(|| home.filter(|home| home.tab && !home.messages).map(|_| Tab::Home))
+}
+
+/// An app's Home tab: what it shows you, as it left it.
+pub fn home(ui: &mut Ui, ws: &Workspace, channel: &str, actions: &mut Vec<Action>) {
+    let Some(shown) = ws.homes.get(channel).and_then(|home| home.view.as_ref()) else {
+        ui.painter().text(
+            ui.available_rect_before_wrap().center(),
+            egui::Align2::CENTER_CENTER,
+            "This app has nothing in its Home yet",
+            theme::regular(15.0),
+            theme::MUTED,
+        );
+        return;
+    };
+    egui::ScrollArea::vertical().id_salt(("app-home", channel)).auto_shrink(false).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(24, 20)).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(HOME));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::forms::blocks(ui, ws, shown, &Default::default(), &mut false, actions);
+        });
+    });
 }
 
 /// The Pins tab: each pinned message, the last pinned first.

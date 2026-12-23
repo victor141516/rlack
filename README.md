@@ -30,7 +30,7 @@ blink.
 - 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
 - 📌 Pinned messages and bookmarks in tabs under a conversation's name, to open, add, change and remove. Links to your workspace's messages open right here.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
-- 🧩 Apps. Their buttons, menus and date pickers work, and the forms they open show over the window, with every kind of field. Type `/` for slash commands and shortcuts; the ones for messages are in each message's More actions menu.
+- 🧩 Apps. Their buttons, menus and date pickers work, and the forms they open show over the window, with every kind of field. Type `/` for slash commands and shortcuts; the ones for messages are in each message's More actions menu. An app's DM has its Home tab.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.

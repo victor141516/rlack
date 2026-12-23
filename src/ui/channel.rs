@@ -8,7 +8,7 @@ use egui::{
 
 use super::composer::{self, Spec};
 use super::message::{self, Row};
-use super::view::ViewState;
+use super::view::{Tab, ViewState};
 use super::{Action, shelf, widgets};
 use crate::backend::ConnState;
 use crate::model::{ConvKind, Conversation, Message, Notify};
@@ -46,9 +46,10 @@ pub fn conversation(
     if ws.conn != ConnState::Connected {
         banner(ui, ws.conn);
     }
-    if !split && shelf::shows_pins(ws, view, channel) {
-        shelf::pins(ui, ws, channel, actions);
-        return;
+    match shelf::open_tab(ws, view, channel).filter(|_| !split) {
+        Some(Tab::Pins) => return shelf::pins(ui, ws, channel, actions),
+        Some(Tab::Home) => return shelf::home(ui, ws, channel, actions),
+        None => {}
     }
 
     let placeholder = match conversation {
@@ -69,6 +70,13 @@ pub fn conversation(
             // A channel opened from the browser without joining: a preview.
             if let Some(conversation) = conversation.filter(|c| c.is_channel() && !c.is_member) {
                 join_bar(ui, conversation, actions);
+                return;
+            }
+            if ws.homes.get(channel).is_some_and(|home| !home.writable) {
+                bar(ui, |ui| {
+                    let text = "This app doesn't take messages.";
+                    ui.label(egui::RichText::new(text).font(theme::regular(15.0)).color(theme::MUTED));
+                });
                 return;
             }
             composer::show(

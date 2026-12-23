@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::Credentials;
-use crate::blockkit::{Answer, Choice, Request, View, choices};
+use crate::blockkit::{Answer, AppHome, Choice, Request, View, choices};
 use crate::model::{
     ActivityItem, ActivityTab, AppCommand, Bookmark, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
     Notify, NotifyPrefs, Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
@@ -120,6 +120,11 @@ pub enum Command {
         blocks: serde_json::Value,
     },
     DeleteDraft(String),
+    /// What an app's DM offers, its Home tab with it.
+    LoadHome(String),
+    /// Tells an app its DM opened, on its Home tab or its messages: apps
+    /// bring their Home up to date then.
+    AppOpened { channel: String, home: bool },
     LoadSections,
     ChangeSections(SectionChange),
     /// Marks every conversation read.
@@ -498,6 +503,7 @@ pub enum Event {
     /// A message pinned by someone, or no longer pinned.
     Pinned { channel: String, ts: String, by: Option<String> },
     Bookmarks { channel: String, bookmarks: Vec<Bookmark> },
+    Home { channel: String, home: Box<AppHome> },
     /// The sidebar's sections, in their order.
     Sections(Vec<Section>),
     NotScheduled { request: Box<Schedule>, error: String },
@@ -597,6 +603,8 @@ pub enum Rtm {
     Pinned { channel: String, ts: String, by: Option<String> },
     /// A conversation's bookmarks changed.
     Bookmarks(String),
+    /// An app put a Home tab in its DM for the first time.
+    HomeOpened(String),
     /// Someone came into a conversation or left it.
     MembersChanged(String),
     /// The sidebar's sections, or what they hold.
@@ -1179,6 +1187,20 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         Command::Leave(channel) => {
             client.call("conversations.leave", &[("channel", channel.as_str())]).await?;
             events.emit(Event::Rtm(Rtm::Left(channel)));
+        }
+        Command::LoadHome(channel) => {
+            let params = [("channel", channel.as_str()), ("return_app_home", "true")];
+            if let Some(home) = AppHome::from_json(&client.call("conversations.info", &params).await?) {
+                events.emit(Event::Home { channel, home: Box::new(home) });
+            }
+        }
+        // Only the app misses it: nothing to tell the person.
+        Command::AppOpened { channel, home } => {
+            let tab = if home { "home" } else { "messages" };
+            let params = [("id", channel.as_str()), ("type", tab)];
+            if let Err(error) = client.call("apps.home.dispatchOpenEvent", &params).await {
+                log::warn!("opening the app of {channel}: {error:#}");
+            }
         }
         Command::LoadSections => events.emit(Event::Sections(sections(client).await?)),
         Command::ChangeSections(change) => {
