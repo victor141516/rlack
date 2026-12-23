@@ -644,7 +644,8 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
         }
     }
     let label_left = row.left() + ITEM_LABEL;
-    let badge_room = if conversation.mentions > 0 { 36.0 } else { 8.0 };
+    let huddle = ws.huddle(&conversation.id).is_some();
+    let badge_room = if conversation.mentions > 0 || huddle { 36.0 } else { 8.0 };
     let clip = Rect::from_min_max(pos2(label_left, row.top()), pos2(row.right() - badge_room, row.bottom()));
     let title = ws.title(conversation);
     let response = widgets::named(response, &title);
@@ -661,6 +662,9 @@ fn item(ui: &mut Ui, ws: &Workspace, conversation: &Conversation, selected: bool
             theme::regular(15.0),
             theme::chrome().sidebar_text.gamma_multiply(0.75),
         );
+    }
+    if huddle && conversation.mentions == 0 {
+        widgets::paint_icon(ui, Icon::Headphones, pos2(row.right() - 16.0, row.center().y), 14.0, color);
     }
     if conversation.mentions > 0 {
         widgets::badge(

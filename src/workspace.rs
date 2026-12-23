@@ -9,13 +9,14 @@ use crate::backend::{
     Backend, ChannelQuery, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload,
 };
 use crate::model::{
-    ActivityItem, ActivityTab, AppCommand, Bookmark, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
+    ActivityItem, ActivityTab, AppCommand, Bookmark, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Huddle, Message, Notify, NotifyPrefs,
     Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
 };
 use crate::ui::view::{DirectoryTab, ViewState};
 
 pub mod commands;
 pub mod schedule;
+mod huddles;
 mod sections;
 mod shelf;
 mod drafts;
@@ -307,6 +308,8 @@ pub struct Workspace {
     /// The sound or video file playing, and whether they play muted.
     pub player: Option<crate::media::Player>,
     pub muted: bool,
+    /// By conversation, the huddles going on.
+    huddles: HashMap<String, Huddle>,
     /// By conversation: what the apps' DMs opened offer.
     pub homes: HashMap<String, crate::blockkit::AppHome>,
     pub pane: Pane,
@@ -368,6 +371,7 @@ impl Workspace {
             name: creds.team_name.clone(),
             domain: creds.domain.clone(),
             icon: creds.icon.clone(),
+            huddles: false,
         };
         Self {
             creds,
@@ -409,6 +413,7 @@ impl Workspace {
             player: None,
             // Snapshots are taken without disturbing.
             muted: crate::snapshot::enabled(),
+            huddles: HashMap::new(),
             homes: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
@@ -1838,6 +1843,7 @@ impl Workspace {
                     history.messages.sort_by(|a, b| a.time().total_cmp(&b.time()));
                 }
                 self.note_people(&channel);
+                self.note_huddle(&channel);
                 self.prefetched(&channel, true);
             }
             Event::HistoryFailed { channel, error } => {
@@ -2400,6 +2406,9 @@ impl Workspace {
                 }
             }
             Rtm::Changed { channel, message } => {
+                if let Some(huddle) = message.huddle.as_deref() {
+                    self.huddle_changed(&channel, huddle.clone());
+                }
                 let ts = message.ts.clone();
                 self.for_message(&channel, &ts, |existing| existing.replace_with(message.clone()));
             }
@@ -2519,6 +2528,8 @@ impl Workspace {
             Rtm::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
             Rtm::Bookmarks(channel) => self.bookmarks_changed(channel),
             Rtm::SectionsChanged => self.backend.send(Command::LoadSections),
+            Rtm::Huddle { channel, huddle } => self.huddle_changed(&channel, huddle),
+            Rtm::HuddleInvite { channel, from } => self.huddle_invite(&channel, &from),
             Rtm::MembersChanged(channel) => {
                 if self.members.contains_key(&channel) {
                     self.refresh_members(&channel);

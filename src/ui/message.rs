@@ -438,6 +438,35 @@ pub fn reminder_times(now: chrono::DateTime<Local>) -> [(&'static str, i64); 5] 
     ]
 }
 
+/// Under a huddle's line: who is in it, or was, and the way in.
+fn huddle_line(ui: &mut Ui, ws: &Workspace, channel: &str, huddle: &crate::model::Huddle, actions: &mut Vec<Action>) {
+    const SHOWN: usize = 8;
+    let people = if huddle.over { &huddle.came } else { &huddle.participants };
+    if people.is_empty() && huddle.over {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for id in people.iter().take(SHOWN) {
+            let user = ws.user(id);
+            let label = user.map_or(id.as_str(), |user| user.label());
+            widgets::avatar(ui, user.and_then(|user| user.avatar.as_deref()), id, label, 24.0, 6.0).on_hover_text(label);
+        }
+        if people.len() > SHOWN {
+            let more = format!("+{}", people.len() - SHOWN);
+            ui.label(egui::RichText::new(more).font(theme::regular(13.0)).color(theme::MUTED));
+        }
+        if !huddle.over {
+            ui.add_space(4.0);
+            if widgets::outline_button(ui, "Join in the Browser").clicked() {
+                actions.push(Action::OpenUrl(ws.huddle_link(channel)));
+            }
+        }
+    });
+    ui.add_space(2.0);
+}
+
 /// A join, leave or topic change: one muted line with an icon in the
 /// avatar column, as Slack shows them.
 fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Action>) -> f32 {
@@ -459,7 +488,7 @@ fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Acti
         Some("channel_leave" | "group_leave") => Some(format!("{name} left {place}.")),
         Some("channel_archive" | "group_archive") => Some(format!("{name} archived {place}.")),
         Some("channel_unarchive" | "group_unarchive") => Some(format!("{name} unarchived {place}.")),
-        _ => None,
+        _ => message.huddle.as_ref().map(|huddle| huddle.says()),
     };
     content.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -484,10 +513,17 @@ fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Acti
         );
         time_link(ui, ws, row, time, &font, actions);
     });
+    if let Some(huddle) = &message.huddle {
+        huddle_line(&mut content, ws, row.channel, huddle, actions);
+        if !row.in_thread {
+            thread_bar(&mut content, ws, row.channel, message, row.highlighted, actions);
+        }
+    }
     let bottom = content.min_rect().bottom() + 6.0;
     let rect = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom));
     let icon = match message.subtype.as_deref() {
         Some("channel_join" | "group_join") => Icon::UserPlus,
+        _ if message.huddle.is_some() => Icon::Headphones,
         _ => Icon::Hash,
     };
     widgets::paint_icon(ui, icon, pos2(left + GUTTER + AVATAR / 2.0, top + 6.0 + 11.0), 18.0, theme::MUTED);

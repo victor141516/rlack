@@ -133,7 +133,8 @@ fn header(
     match conversation {
         Some(conversation) => match &conversation.kind {
             ConvKind::Channel { private } => {
-                member_stack(ui, ws, conversation, pos2(rect.right() - 112.0, y), actions);
+                let right = if ws.takes_huddles(conversation) { 146.0 } else { 112.0 };
+                member_stack(ui, ws, conversation, pos2(rect.right() - right, y), actions);
                 // The name opens the channel's details.
                 let galley = painter.layout_no_wrap(conversation.name.clone(), theme::black(18.0), theme::TEXT_STRONG);
                 let button = Rect::from_min_size(pos2(x - 4.0, y - 15.0), vec2(galley.size().x + 32.0, 30.0));
@@ -198,6 +199,9 @@ fn header(
         None => {
             painter.text(pos2(x, y), Align2::LEFT_CENTER, channel, theme::black(18.0), theme::TEXT_STRONG);
         }
+    }
+    if conversation.is_some_and(|conversation| ws.takes_huddles(conversation)) {
+        huddle_button(ui, ws, channel, pos2(rect.right() - 126.0, y), actions);
     }
     notify_button(ui, ws, channel, pos2(rect.right() - 92.0, y), rect.right() - 12.0, actions);
     search_button(ui, conversation, channel, pos2(rect.right() - 58.0, y), actions);
@@ -379,6 +383,29 @@ fn notify_option(ui: &mut Ui, icon: Icon, title: &str, detail: &str, chosen: boo
     ui.painter()
         .galley(pos2(rect.left() + 60.0, top + title_height + 3.0), detail_galley, detail_color);
     widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Starts a huddle, or joins the one going on, in Slack's own page: green
+/// while someone is in one.
+fn huddle_button(ui: &Ui, ws: &Workspace, channel: &str, center: egui::Pos2, actions: &mut Vec<Action>) {
+    let button = Rect::from_center_size(center, Vec2::splat(28.0));
+    let response = ui.interact(button, ui.scope_id().with(("channel-huddle", channel)), Sense::click());
+    let going = ws.huddle(channel);
+    let label = match going {
+        Some(huddle) => {
+            ui.painter().rect_filled(button, CornerRadius::same(6), theme::SEND);
+            widgets::paint_icon(ui, Icon::Headphones, center, 17.0, Color32::WHITE);
+            let people: Vec<String> = huddle.participants.iter().map(|user| ws.user_label(user)).collect();
+            format!("Join huddle in the browser: {}", people.join(", "))
+        }
+        None => {
+            widgets::paint_icon_button(ui, button, &response, Icon::Headphones, 17.0, theme::MUTED);
+            "Start a huddle in the browser".to_owned()
+        }
+    };
+    if widgets::named(response, &label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
+        actions.push(Action::OpenUrl(ws.huddle_link(channel)));
+    }
 }
 
 /// Starts a search of this conversation in the top bar's search box.

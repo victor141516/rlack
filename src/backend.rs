@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::Credentials;
 use crate::blockkit::{Answer, AppHome, Choice, Request, View, choices};
 use crate::model::{
-    ActivityItem, ActivityTab, AppCommand, Bookmark, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
+    ActivityItem, ActivityTab, AppCommand, Bookmark, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Huddle, Message,
     Notify, NotifyPrefs, Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
     commands_from_json,
 };
@@ -611,6 +611,10 @@ pub enum Rtm {
     MembersChanged(String),
     /// The sidebar's sections, or what they hold.
     SectionsChanged,
+    /// Someone came into a huddle or left it, or it ended.
+    Huddle { channel: String, huddle: Huddle },
+    /// Someone calls you to a huddle.
+    HuddleInvite { channel: String, from: String },
     Archived { channel: String, on: bool },
 }
 
@@ -2384,6 +2388,7 @@ async fn boot(client: &Client) -> Result<Boot> {
             .find_map(|key| boot["team"]["icon"][*key].as_str())
             .filter(|_| boot["team"]["icon"]["image_default"].as_bool() != Some(true))
             .map(str::to_owned),
+        huddles: boot["team"]["prefs"]["allow_huddles"] != false,
     };
     let open: Vec<String> = boot["is_open"]
         .as_array()

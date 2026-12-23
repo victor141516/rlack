@@ -15,6 +15,8 @@ pub struct Team {
     pub name: String,
     pub domain: String,
     pub icon: Option<String>,
+    /// The workspace has huddles.
+    pub huddles: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,6 +580,54 @@ impl SharedMessage {
     }
 }
 
+/// A huddle: a call in a conversation, going on or over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Huddle {
+    pub id: String,
+    /// Who is in it, and who was at some moment.
+    pub participants: Vec<String>,
+    pub came: Vec<String>,
+    /// Unix seconds; `ended` is 0 while it goes on.
+    pub started: i64,
+    pub ended: i64,
+    pub over: bool,
+}
+
+impl Huddle {
+    /// Slack's `room`.
+    pub fn from_json(room: &Value) -> Option<Self> {
+        let people = |key: &str| {
+            let list = room[key].as_array().into_iter().flatten();
+            list.filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let ended = room["date_end"].as_i64().unwrap_or_default();
+        Some(Self {
+            id: room["id"].as_str()?.to_owned(),
+            participants: people("participants"),
+            came: people("participant_history"),
+            started: room["date_start"].as_i64().unwrap_or_default(),
+            ended,
+            over: room["has_ended"] == true || ended > 0,
+        })
+    }
+
+    /// `A huddle is happening`, `A huddle happened · 12 min`.
+    pub fn says(&self) -> String {
+        if !self.over {
+            return "A huddle is happening".to_owned();
+        }
+        if self.came.is_empty() && self.participants.is_empty() {
+            return "A huddle happened, but no one joined".to_owned();
+        }
+        let minutes = (self.ended - self.started).max(0) / 60;
+        match (minutes / 60, minutes % 60) {
+            (0, 0) => "A huddle happened · less than a minute".to_owned(),
+            (0, minutes) => format!("A huddle happened · {minutes} min"),
+            (hours, minutes) => format!("A huddle happened · {hours} h {minutes} min"),
+        }
+    }
+}
+
 /// A message pinned in a conversation (`pins.list`), and by whom.
 #[derive(Clone, Debug)]
 pub struct Pin {
@@ -771,6 +821,8 @@ pub struct Message {
     pub ephemeral: bool,
     /// Who pinned it where it is, if it is pinned.
     pub pinned_by: Option<String>,
+    /// The huddle it tells of.
+    pub huddle: Option<Box<Huddle>>,
     /// Sent from here and not yet confirmed.
     pub pending: bool,
     /// Sending failed; the text stays so it can be retried.
@@ -882,6 +934,7 @@ impl Message {
                 .as_array()
                 .filter(|places| !places.is_empty())
                 .map(|_| value["pinned_info"]["pinned_by"].as_str().unwrap_or_default().to_owned()),
+            huddle: Huddle::from_json(&value["room"]).filter(|_| value["subtype"] == "huddle_thread").map(Box::new),
             pending: false,
             failed: false,
             version: 0,
@@ -940,7 +993,7 @@ impl Message {
                     | "channel_archive"
                     | "channel_unarchive"
             )
-        )
+        ) || self.huddle.is_some()
     }
 
     /// Changes merged from an edit or a newer copy, keeping local state.
@@ -1693,6 +1746,30 @@ impl NotifyPrefs {
 
 #[cfg(test)]
 mod tests {
+    /// A huddle's message as Slack sends it, while on and once over.
+    #[test]
+    fn huddles() {
+        let mut room = serde_json::json!({
+            "id": "R1", "created_by": "U1", "date_start": 1798024322, "date_end": 0, "participants": ["U1", "U2"],
+            "participant_history": ["U1", "U2", "U3"], "has_ended": false, "channels": ["C1"],
+        });
+        let huddle = super::Huddle::from_json(&room).unwrap();
+        assert_eq!((huddle.participants.len(), huddle.says().as_str()), (2, "A huddle is happening"));
+        room["has_ended"] = true.into();
+        room["participants"] = serde_json::json!([]);
+        for (seconds, says) in [(30, "less than a minute"), (12 * 60 + 5, "12 min"), (3700, "1 h 1 min")] {
+            room["date_end"] = (1798024322 + seconds).into();
+            assert_eq!(super::Huddle::from_json(&room).unwrap().says(), format!("A huddle happened · {says}"));
+        }
+        room["participant_history"] = serde_json::json!([]);
+        assert_eq!(super::Huddle::from_json(&room).unwrap().says(), "A huddle happened, but no one joined");
+        let message = |subtype: &str| {
+            let message = serde_json::json!({"ts": "1.2", "subtype": subtype, "room": room, "text": ""});
+            super::Message::from_json(&message).unwrap()
+        };
+        assert!(message("huddle_thread").is_system() && message("huddle_thread").huddle.is_some());
+        assert!(message("bot_message").huddle.is_none());
+    }
     use serde_json::json;
 
     use super::{EmojiPrefs, FileInfo, Message, SavedItem, SharedMessage};

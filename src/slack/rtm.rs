@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::Head
 
 use crate::backend::{ConnState, Event, Events, Rtm};
 use crate::blockkit::View;
-use crate::model::{Conversation, Dnd, Message, NotifyPrefs, ServerDraft, User};
+use crate::model::{Conversation, Dnd, Huddle, Message, NotifyPrefs, ServerDraft, User};
 use crate::slack::api::{self, Client};
 
 /// The query the web client opens the socket with.
@@ -202,6 +202,14 @@ fn parse(value: &Value) -> Option<Rtm> {
         "channel_archive" | "group_archive" => Rtm::Archived { channel: channel(), on: true },
         "channel_unarchive" | "group_unarchive" => Rtm::Archived { channel: channel(), on: false },
         "member_joined_channel" | "member_left_channel" => Rtm::MembersChanged(channel()),
+        "sh_room_join" | "sh_room_leave" | "sh_room_update" => Rtm::Huddle {
+            channel: value["huddle"]["channel_id"].as_str().or(value["room"]["channels"][0].as_str())?.to_owned(),
+            huddle: Huddle::from_json(&value["room"])?,
+        },
+        "huddle_invite" => Rtm::HuddleInvite {
+            channel: text(&value["channel_id"]),
+            from: text(&value["sender_user_id"]),
+        },
         "channel_section_upserted"
         | "channel_section_deleted"
         | "channel_section_reset"
