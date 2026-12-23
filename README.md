@@ -27,7 +27,7 @@ blink.
 - 📝 Drafts. What you type is kept on Slack as a draft, as the official apps keep it, and drafts from your other devices come back into their message boxes. The arrow beside the send button schedules a message, files included, for later.
 - 📋 Copy and paste with formatting: bold, lists, quotes, code, links and mentions, inside rlack and to and from other programs. Ctrl+Shift+V pastes the text alone.
 - 🖱️ Right-click text for Cut, Copy, Paste and Select all, or Copy on a message's selected text.
-- 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own.
+- 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own, which ⌘W (Ctrl+W on Windows and Linux) closes.
 - 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
 - 📌 Pinned messages and bookmarks in tabs under a conversation's name, to open, add, change and remove. Links to your workspace's messages open right here.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).

@@ -348,6 +348,24 @@ fn overlays(
     }
 }
 
+/// Whether the window `ui` fills, not the main one, is being closed: by its
+/// button, or with ⌘W (Ctrl+W on Windows and Linux). Call it before the
+/// window is drawn: a text box would delete a word with Ctrl+W.
+fn closing(ui: &Ui) -> bool {
+    let pressed = ui.input_mut(|input| {
+        let before = input.events.len();
+        // Exactly those: AltGr+W is Ctrl+Alt+W, and writes on some keyboards.
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { key: egui::Key::W, pressed: true, modifiers, .. } if modifiers.command_only()
+            )
+        });
+        input.events.len() < before
+    });
+    pressed || ui.input(|input| input.viewport().close_requested())
+}
+
 /// The threads open in windows of their own, each drawn in its native
 /// window every frame; closing a window forgets it.
 pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
@@ -367,6 +385,7 @@ pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
                 .with_min_inner_size([360.0, 420.0]);
             let mut actions = Vec::new();
             let closed = ctx.show_viewport_immediate(thread::window_id(ws, channel, ts), builder, |ui, _| {
+                let closed = closing(ui);
                 let mut view = std::mem::take(&mut ws.view);
                 let before = view.overlays();
                 let full = ui.max_rect();
@@ -376,7 +395,7 @@ pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
                 view.claim_overlays(before, Some(&key));
                 overlays(ui, ws, &mut view, &mut actions, Some(&key));
                 ws.view = view;
-                ui.input(|input| input.viewport().close_requested())
+                closed
             });
             for action in actions {
                 own_forms(ws, &action, Some(&key));
