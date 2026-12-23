@@ -202,6 +202,11 @@ fn parse(value: &Value) -> Option<Rtm> {
         "channel_archive" | "group_archive" => Rtm::Archived { channel: channel(), on: true },
         "channel_unarchive" | "group_unarchive" => Rtm::Archived { channel: channel(), on: false },
         "member_joined_channel" | "member_left_channel" => Rtm::MembersChanged(channel()),
+        "channel_section_upserted"
+        | "channel_section_deleted"
+        | "channel_section_reset"
+        | "channel_sections_channels_upserted"
+        | "channel_sections_channels_removed" => Rtm::SectionsChanged,
         "channel_rename" | "group_rename" => Rtm::Renamed {
             channel: text(&value["channel"]["id"]),
             name: text(&value["channel"]["name"]),

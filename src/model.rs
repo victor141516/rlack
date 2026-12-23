@@ -493,6 +493,28 @@ pub struct SharedMessage {
     pub thread_ts: Option<String>,
 }
 
+impl Section {
+    /// The sections of `users.channelSections.list`, in their order.
+    pub fn list(value: &Value) -> Vec<Self> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let sections = value["channel_sections"].as_array().into_iter().flatten();
+        sections
+            .map(|section| Self {
+                id: text(&section["channel_section_id"]),
+                name: richtext::decode_entities(&text(&section["name"])),
+                kind: text(&section["type"]),
+                emoji: text(&section["emoji"]),
+                channel_ids: section["channel_ids_page"]["channel_ids"].as_array().into_iter().flatten().map(text).collect(),
+            })
+            .collect()
+    }
+
+    /// One the person made, rather than Slack's.
+    pub fn is_own(&self) -> bool {
+        self.kind == "standard"
+    }
+}
+
 impl SharedMessage {
     fn from_json(value: &Value) -> Option<Self> {
         if value["is_msg_unfurl"].as_bool() != Some(true) {

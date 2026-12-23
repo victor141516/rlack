@@ -16,6 +16,7 @@ use crate::ui::view::{DirectoryTab, ViewState};
 
 pub mod commands;
 pub mod schedule;
+mod sections;
 mod shelf;
 mod drafts;
 mod forms;
@@ -2149,6 +2150,7 @@ impl Workspace {
                 self.pins.insert(channel, pins);
             }
             Event::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
+            Event::Sections(sections) => self.sections = sections,
             Event::Bookmarks { channel, bookmarks } => {
                 self.bookmarks.insert(channel, bookmarks);
             }
@@ -2501,6 +2503,7 @@ impl Workspace {
             Rtm::DraftGone(id) => self.draft_gone(&id),
             Rtm::Pinned { channel, ts, by } => self.pin_changed(&channel, &ts, by),
             Rtm::Bookmarks(channel) => self.bookmarks_changed(channel),
+            Rtm::SectionsChanged => self.backend.send(Command::LoadSections),
             Rtm::MembersChanged(channel) => {
                 if self.members.contains_key(&channel) {
                     self.refresh_members(&channel);

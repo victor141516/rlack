@@ -25,6 +25,7 @@ pub mod rail;
 pub mod saved;
 pub mod schedule;
 pub mod search;
+pub mod sections;
 pub mod shelf;
 pub mod sidebar;
 pub mod text;
@@ -94,6 +95,17 @@ pub enum Action {
     BrowseChannels(crate::backend::ChannelQuery),
     MoreChannels,
     Membership { channel: String, join: bool },
+    /// Moves a conversation to one of your sidebar sections, or out of
+    /// them.
+    MoveToSection { channel: String, section: Option<String> },
+    SaveSection(Box<view::SectionForm>),
+    /// Puts a sidebar section right above another.
+    RaiseSection { id: String, above: String },
+    DeleteSection(String),
+    MarkRead(Vec<String>),
+    MarkAllRead,
+    /// Closes a DM.
+    CloseDm(String),
     /// Opens the Add people dialog for a channel.
     AddPeople(String),
     Invite { channel: String, users: Vec<String> },
@@ -308,6 +320,11 @@ fn overlays(
                         form.emoji = format!(":{name}:");
                     }
                 }
+                PickerTarget::Section => {
+                    if let Some(Modal::Section(form)) = &mut view.modal {
+                        form.emoji = format!(":{name}:");
+                    }
+                }
             }
         }
         confirm_delete(ui, view, actions);
@@ -322,6 +339,7 @@ fn overlays(
         details::show(ui.ctx(), ws, view, actions);
         shelf::show(ui.ctx(), view, actions);
         members::show(ui.ctx(), ws, view, actions);
+        sections::show(ui.ctx(), ws, view, actions);
         saved::confirm_clear_all(ui.ctx(), view, actions);
     }
 }
@@ -622,6 +640,13 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::BrowseChannels(query) => ws.browse_channels(query),
         Action::MoreChannels => ws.more_channels(),
         Action::Membership { channel, join } => ws.set_membership(&channel, join),
+        Action::MoveToSection { channel, section } => ws.move_to_section(&channel, section),
+        Action::SaveSection(form) => ws.save_section(form.id, &form.name, &form.emoji, form.channel),
+        Action::RaiseSection { id, above } => ws.raise_section(id, above),
+        Action::DeleteSection(id) => ws.delete_section(id),
+        Action::MarkRead(channels) => ws.mark_all_read(&channels),
+        Action::MarkAllRead => ws.mark_everything_read(ctx),
+        Action::CloseDm(channel) => ws.backend.send(crate::backend::Command::Close(channel)),
         Action::AddPeople(channel) => {
             ws.view.modal = Some(Modal::AddPeople(view::AddPeople { channel, ..Default::default() }));
         }

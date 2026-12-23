@@ -120,6 +120,12 @@ pub enum Command {
         blocks: serde_json::Value,
     },
     DeleteDraft(String),
+    LoadSections,
+    ChangeSections(SectionChange),
+    /// Marks every conversation read.
+    MarkAllRead,
+    /// Closes a DM: it leaves the sidebar until someone writes.
+    Close(String),
     /// Adds people to a channel, or takes one out.
     Invite { channel: String, users: Vec<String> },
     Kick { channel: String, user: String },
@@ -301,6 +307,23 @@ pub struct FileQuery {
     pub text: String,
 }
 
+/// A change to the sidebar's sections, which are named by their ids.
+pub enum SectionChange {
+    /// A new section above another, with a conversation in it, taken from
+    /// the section it was in.
+    Make {
+        name: String,
+        emoji: String,
+        above: Option<String>,
+        channel: Option<(String, Option<String>)>,
+    },
+    /// `above` is the section it is above now: Slack puts it last without.
+    Rename { id: String, name: String, emoji: String, above: Option<String> },
+    Raise { id: String, above: String },
+    Delete(String),
+    Move { channel: String, from: Option<String>, to: Option<String> },
+}
+
 /// A message to go out at `at` (Unix seconds).
 pub struct Schedule {
     /// The one already scheduled that changes.
@@ -475,6 +498,8 @@ pub enum Event {
     /// A message pinned by someone, or no longer pinned.
     Pinned { channel: String, ts: String, by: Option<String> },
     Bookmarks { channel: String, bookmarks: Vec<Bookmark> },
+    /// The sidebar's sections, in their order.
+    Sections(Vec<Section>),
     NotScheduled { request: Box<Schedule>, error: String },
     DraftNotSaved { key: String, error: String },
     SentMessages(Vec<SearchHit>),
@@ -574,6 +599,8 @@ pub enum Rtm {
     Bookmarks(String),
     /// Someone came into a conversation or left it.
     MembersChanged(String),
+    /// The sidebar's sections, or what they hold.
+    SectionsChanged,
     Archived { channel: String, on: bool },
 }
 
@@ -1152,6 +1179,20 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         Command::Leave(channel) => {
             client.call("conversations.leave", &[("channel", channel.as_str())]).await?;
             events.emit(Event::Rtm(Rtm::Left(channel)));
+        }
+        Command::LoadSections => events.emit(Event::Sections(sections(client).await?)),
+        Command::ChangeSections(change) => {
+            let changed = change_sections(client, change).await;
+            // As Slack has them now, whether or not it took the change.
+            events.emit(Event::Sections(sections(client).await?));
+            changed.context("Couldn't change the sidebar")?;
+        }
+        Command::MarkAllRead => {
+            client.call("users.markAllRead", &[]).await?;
+        }
+        Command::Close(channel) => {
+            client.call("conversations.close", &[("channel", channel.as_str())]).await?;
+            events.emit(Event::Rtm(Rtm::Closed(channel)));
         }
         Command::Invite { channel, users } => {
             let ids = users.join(",");
@@ -2028,6 +2069,50 @@ async fn attach_files(client: &Client, answers: &mut Value, fields: Vec<FormFile
     Ok(())
 }
 
+async fn sections(client: &Client) -> Result<Vec<Section>> {
+    Ok(Section::list(&client.call("users.channelSections.list", &[]).await?))
+}
+
+async fn change_sections(client: &Client, change: SectionChange) -> Result<()> {
+    let hold = |section: &Option<String>, channel: &str| match section {
+        Some(section) => json!([{"channel_section_id": section, "channel_ids": [channel]}]).to_string(),
+        None => "[]".to_owned(),
+    };
+    let moved = async |channel: String, from: Option<String>, to: Option<String>| {
+        let (insert, remove) = (hold(&to, &channel), hold(&from, &channel));
+        let params = [("insert", insert.as_str()), ("remove", remove.as_str())];
+        client.call("users.channelSections.channels.bulkUpdate", &params).await
+    };
+    match change {
+        SectionChange::Make { name, emoji, above, channel } => {
+            let mut params = vec![("name", name.as_str()), ("emoji", emoji.as_str())];
+            params.extend(above.as_deref().map(|above| ("next_channel_section_id", above)));
+            let made = client.call("users.channelSections.create", &params).await?;
+            if let Some((channel, from)) = channel {
+                let id = made["channel_section_id"].as_str().context("no section in the answer")?;
+                moved(channel, from, Some(id.to_owned())).await?;
+            }
+        }
+        SectionChange::Rename { id, name, emoji, above } => {
+            let mut params =
+                vec![("channel_section_id", id.as_str()), ("name", name.as_str()), ("emoji", emoji.as_str())];
+            params.extend(above.as_deref().map(|above| ("next_channel_section_id", above)));
+            client.call("users.channelSections.set", &params).await?;
+        }
+        SectionChange::Raise { id, above } => {
+            let params = [("channel_section_id", id.as_str()), ("next_channel_section_id", above.as_str())];
+            client.call("users.channelSections.set", &params).await?;
+        }
+        SectionChange::Delete(id) => {
+            client.call("users.channelSections.delete", &[("channel_section_id", id.as_str())]).await?;
+        }
+        SectionChange::Move { channel, from, to } => {
+            moved(channel, from, to).await?;
+        }
+    }
+    Ok(())
+}
+
 /// A conversation's bookmarks and folders, in their order.
 async fn bookmarks(client: &Client, channel: &str) -> Result<Vec<Bookmark>> {
     let value = client.call("bookmarks.list", &[("channel", channel), ("include_folders", "true")]).await?;
@@ -2330,27 +2415,7 @@ async fn boot(client: &Client) -> Result<Boot> {
         }
     }
 
-    let sections = sections
-        .map(|value| {
-            value["channel_sections"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|section| Section {
-                    id: section["channel_section_id"].as_str().unwrap_or_default().to_owned(),
-                    name: section["name"].as_str().unwrap_or_default().to_owned(),
-                    kind: section["type"].as_str().unwrap_or_default().to_owned(),
-                    emoji: section["emoji"].as_str().unwrap_or_default().to_owned(),
-                    channel_ids: section["channel_ids_page"]["channel_ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|id| id.as_str().map(str::to_owned))
-                        .collect(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let sections = sections.map(|value| Section::list(&value)).unwrap_or_default();
 
     // The people the sidebar names: ourselves, DM partners, group members.
     let mut wanted: Vec<String> = vec![self_id.clone()];

@@ -36,6 +36,7 @@ blink.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, where people are added or removed and it can be archived, or a DM's person (local time, email, full profile) with muting.
+- 🗂️ Your sidebar. Make, rename, order and delete sections and move conversations between them, from their right-click menus, shared with Slack's other apps. Shift+Esc marks everything as read.
 - 🏢 Several workspaces at once.
 - 🤖 AI agents. An optional MCP server on your computer lets an agent read conversations, threads, reactions and files, search, write drafts, mark read or unread, and send. See [AI Agents](#ai-agents).
 - 🔔 Updates. rlack checks GitHub for a newer release and offers its download, to open, copy, put off or skip.

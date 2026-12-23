@@ -31,6 +31,8 @@ pub enum PickerTarget {
     Composer { key: String },
     /// The emoji of the Set a status dialog.
     Status,
+    /// The emoji of a sidebar section.
+    Section,
 }
 
 /// The compact profile card that shows while the pointer rests on a name
@@ -85,6 +87,17 @@ pub struct BookmarkForm {
     pub emoji: Option<String>,
 }
 
+/// The form of a sidebar section: `id` names the one that changes, and
+/// `channel` a conversation to move into a new one.
+#[derive(Clone, Debug, Default)]
+pub struct SectionForm {
+    pub id: Option<String>,
+    pub name: String,
+    /// `:name:`, empty for none.
+    pub emoji: String,
+    pub channel: Option<String>,
+}
+
 /// The Add people dialog: the channel, who is chosen and the search.
 #[derive(Clone, Debug, Default)]
 pub struct AddPeople {
@@ -109,6 +122,10 @@ pub enum Modal {
     /// Adding a bookmark, or changing one.
     Bookmark(BookmarkForm),
     AddPeople(AddPeople),
+    /// Making a sidebar section, or changing one.
+    Section(SectionForm),
+    /// "Delete this section?", by id.
+    DeleteSection(String),
     Change { channel: String, change: ChannelChange },
     /// Preferences, on one of its sections.
     Preferences(Preferences),

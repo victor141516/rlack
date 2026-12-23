@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 use egui::{Align2, CornerRadius, CursorIcon, Id, Popup, Rect, Sense, Ui, Vec2, pos2, vec2};
 
-use super::view::{DirectoryTab, Modal, NewChannel, SidebarMode, ViewState};
+use super::view::{DirectoryTab, Modal, NewChannel, SectionForm, SidebarMode, ViewState};
+use super::sections::{Heading, conversation_menu, section_menu};
 use super::{Action, widgets};
 use crate::app::AppAction;
 use crate::model::{ConvKind, Conversation};
@@ -15,6 +16,8 @@ use crate::workspace::{Pane, Workspace};
 
 struct Section<'a> {
     id: String,
+    /// Slack's section for it, by id.
+    slack: Option<&'a str>,
     title: String,
     icon: Icon,
     items: Vec<&'a Conversation>,
@@ -103,7 +106,8 @@ pub fn show(
             if view.sidebar == SidebarMode::Home {
                 static_rows(ui, ws, view, actions);
             }
-            for section in sections {
+            let order: Vec<Option<&str>> = sections.iter().map(|section| section.slack).collect();
+            for (index, section) in sections.into_iter().enumerate() {
                 let collapsed = view.collapsed.contains(&section.id);
                 let dms = section.id == "dms" || section.id == "dms-only";
                 let channels = section.id == "channels";
@@ -117,6 +121,18 @@ pub fn show(
                 let menu = Id::unique(("section-plus-menu", &section.id));
                 let open = Popup::is_id_open(ui.ctx(), menu);
                 let (heading, plus) = section_heading(ui, &section.title, section.icon, collapsed, plus_label, open);
+                let place = Heading {
+                    id: section.slack,
+                    above: index.checked_sub(1).and_then(|above| order[above]),
+                    below: order.get(index + 1).copied().flatten(),
+                    unread: section
+                        .items
+                        .iter()
+                        .filter(|c| c.has_unreads || c.mentions > 0)
+                        .map(|c| c.id.clone())
+                        .collect(),
+                };
+                Popup::context_menu(&heading).width(220.0).show(|ui| section_menu(ui, ws, view, &place, actions));
                 let plus_clicked = plus.as_ref().is_some_and(egui::Response::clicked);
                 if let Some(plus) = plus.filter(|_| channels) {
                     Popup::menu(&plus).id(menu).width(240.0).show(|ui| add_channels_menu(ui, view, actions));
@@ -138,6 +154,9 @@ pub fn show(
                         continue;
                     }
                     let response = item(ui, ws, conversation, selected);
+                    Popup::context_menu(&response)
+                        .width(240.0)
+                        .show(|ui| conversation_menu(ui, ws, view, conversation, actions));
                     reveal(view, |row| matches!(row, Row::Conversation(id) if *id == conversation.id), &response);
                     if response.clicked() {
                         actions.push(Action::Open(conversation.id.clone()));
@@ -281,6 +300,10 @@ fn header(ui: &mut Ui, ws: &Workspace, actions: &mut Vec<Action>, app_actions: &
                 }
             }
         });
+        if widgets::menu_item(ui, "Mark all as read", "Shift+Esc", theme::TEXT).clicked() {
+            actions.push(Action::MarkAllRead);
+            ui.close();
+        }
         ui.separator();
         if widgets::menu_item(ui, "Add a workspace…", "", theme::TEXT).clicked() {
             app_actions.push(AppAction::AddWorkspace);
@@ -350,6 +373,10 @@ fn add_channels_menu(ui: &mut Ui, view: &mut ViewState, actions: &mut Vec<Action
         actions.push(Action::Directory(DirectoryTab::Channels));
         ui.close();
     }
+    if widgets::menu_item(ui, "Create a section", "", theme::TEXT).clicked() {
+        view.modal = Some(Modal::Section(SectionForm::default()));
+        ui.close();
+    }
 }
 
 fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
@@ -372,6 +399,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         sort_dms(&ws.self_id, &mut dms);
         out.push(Section {
             id: "dms-only".into(),
+            slack: None,
             title: "Direct messages".into(),
             icon: Icon::Messages,
             items: dms,
@@ -379,22 +407,20 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         return out;
     }
 
-    let mut starred: Vec<&Conversation> = ws.starred.iter().filter_map(|id| by_id(id)).filter(visible).collect();
-    for section in ws.sections.iter().filter(|s| s.kind == "stars") {
-        starred.extend(section.channel_ids.iter().filter_map(|id| by_id(id)).filter(visible));
-    }
-    starred.dedup_by(|a, b| a.id == b.id);
+    let slack = |kind: &str| ws.sections.iter().find(|section| section.kind == kind).map(|section| section.id.as_str());
+    let starred: Vec<&Conversation> = ws.starred.iter().filter_map(|id| by_id(id)).filter(visible).collect();
     if !starred.is_empty() {
         placed.extend(starred.iter().map(|c| c.id.as_str()));
         out.push(Section {
             id: "starred".into(),
+            slack: slack("stars"),
             title: "Starred".into(),
             icon: Icon::Star,
             items: starred,
         });
     }
 
-    for section in ws.sections.iter().filter(|s| s.kind == "standard") {
+    for section in ws.sections.iter().filter(|section| section.is_own()) {
         let mut items: Vec<&Conversation> = section
             .channel_ids
             .iter()
@@ -414,6 +440,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
         };
         out.push(Section {
             id: section.id.clone(),
+            slack: Some(&section.id),
             title,
             icon: Icon::ChannelsSection,
             items,
@@ -430,6 +457,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
     channels.sort_by_key(|c| c.name.to_lowercase());
     out.push(Section {
         id: "channels".into(),
+        slack: slack("channels"),
         title: "Channels".into(),
         icon: Icon::ChannelsSection,
         items: channels,
@@ -445,6 +473,7 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
     sort_dms(&ws.self_id, &mut dms);
     out.push(Section {
         id: "dms".into(),
+        slack: slack("direct_messages"),
         title: "Direct messages".into(),
         icon: Icon::Messages,
         items: dms,
@@ -461,10 +490,13 @@ fn sections(ws: &Workspace, mode: SidebarMode) -> Vec<Section<'_>> {
     // Always there, like Slack's, as the home of "Connect apps".
     out.push(Section {
         id: "apps".into(),
+        slack: slack("recent_apps"),
         title: "Apps".into(),
         icon: Icon::AppsSection,
         items: apps,
     });
+    // As the person ordered them on Slack; those it doesn't know, last.
+    out.sort_by_key(|section| ws.sections.iter().position(|known| Some(known.id.as_str()) == section.slack).unwrap_or(usize::MAX));
     out
 }
 

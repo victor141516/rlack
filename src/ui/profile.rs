@@ -354,7 +354,7 @@ pub(super) fn local_time(user: &User) -> Option<String> {
 }
 
 /// A status emoji (`:name:`), standard or the workspace's own picture.
-fn paint_emoji(ui: &Ui, ws: &Workspace, emoji: &str, center: egui::Pos2, size: f32) {
+pub(super) fn paint_emoji(ui: &Ui, ws: &Workspace, emoji: &str, center: egui::Pos2, size: f32) {
     let name = emoji.trim_matches(':');
     if let Some(text) = ws.emoji_text(name) {
         ui.painter()

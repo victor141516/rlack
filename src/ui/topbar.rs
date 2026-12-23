@@ -66,6 +66,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, rect: Rect, actio
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K)) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
     }
+    if view.modal.is_none() && ui.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Escape)) {
+        actions.push(Action::MarkAllRead);
+    }
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
         actions.push(Action::ShowPreferences);
     }
