@@ -9,11 +9,12 @@ use crate::backend::{
     Backend, ChannelQuery, Command, ConnState, CustomEmoji, Event, FileQuery, Listing, Recipient, Rtm, StagedFile, Upload,
 };
 use crate::model::{
-    ActivityItem, ActivityTab, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
-    Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
+    ActivityItem, ActivityTab, AppCommand, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Message, Notify, NotifyPrefs,
+    Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
 };
 use crate::ui::view::{DirectoryTab, ViewState};
 
+pub mod commands;
 mod drafts;
 mod forms;
 mod notify;
@@ -310,6 +311,8 @@ pub struct Workspace {
     draft_sync: drafts::DraftSync,
     /// What apps' buttons, menus and forms are waiting for.
     pub apps: forms::Apps,
+    pub commands: Vec<AppCommand>,
+    pub shortcuts: Vec<Shortcut>,
     /// The recipient search's query and the people Slack found for it.
     pub people: (String, Vec<String>),
     members: HashMap<String, Members>,
@@ -401,6 +404,8 @@ impl Workspace {
             outbox: Outbox::default(),
             draft_sync: drafts::DraftSync::default(),
             apps: forms::Apps::default(),
+            commands: Vec::new(),
+            shortcuts: Vec::new(),
             people: (String::new(), Vec::new()),
             members: HashMap::new(),
             wanted_members: RefCell::default(),
@@ -1063,20 +1068,26 @@ impl Workspace {
             return;
         }
         let first = FirstMessage {
-            users: users.clone(),
+            users,
             text: text.to_owned(),
             mentions: mentions.to_vec(),
             files: self.staged.remove(NEW_MESSAGE).unwrap_or_default(),
         };
-        match self.conversation_with(&users).map(|c| c.id.clone()) {
+        self.start_conversation(first);
+    }
+
+    /// Sends a message in the conversation of its recipients, opened (or
+    /// created) for it.
+    fn start_conversation(&mut self, first: FirstMessage) {
+        match self.conversation_with(&first.users).map(|c| c.id.clone()) {
             Some(channel) => {
                 self.open(&channel);
                 self.deliver(&channel, first);
                 self.view.focus = Some(channel);
             }
             None => {
+                self.backend.send(Command::OpenDm(first.users.clone()));
                 self.pending_message = Some(first);
-                self.backend.send(Command::OpenDm(users));
             }
         }
     }
@@ -1738,6 +1749,7 @@ impl Workspace {
                 self.backend.send(Command::LoadThreads);
                 self.backend.send(Command::LoadSaved);
                 self.backend.send(Command::LoadDrafts);
+                self.backend.send(Command::LoadCommands);
                 self.notify = boot.notify;
                 self.status = Status::Ready;
                 // Keep the saved credentials in step with the workspace.
@@ -2187,6 +2199,13 @@ impl Workspace {
                 self.apps.acting.remove(&key);
             }
             Event::Suggestions { key, query, options } => self.suggested(&key, &query, options),
+            Event::Commands(commands, shortcuts) => {
+                self.commands = commands;
+                self.shortcuts = shortcuts;
+            }
+            Event::CommandRan { channel, thread_ts, text, reply } => {
+                self.command_ran(&channel, thread_ts.as_deref(), &text, reply, ctx);
+            }
             Event::Form(view) => self.form_loaded(*view, ctx),
             Event::Answered { id, answer } => self.form_answered(&id, answer, ctx),
         }
@@ -2290,6 +2309,7 @@ impl Workspace {
 
     fn apply_rtm(&mut self, rtm: Rtm, ctx: &egui::Context) {
         match rtm {
+            Rtm::Message { channel, message } if message.ephemeral => self.show_ephemeral(&channel, message),
             Rtm::Message { channel, message } => {
                 if let Some(typists) = self.typing.get_mut(&channel) {
                     typists.retain(|t| Some(&t.user) != message.user.as_ref());
@@ -2465,6 +2485,7 @@ impl Workspace {
             Rtm::ViewOpened { id, token, view } => self.form_opened(id, &token, view.map(|view| *view), false, ctx),
             Rtm::ViewUpdated { id, view } => self.form_updated(id, view.map(|view| *view), ctx),
             Rtm::DialogOpened { id, token } => self.form_opened(id, &token, None, true, ctx),
+            Rtm::AppsChanged => self.backend.send(Command::LoadCommands),
         }
     }
 

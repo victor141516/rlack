@@ -13,9 +13,9 @@ use egui::{
 use super::view::{PickerTarget, ViewState};
 use super::{Action, attachments, format, widgets};
 use crate::backend::CustomEmoji;
-use crate::model::{ConvKind, Conversation};
+use crate::model::{ConvKind, Conversation, Shortcut};
 use crate::theme::{self, Icon};
-use crate::workspace::Workspace;
+use crate::workspace::{NEW_MESSAGE, Workspace, commands};
 
 pub struct Spec {
     /// The draft's key: the channel, or `channel/thread_ts`.
@@ -39,6 +39,8 @@ struct Suggestion {
     picture: Picture,
     /// A person who is active: a green dot after the name.
     active: bool,
+    /// An app's shortcut, run at once instead of written.
+    shortcut: Option<Shortcut>,
 }
 
 enum Picture {
@@ -81,8 +83,17 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                 if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
                     draft.suggestion = (draft.suggestion + suggestions.len() - 1) % suggestions.len();
                 }
-                if input.consume_key(Modifiers::NONE, Key::Tab) || input.consume_key(Modifiers::NONE, Key::Enter) {
+                if input.consume_key(Modifiers::NONE, Key::Tab) {
                     accept = Some(draft.suggestion);
+                }
+                if input.consume_key(Modifiers::NONE, Key::Enter) {
+                    // A command typed whole runs.
+                    let chosen = &suggestions[draft.suggestion];
+                    if draft.text.starts_with('/') && chosen.shortcut.is_none() && chosen.insert.trim_end() == draft.text {
+                        send = true;
+                    } else {
+                        accept = Some(draft.suggestion);
+                    }
                 }
                 if input.consume_key(Modifiers::NONE, Key::Escape) {
                     draft.dismissed = Some(draft.text.clone());
@@ -329,6 +340,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
         let end = byte_at(&draft.text, caret);
         let start = token_start(&draft.text[..end]);
         draft.text.replace_range(start..end, &suggestion.insert);
+        if let Some(shortcut) = &suggestion.shortcut {
+            actions.push(Action::RunShortcut(Box::new(shortcut.clone()), None));
+        }
         if let Some(mention) = &suggestion.mention
             && !draft.mentions.contains(mention)
         {
@@ -351,7 +365,18 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     if send || toolbar_send {
         let draft = view.draft(&spec.key);
         let text = draft.text.trim().to_owned();
-        if !text.is_empty() || !staged.is_empty() {
+        // A command, unless files go with it.
+        let command = staged.is_empty() && commands::split(&draft.text).is_some() && spec.key != NEW_MESSAGE;
+        if command {
+            actions.push(Action::RunCommand {
+                channel: spec.channel.clone(),
+                thread_ts: spec.thread_ts.clone(),
+                text,
+                mentions: std::mem::take(&mut draft.mentions),
+            });
+            draft.text.clear();
+            ui.memory_mut(|memory| memory.request_focus(edit_id));
+        } else if !text.is_empty() || !staged.is_empty() {
             actions.push(Action::Send {
                 channel: spec.channel.clone(),
                 thread_ts: spec.thread_ts.clone(),
@@ -424,8 +449,15 @@ fn found(label: &str, query: &str, skip: usize) -> Option<Range<usize>> {
 /// (and, in a channel, `@channel` and `@here` first), channels, or emoji
 /// (the most used first), as Slack lists them.
 fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
-    let token = &text[token_start(text)..];
+    let start = token_start(text);
+    let token = &text[start..];
     let mut out = Vec::new();
+    if start == 0
+        && channel != NEW_MESSAGE
+        && let Some(query) = token.strip_prefix('/')
+    {
+        return commands_for(ws, &query.to_lowercase());
+    }
     if let Some(query) = token.strip_prefix('@') {
         let query = query.to_lowercase();
         if ws.conversation(channel).is_some_and(Conversation::is_channel) {
@@ -443,6 +475,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                         mention: None,
                         picture: Picture::Icon(Icon::Megaphone),
                         active: false,
+                        shortcut: None,
                     });
                 }
             }
@@ -476,6 +509,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 mention: Some((label.clone(), user.id.clone())),
                 picture: Picture::Avatar(user.avatar.clone(), user.id.clone()),
                 active: !user.is_app() && ws.is_active(&user.id),
+                shortcut: None,
                 label,
             });
         }
@@ -498,6 +532,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 mention: Some((conversation.name.clone(), conversation.id.clone())),
                 picture: Picture::Icon(if private { Icon::Lock } else { Icon::Hash }),
                 active: false,
+                shortcut: None,
             });
         }
     } else if let Some(query) = token.strip_prefix(':')
@@ -520,6 +555,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 mention: None,
                 picture: Picture::Emoji(emoji.as_str().to_owned()),
                 active: false,
+                shortcut: None,
             });
         }
         let mut custom: Vec<(&String, &CustomEmoji)> = ws
@@ -545,10 +581,54 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                     CustomEmoji::Unicode(text) => Picture::Emoji(text.clone()),
                 },
                 active: false,
+                shortcut: None,
             });
         }
     }
     out
+}
+
+/// The commands whose name starts with `query`, and the shortcuts with a
+/// word of theirs that does, for a `/` at the start of a message.
+fn commands_for(ws: &Workspace, query: &str) -> Vec<Suggestion> {
+    const MOST: usize = 10;
+    let starts = |name: &str| name.to_lowercase().split_whitespace().any(|word| word.starts_with(query));
+    let picture = |icon: &Option<String>| match icon {
+        Some(icon) => Picture::Url(icon.clone()),
+        None => Picture::Icon(Icon::AppsSection),
+    };
+    let shortcuts = ws.shortcuts.iter().filter(|shortcut| !shortcut.on_message && starts(&shortcut.name));
+    let shortcuts = shortcuts.map(|shortcut| Suggestion {
+        matched: found(&shortcut.name, query, 0),
+        label: shortcut.name.clone(),
+        detail: shortcut.app.name.clone(),
+        insert: String::new(),
+        mention: None,
+        picture: picture(&shortcut.app.icon),
+        active: false,
+        shortcut: Some(shortcut.clone()),
+    });
+    let commands = ws.commands.iter().filter(|command| command.name[1..].to_lowercase().starts_with(query));
+    let commands = commands.map(|command| Suggestion {
+        matched: found(&command.name, query, 1),
+        label: command.name.clone(),
+        detail: match command.usage.as_str() {
+            "" => command.about.clone(),
+            usage => format!("{usage}  {}", command.about),
+        },
+        insert: format!("{} ", command.name),
+        mention: None,
+        picture: command.app.as_ref().map_or(Picture::Icon(Icon::AppsSection), |app| picture(&app.icon)),
+        active: false,
+        shortcut: None,
+    });
+    // Commands first when a name is being typed; with just the slash, the
+    // shortcuts, which are fewer.
+    if query.is_empty() {
+        shortcuts.chain(commands).take(MOST).collect()
+    } else {
+        commands.chain(shortcuts).take(MOST).collect()
+    }
 }
 
 /// The suggestions above the word being typed (`at`, its top left), as
@@ -603,17 +683,17 @@ fn suggestion_list(ui: &Ui, at: egui::Pos2, composer: Rect, suggestions: &[Sugge
                         ui.painter()
                             .galley(pos2(x, rect.center().y - label.size().y / 2.0), label, theme::TEXT_STRONG);
                         if !suggestion.detail.is_empty() {
-                            after = ui
-                                .painter()
-                                .text(
-                                    pos2(after, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &suggestion.detail,
-                                    theme::regular(15.0),
-                                    theme::TEXT_SECONDARY,
-                                )
-                                .right()
-                                + 8.0;
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                suggestion.detail.clone(),
+                                theme::regular(15.0),
+                                theme::TEXT_SECONDARY,
+                            );
+                            // Clear of the key cap.
+                            job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - 80.0 - after).max(0.0));
+                            let detail = ui.painter().layout_job(job);
+                            let at = pos2(after, rect.center().y - detail.size().y / 2.0);
+                            after += detail.size().x + 8.0;
+                            ui.painter().galley(at, detail, theme::TEXT_SECONDARY);
                         }
                         if suggestion.active {
                             widgets::presence_dot(ui, pos2(after + 3.0, rect.center().y), 4.0, true, theme::POPUP_BG);

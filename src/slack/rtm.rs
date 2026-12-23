@@ -221,6 +221,9 @@ fn parse(value: &Value) -> Option<Rtm> {
             token: text(&value["client_token"]),
             view: View::from_json(&value["view"]).map(Box::new),
         },
+        "commands_changed" | "app_actions_updated" | "apps_changed" | "apps_installed" | "apps_uninstalled" => {
+            Rtm::AppsChanged
+        }
         "view_updated" => Rtm::ViewUpdated {
             id: text(&value["view_id"]),
             view: View::from_json(&value["view"]).map(Box::new),

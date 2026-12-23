@@ -154,6 +154,17 @@ pub enum Action {
     Confirmed(Box<Interaction>),
     /// Asks an app for its menu's options for the text typed in it.
     Suggest(Box<Interaction>),
+    /// Runs what was typed as a slash command.
+    RunCommand {
+        channel: String,
+        thread_ts: Option<String>,
+        text: String,
+        mentions: Vec<(String, String)>,
+    },
+    /// Runs an app's shortcut, on a message (its channel and `ts`) or not.
+    RunShortcut(Box<crate::model::Shortcut>, Option<(String, String)>),
+    /// Takes a message only you see off the conversation.
+    Dismiss { channel: String, ts: String },
     /// Sends the form with this id.
     SubmitForm(String),
     /// Closes the form on top, or all of them.
@@ -232,7 +243,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 /// The form an app opens for an element shows over the window it is in.
 fn own_forms(ws: &mut Workspace, action: &Action, window: Option<&(String, String)>) {
-    if matches!(action, Action::Use(_)) {
+    if matches!(action, Action::Use(_) | Action::RunCommand { .. } | Action::RunShortcut(..)) {
         ws.view.overlay_owner = window.cloned();
     }
 }
@@ -679,6 +690,11 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::React { channel, ts, name } => ws.toggle_reaction(&channel, &ts, &name),
         Action::Edit { channel, ts, text, mentions } => ws.edit(&channel, &ts, &text, &mentions),
         Action::Delete { channel, ts } => ws.delete(&channel, &ts),
+        Action::OpenUrl(url) if url.starts_with("slack-action://") => {
+            if let Some((bot, payload)) = url["slack-action://".len()..].split_once('/') {
+                ws.backend.send(crate::backend::Command::BotAction { bot: bot.to_owned(), payload: payload.to_owned() });
+            }
+        }
         Action::OpenUrl(url) if blockkit::is_workflow_link(&url) => ws.start_workflow(&url, url.clone(), None),
         Action::OpenUrl(url) => {
             if let Err(error) = open::that_detached(&url) {
@@ -737,6 +753,13 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Use(interaction) => ws.interact(*interaction, ctx),
         Action::Confirmed(interaction) => ws.act(&interaction, ctx),
         Action::Suggest(interaction) => ws.suggest(&interaction),
+        Action::RunCommand { channel, thread_ts, text, mentions } => {
+            ws.run_command(&channel, thread_ts, &text, &mentions, ctx);
+        }
+        Action::RunShortcut(shortcut, message) => {
+            ws.run_shortcut(&shortcut, message.as_ref().map(|(channel, ts)| (channel.as_str(), ts.as_str())));
+        }
+        Action::Dismiss { channel, ts } => ws.dismiss(&channel, &ts),
         Action::SubmitForm(id) => ws.submit_form(&id, ctx),
         Action::CloseForm { all } => ws.close_form(all, ctx),
         Action::Picker(target, pos) => {

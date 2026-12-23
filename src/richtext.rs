@@ -90,6 +90,19 @@ pub enum Block {
     Fields(Vec<Vec<Block>>),
 }
 
+/// Puts the text of `blocks` in italics.
+pub fn italicize(blocks: &mut [Block]) {
+    for block in blocks {
+        if let Block::Paragraph(inlines) = block {
+            for inline in inlines {
+                if let Inline::Text { style, .. } | Inline::Link { style, .. } = inline {
+                    style.italic = true;
+                }
+            }
+        }
+    }
+}
+
 /// `blocks` with the text of sections that have an accessory taken out of
 /// them, for reading what a message says.
 pub fn text_blocks(blocks: &[Block]) -> impl Iterator<Item = &Block> {

@@ -16,10 +16,12 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::Credentials;
 use crate::blockkit::{Answer, Choice, Request, View, choices};
 use crate::model::{
-    ActivityItem, ActivityTab, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
-    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Team, User, UserGroup,
+    ActivityItem, ActivityTab, AppCommand, Boot, BotIdentity, ChannelInfo, Dnd, EmojiPrefs, Conversation, Count, FileInfo, FollowedThread, Message,
+    Notify, NotifyPrefs, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
+    commands_from_json,
 };
 use crate::slack::api::{self, Client};
+use crate::workspace::commands::Reply;
 
 pub enum Command {
     LoadHistory { channel: String, before: Option<String> },
@@ -151,6 +153,28 @@ pub enum Command {
         files: Vec<FormFiles>,
         token: String,
     },
+    /// The slash commands and apps' shortcuts there are.
+    LoadCommands,
+    /// Runs a slash command typed in a conversation as `text`.
+    Slash {
+        channel: String,
+        thread_ts: Option<String>,
+        text: String,
+        name: String,
+        /// What follows the command.
+        blocks: Option<Value>,
+        token: String,
+    },
+    /// Runs an app's shortcut, on a message (its channel and `ts`) or not.
+    RunShortcut {
+        app: String,
+        action: String,
+        team: String,
+        message: Option<(String, String)>,
+        token: String,
+    },
+    /// Follows a `slack-action://` link in a command's answer.
+    BotAction { bot: String, payload: String },
     /// A form was closed unsent; with `root`, every one stacked on it.
     CloseForm { id: String, root: Option<String>, dialog: bool, token: String },
 }
@@ -421,6 +445,13 @@ pub enum Event {
     /// The app was told of its element used, or couldn't be.
     Acted { key: String },
     Suggestions { key: String, query: String, options: Vec<Choice> },
+    Commands(Vec<AppCommand>, Vec<Shortcut>),
+    CommandRan {
+        channel: String,
+        thread_ts: Option<String>,
+        text: String,
+        reply: Result<Reply, String>,
+    },
     /// A form asked for.
     Form(Box<View>),
     Answered { id: String, answer: Answer },
@@ -492,6 +523,8 @@ pub enum Rtm {
     ViewOpened { id: String, token: String, view: Option<Box<View>> },
     ViewUpdated { id: String, view: Option<Box<View>> },
     DialogOpened { id: String, token: String },
+    /// Apps came, went or changed what they offer.
+    AppsChanged,
 }
 
 impl Event {
@@ -1453,6 +1486,53 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             };
             events.emit(Event::Answered { id, answer });
         }
+        Command::LoadCommands => {
+            let value = client.call("client.appCommands", &[]).await?;
+            let (commands, shortcuts) = commands_from_json(&value);
+            events.emit(Event::Commands(commands, shortcuts));
+        }
+        Command::Slash { channel, thread_ts, text, name, blocks, token } => {
+            let blocks = blocks.map(|blocks| blocks.to_string());
+            let mut params = vec![
+                ("command", name.as_str()),
+                ("disp", name.as_str()),
+                ("channel", channel.as_str()),
+                ("client_token", token.as_str()),
+            ];
+            params.extend(blocks.as_deref().map(|blocks| ("blocks", blocks)));
+            params.extend(thread_ts.as_deref().map(|ts| ("thread_ts", ts)));
+            let reply = match client.answer("chat.command", &params).await {
+                Ok(value) if value["ok"] == true => Ok(Reply {
+                    text: value["response"].as_str().filter(|text| !text.is_empty()).map(str::to_owned),
+                    keep: value["keep_input"] == true,
+                }),
+                Ok(value) => Err(command_error(&name, value["error"].as_str().unwrap_or_default())),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            events.emit(Event::CommandRan { channel, thread_ts, text, reply });
+        }
+        Command::RunShortcut { app, action, team, message, token } => {
+            let context = match &message {
+                Some((channel, ts)) => json!({"channel_id": channel, "message_ts": ts}),
+                None => json!({}),
+            };
+            client
+                .call(
+                    "apps.actions.v2.execute",
+                    &[
+                        ("app_id", app.as_str()),
+                        ("action_id", action.as_str()),
+                        ("team_id", team.as_str()),
+                        ("context", context.to_string().as_str()),
+                        ("client_token", token.as_str()),
+                    ],
+                )
+                .await
+                .context("The app didn't take that")?;
+        }
+        Command::BotAction { bot, payload } => {
+            client.call("chat.action", &[("bot", bot.as_str()), ("payload", payload.as_str())]).await?;
+        }
         Command::CloseForm { id, root, dialog, token } => {
             if dialog {
                 client.call("dialog.notifyCancel", &[("dialog_id", id.as_str())]).await?;
@@ -1882,6 +1962,21 @@ async fn upload_bytes(client: &Client, files: &[StagedFile], progress: impl Fn(u
         ids.push(id.to_owned());
     }
     Ok((ids, Value::Array(shared).to_string()))
+}
+
+/// Why a slash command didn't run.
+fn command_error(name: &str, code: &str) -> String {
+    match code {
+        "unknown_command" => {
+            format!("{name} isn't a command here. To send it as a message, put a space before the slash.")
+        }
+        "restricted_in_threads" => format!("{name} doesn't work in threads."),
+        "restricted_command" | "restricted_action" => format!("You can't use {name} here."),
+        "app_not_reachable" | "service_timeout" | "timeout" | "dispatch_failed" => {
+            format!("{name} failed: its app didn't answer.")
+        }
+        _ => format!("{name} failed ({code})."),
+    }
 }
 
 /// What the Create a channel form says when Slack refuses the name.

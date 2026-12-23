@@ -39,7 +39,7 @@ pub struct Suggestions {
 impl Apps {
     /// A new token: the time, as the web client writes it, and never twice
     /// the same.
-    fn token(&mut self) -> String {
+    pub(super) fn token(&mut self) -> String {
         let mut now = chrono::Utc::now().timestamp_millis();
         let write = |now: i64| format!("web-{now}");
         while self.tokens.contains(&write(now)) {

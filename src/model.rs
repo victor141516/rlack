@@ -666,7 +666,7 @@ impl Message {
     pub fn from_json(value: &Value) -> Option<Self> {
         let ts = value["ts"].as_str()?.to_owned();
         let text = value["text"].as_str().unwrap_or_default().to_owned();
-        let blocks = match value["blocks"].as_array() {
+        let mut blocks = match value["blocks"].as_array() {
             Some(blocks) if !blocks.is_empty() => {
                 let parsed = richtext::from_blocks(blocks);
                 if parsed.is_empty() && !text.is_empty() {
@@ -678,6 +678,10 @@ impl Message {
             _ if text.is_empty() => Vec::new(),
             _ => richtext::from_mrkdwn(&text),
         };
+        // `/me` messages are what someone does, all in italics.
+        if value["subtype"] == "me_message" {
+            richtext::italicize(&mut blocks);
+        }
         let bot = value["bot_profile"]
             .as_object()
             .map(|profile| BotIdentity {
@@ -981,6 +985,87 @@ impl ChannelInfo {
             is_member: value["is_member"].as_bool().unwrap_or(false),
         })
     }
+}
+
+/// An app as its commands and shortcuts name it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+impl App {
+    fn from_json(value: &Value, id: &str) -> Option<Self> {
+        Some(Self {
+            id: value[id].as_str()?.to_owned(),
+            name: value["app_name"].as_str().unwrap_or_default().to_owned(),
+            icon: value["icons"]["image_48"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// A slash command: Slack's own, or an app's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppCommand {
+    /// With its slash.
+    pub name: String,
+    pub about: String,
+    /// What it takes: `[new topic]`.
+    pub usage: String,
+    pub app: Option<App>,
+}
+
+/// Something an app does when asked, from a message's menu or from the
+/// message box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shortcut {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    pub app: App,
+    /// It acts on a message.
+    pub on_message: bool,
+}
+
+/// `client.appCommands`' commands and shortcuts, by name.
+pub fn commands_from_json(value: &Value) -> (Vec<AppCommand>, Vec<Shortcut>) {
+    let string = |value: &Value| richtext::decode_entities(value.as_str().unwrap_or_default());
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut commands: Vec<AppCommand> = list(&value["commands"])
+        .iter()
+        .filter_map(|command| {
+            Some(AppCommand {
+                name: command["name"].as_str()?.to_owned(),
+                about: string(&command["desc"]),
+                usage: string(&command["usage"]),
+                app: App::from_json(command, "app"),
+            })
+        })
+        .collect();
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut shortcuts: Vec<Shortcut> = list(&value["app_actions"])
+        .iter()
+        .filter_map(|app| Some((App::from_json(app, "app_id")?, list(&app["actions"]))))
+        .flat_map(|(app, actions)| {
+            actions.into_iter().filter_map(move |action| {
+                let on_message = match action["type"].as_str()? {
+                    "message_action" => true,
+                    "global_action" => false,
+                    _ => return None,
+                };
+                Some(Shortcut {
+                    id: action["action_id"].as_str()?.to_owned(),
+                    name: string(&action["name"]),
+                    about: string(&action["desc"]),
+                    app: app.clone(),
+                    on_message,
+                })
+            })
+        })
+        .collect();
+    shortcuts.sort_by_cached_key(|shortcut| shortcut.name.to_lowercase());
+    (commands, shortcuts)
 }
 
 /// A user group (`@design`), for its mentions and the Directories page.

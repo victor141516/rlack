@@ -13,7 +13,7 @@ use super::text::{self, Base, Link, Target};
 use super::view::{ForwardForm, PickerTarget, ViewState};
 use super::{attachments, format, profile, widgets};
 use crate::blockkit::{self, Origin, Service};
-use crate::model::{Attachment, FileInfo, Message, SharedMessage};
+use crate::model::{Attachment, FileInfo, Message, SharedMessage, Shortcut};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -42,8 +42,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     let background = ui.painter().add(Shape::Noop);
     let system = false;
     let saved = ws.saved_due(row.channel, &message.ts);
-    // A saved message stands on its own, under its marker.
-    let compact = row.compact && saved.is_none();
+    // A saved message stands on its own, under its marker, as does one only
+    // you see.
+    let compact = row.compact && saved.is_none() && !message.ephemeral;
     let pad_top = if compact { 4.0 } else { 8.0 };
     let pad_bottom = if compact { 4.0 } else { 8.0 };
 
@@ -58,6 +59,9 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     content.spacing_mut().item_spacing = vec2(4.0, 0.0);
     if let Some(due) = saved {
         saved_line(&mut content, left + GUTTER + AVATAR, due, actions);
+    }
+    if message.ephemeral {
+        ephemeral_line(&mut content, left + GUTTER + AVATAR, row.channel, message, actions);
     }
     let header_top = content.cursor().top();
 
@@ -156,7 +160,8 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     }
     ui.advance_cursor_after_rect(rect);
 
-    if hovered && !message.failed {
+    // Slack has no copy of one only you see to act on.
+    if hovered && !message.failed && !message.ephemeral {
         if let Some(act) = shortcut(ui, &row, own, saved.is_some()) {
             Popup::close_id(ui.ctx(), more_id);
             run(ui, ws, view, &row, act, actions);
@@ -250,6 +255,33 @@ fn saved_line(ui: &mut Ui, icon_right: f32, due: i64, actions: &mut Vec<Action>)
     }
 }
 
+/// Slack's line above a message nobody else sees: an eye at the right of
+/// the avatar column, "Only visible to you", and a link to take it away.
+fn ephemeral_line(ui: &mut Ui, icon_right: f32, channel: &str, message: &Message, actions: &mut Vec<Action>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    widgets::paint_icon(ui, Icon::Eye, pos2(icon_right - 7.0, rect.center().y), 13.0, theme::MUTED);
+    let font = theme::regular(13.0);
+    let said = ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        "Only visible to you · ",
+        font.clone(),
+        theme::MUTED,
+    );
+    let at = pos2(said.right(), rect.center().y);
+    let link = ui.painter().text(at, Align2::LEFT_CENTER, "Dismiss", font, theme::LINK);
+    let response = ui.interact(link, ui.scope_id().with("dismiss"), Sense::click());
+    if response.hovered() {
+        ui.painter().hline(link.x_range(), link.bottom() - 1.0, Stroke::new(1.0, theme::LINK));
+    }
+    if widgets::named(response, "Dismiss").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(Action::Dismiss {
+            channel: channel.to_owned(),
+            ts: message.ts.clone(),
+        });
+    }
+}
+
 /// `Due in 8 minutes`, `Due in 3 hours`, `Due Dec 22nd at 9:00 AM`, or
 /// `Overdue` once the time has passed.
 fn due_label(due: i64, now: i64) -> String {
@@ -282,6 +314,8 @@ enum Act {
     CopyLink,
     CopyText,
     Forward,
+    /// An app's shortcut, by its place in the workspace's.
+    Shortcut(usize),
     Delete,
 }
 
@@ -309,6 +343,10 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
         Act::CopyLink => ui.ctx().copy_text(permalink(ws, row.channel, message)),
         Act::CopyText => ui.ctx().copy_text(editable_text(ws, message)),
         Act::Forward => view.forward = Some(ForwardForm::new(&channel, &ts)),
+        Act::Shortcut(index) => {
+            let shortcut = ws.shortcuts.get(index).cloned();
+            actions.extend(shortcut.map(|shortcut| Action::RunShortcut(Box::new(shortcut), Some((channel, ts)))));
+        }
         Act::Delete => view.confirm_delete = Some((channel, ts)),
     }
 }
@@ -1375,6 +1413,33 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
     }
     if item(ui, Icon::Format, "Copy message", "Ctrl+C") {
         act = Some(Act::CopyText);
+    }
+    let shortcuts: Vec<(usize, &Shortcut)> =
+        ws.shortcuts.iter().enumerate().filter(|(_, shortcut)| shortcut.on_message).collect();
+    if !shortcuts.is_empty() {
+        menu_divider(ui);
+        let mut shortcut = |ui: &mut Ui, (index, shortcut): (usize, &Shortcut)| {
+            if widgets::menu_item(ui, &shortcut.name, &shortcut.app.name, theme::TEXT).clicked() {
+                act = Some(Act::Shortcut(index));
+            }
+        };
+        // The first few at hand, the rest a step away.
+        const AT_HAND: usize = 4;
+        for entry in shortcuts.iter().take(AT_HAND) {
+            shortcut(ui, *entry);
+        }
+        if shortcuts.len() > AT_HAND {
+            let more = widgets::menu_item(ui, "More message shortcuts", "›", theme::TEXT);
+            egui::containers::menu::SubMenu::new().show(ui, &more, |ui| {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                    for entry in shortcuts.iter().skip(AT_HAND) {
+                        shortcut(ui, *entry);
+                    }
+                });
+            });
+        }
     }
     if own {
         menu_divider(ui);

@@ -343,6 +343,7 @@ fastframe_icons::icons! {
         CleanUp => "brush-cleaning",
         SplitView => "columns-2",
         Paintbrush => "paintbrush",
+        Eye => "eye",
     }
 }
 
