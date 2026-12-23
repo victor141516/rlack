@@ -39,7 +39,7 @@ struct Kept {
 }
 
 /// A composer's key: the channel, or `channel/thread_ts`.
-fn key_of(channel: &str, thread_ts: Option<&str>) -> String {
+pub(super) fn key_of(channel: &str, thread_ts: Option<&str>) -> String {
     match thread_ts {
         Some(ts) => format!("{channel}/{ts}"),
         None => channel.to_owned(),

@@ -221,6 +221,8 @@ pub fn when_label(ts: f64) -> String {
         format!("Today at {time}")
     } else if Some(date) == today.pred_opt() {
         format!("Yesterday at {time}")
+    } else if Some(date) == today.succ_opt() {
+        format!("Tomorrow at {time}")
     } else {
         let day = date.day();
         format!("{} {day}{} at {time}", date.format("%b"), ordinal(day))

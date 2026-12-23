@@ -120,6 +120,8 @@ pub enum Command {
         blocks: serde_json::Value,
     },
     DeleteDraft(String),
+    /// Schedules a message, or moves one to another time.
+    Schedule(Box<Schedule>),
     /// The recent messages of `user` (yourself), for the Sent tab.
     LoadSent { user: String },
     /// Every message in your Saved list.
@@ -280,6 +282,23 @@ pub struct FileQuery {
     pub text: String,
 }
 
+/// A message to go out at `at` (Unix seconds).
+pub struct Schedule {
+    /// The one already scheduled that changes.
+    pub id: Option<String>,
+    pub channel: String,
+    pub thread_ts: Option<String>,
+    /// From a thread, also to the channel.
+    pub broadcast: bool,
+    pub blocks: Value,
+    /// Files Slack has already, and those to upload.
+    pub file_ids: Vec<String>,
+    pub files: Vec<StagedFile>,
+    pub at: i64,
+    /// The text and mentions of the composer it came from.
+    pub typed: Option<(String, Vec<(String, String)>)>,
+}
+
 /// Files to share in one message, with its text as `blocks`.
 pub struct Upload {
     pub channel: String,
@@ -432,6 +451,8 @@ pub enum Event {
     Drafts(Vec<ServerDraft>),
     /// A composer's draft as Slack keeps it now, or the save that failed.
     DraftSaved { key: String, draft: ServerDraft },
+    Scheduled(Box<ServerDraft>),
+    NotScheduled { request: Box<Schedule>, error: String },
     DraftNotSaved { key: String, error: String },
     SentMessages(Vec<SearchHit>),
     ListingFailed { listing: Listing, error: String },
@@ -535,6 +556,7 @@ impl Event {
             Event::Sent { message, .. } => Some(Ok(message.ts.clone())),
             Event::Uploaded { file_ids, .. } => Some(Ok(file_ids.join(","))),
             Event::DraftSaved { draft, .. } => Some(Ok(draft.id.clone())),
+            Event::Scheduled(draft) => Some(Ok(draft.id.clone())),
             Event::Forwarded(channel) => Some(Ok(channel.clone())),
             Event::HistoryFailed { error, .. }
             | Event::SearchFailed { error, .. }
@@ -543,6 +565,7 @@ impl Event {
             | Event::SendFailed { error, .. }
             | Event::UploadFailed { error, .. }
             | Event::DraftNotSaved { error, .. }
+            | Event::NotScheduled { error, .. }
             | Event::ListingFailed { error, .. }
             | Event::CreateFailed(error)
             | Event::ForwardFailed(error) => Some(Err(error.clone())),
@@ -1651,6 +1674,10 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 }),
             }
         }
+        Command::Schedule(request) => match schedule(client, &request).await {
+            Ok(draft) => events.emit(Event::Scheduled(Box::new(draft))),
+            Err(error) => events.emit(Event::NotScheduled { request, error: format!("{error:#}") }),
+        },
         Command::DeleteDraft(id) => {
             // Slack takes the change only when it is newer than the draft's,
             // which a draft saved this second can fail by the clocks'
@@ -1888,11 +1915,57 @@ fn borrowed<'a>(params: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a 
 /// writes them into `answers`.
 async fn attach_files(client: &Client, answers: &mut Value, fields: Vec<FormFiles>) -> Result<()> {
     for field in fields {
-        let (ids, titled) = upload_bytes(client, &field.files, |_, _| {}).await?;
-        client.call("files.completeUploadExternal", &[("files", titled.as_str())]).await?;
+        let ids = upload_unshared(client, &field.files).await?;
         answers[&field.block_id][&field.action_id]["files"] = ids.iter().map(|id| json!({"id": id})).collect();
     }
     Ok(())
+}
+
+/// Uploads `files` without sharing them anywhere yet; their ids.
+async fn upload_unshared(client: &Client, files: &[StagedFile]) -> Result<Vec<String>> {
+    let (ids, titled) = upload_bytes(client, files, |_, _| {}).await?;
+    client.call("files.completeUploadExternal", &[("files", titled.as_str())]).await?;
+    Ok(ids)
+}
+
+/// Keeps a message on Slack to go out at its time: a draft with a date.
+async fn schedule(client: &Client, request: &Schedule) -> Result<ServerDraft> {
+    let mut file_ids = request.file_ids.clone();
+    if !request.files.is_empty() {
+        file_ids.extend(upload_unshared(client, &request.files).await?);
+    }
+    let mut destination = json!({"channel_id": request.channel});
+    if let Some(thread_ts) = &request.thread_ts {
+        destination["thread_ts"] = thread_ts.clone().into();
+        destination["broadcast"] = request.broadcast.into();
+    }
+    let blocks = request.blocks.to_string();
+    let destinations = json!([destination]).to_string();
+    let file_ids = json!(file_ids).to_string();
+    let at = request.at.to_string();
+    let client_msg_id = uuid::Uuid::new_v4().to_string();
+    let changed = chrono::Utc::now().timestamp_millis().to_string();
+    let mut params = vec![
+        ("blocks", blocks.as_str()),
+        ("attachments", "[]"),
+        ("destinations", destinations.as_str()),
+        ("file_ids", file_ids.as_str()),
+        // Slack schedules none that belongs to a conversation's composer.
+        ("is_from_composer", "true"),
+        ("date_scheduled", at.as_str()),
+    ];
+    let method = match &request.id {
+        Some(id) => {
+            params.extend([("draft_id", id.as_str()), ("client_last_updated_ts", changed.as_str())]);
+            "drafts.update"
+        }
+        None => {
+            params.push(("client_msg_id", client_msg_id.as_str()));
+            "drafts.create"
+        }
+    };
+    let value = client.call(method, &params).await?;
+    ServerDraft::from_json(&value["draft"]).with_context(|| format!("{method}: no draft in the answer"))
 }
 
 /// Shares `files` in one message as the web client does: each file gets an

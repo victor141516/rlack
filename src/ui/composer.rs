@@ -10,8 +10,8 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
-use super::view::{PickerTarget, ViewState};
-use super::{Action, attachments, format, widgets};
+use super::view::{PickerTarget, ScheduleForm, Scheduling, ViewState};
+use super::{Action, attachments, format, schedule, widgets};
 use crate::backend::CustomEmoji;
 use crate::model::{ConvKind, Conversation, Shortcut};
 use crate::theme::{self, Icon};
@@ -111,6 +111,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     let margin = spec.margin;
     let mut frame_rect = Rect::NOTHING;
     let mut toolbar_send = false;
+    let mut later = None;
     let mut open_picker: Option<egui::Pos2> = None;
     let mut changed = false;
     let mut refocus = false;
@@ -256,6 +257,13 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                                     toggle_bar = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    // A message to nobody yet has no place to wait.
+                                    if can_send && spec.key != NEW_MESSAGE {
+                                        let label = "Schedule for later";
+                                        let more =
+                                            widgets::icon_button(ui, Icon::ChevronDown, 14.0, 22.0, theme::MUTED, label);
+                                        egui::Popup::menu(&more).show(|ui| later = schedule::menu(ui));
+                                    }
                                     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                                     if can_send {
                                         ui.painter().rect_filled(
@@ -307,6 +315,38 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
             theme::bold(12.0),
             theme::MUTED,
         );
+    } else {
+        let waiting = ws.scheduled_for(&spec.channel, spec.thread_ts.as_deref());
+        if waiting > 0 {
+            let plural = if waiting == 1 { "message" } else { "messages" };
+            let text = format!("{waiting} scheduled {plural} · ");
+            let at = pos2(strip.left() + margin + 4.0, strip.center().y);
+            let said = ui.painter().text(at, Align2::LEFT_CENTER, text, theme::regular(12.0), theme::MUTED);
+            let at = pos2(said.right(), at.y);
+            let galley = ui.painter().layout_no_wrap("See all".to_owned(), theme::regular(12.0), theme::LINK);
+            let link = Align2::LEFT_CENTER.anchor_size(at, galley.size());
+            ui.painter().galley(link.min, galley, theme::LINK);
+            let response = ui.interact(link, edit_id.with("scheduled"), Sense::click());
+            if widgets::named(response, "See all scheduled messages")
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                actions.push(Action::ShowScheduled);
+            }
+        }
+    }
+
+    match later {
+        Some(schedule::Pick::At(at)) => actions.push(Action::Schedule {
+            channel: spec.channel.clone(),
+            thread_ts: spec.thread_ts.clone(),
+            at,
+        }),
+        Some(schedule::Pick::Custom) => {
+            let what = Scheduling::Composer { channel: spec.channel.clone(), thread_ts: spec.thread_ts.clone() };
+            view.schedule = Some(ScheduleForm::new(what, None));
+        }
+        None => {}
     }
 
     if refocus {

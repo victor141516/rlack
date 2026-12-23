@@ -1260,6 +1260,11 @@ pub struct ServerDraft {
     pub message: Message,
     /// When it goes out, for a scheduled message.
     pub scheduled: Option<f64>,
+    /// The text as Slack holds it, and its files' ids.
+    pub blocks: Value,
+    pub files: Vec<String>,
+    /// From a thread, also sent to the channel.
+    pub broadcast: bool,
 }
 
 impl ServerDraft {
@@ -1281,6 +1286,9 @@ impl ServerDraft {
             thread_ts: destination["thread_ts"].as_str().map(str::to_owned),
             message,
             scheduled: value["date_scheduled"].as_f64().filter(|at| *at > 0.0),
+            blocks: value["blocks"].clone(),
+            files: value["file_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+            broadcast: destination["broadcast"].as_bool().unwrap_or_default(),
         })
     }
 }

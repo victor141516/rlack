@@ -4,7 +4,7 @@
 use egui::{Align2, CursorIcon, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use super::message::editable_text;
-use super::view::{DraftsTab, ViewState};
+use super::view::{DraftsTab, ScheduleForm, Scheduling, ViewState};
 use super::{Action, widgets};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
@@ -22,15 +22,30 @@ struct Item {
     preview: String,
     when: String,
     open: Action,
-    /// What its delete button (shown on hover) removes.
-    delete: Option<Delete>,
+    /// Its buttons, shown on hover, the last at the right edge.
+    tools: Vec<Tool>,
 }
 
-enum Delete {
-    /// An unsent composer, by draft key.
-    Local(String),
-    /// A Slack draft or scheduled message, by id.
-    Saved(String),
+enum Tool {
+    /// Forgets an unsent composer, by draft key.
+    Forget(String),
+    /// Deletes a Slack draft or scheduled message, by id.
+    Delete(String),
+    SendNow(String),
+    /// Asks for another time, starting on this one.
+    Reschedule(String, f64),
+    Edit { id: String, channel: String, thread_ts: Option<String> },
+}
+
+impl Tool {
+    fn look(&self) -> (Icon, &'static str) {
+        match self {
+            Tool::Forget(_) | Tool::Delete(_) => (Icon::Trash, "Delete"),
+            Tool::SendNow(_) => (Icon::Send, "Send now"),
+            Tool::Reschedule(..) => (Icon::Clock, "Reschedule"),
+            Tool::Edit { .. } => (Icon::Pencil, "Cancel schedule and edit"),
+        }
+    }
 }
 
 pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
@@ -66,17 +81,21 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for item in items {
-                let (open, delete) = row(ui, &item);
-                if delete {
-                    match item.delete {
-                        Some(Delete::Local(key)) => {
-                            view.drafts.remove(&key);
-                        }
-                        Some(Delete::Saved(id)) => actions.push(Action::DeleteDraft(id)),
-                        None => {}
+                let (open, used) = row(ui, &item);
+                match used.and_then(|index| item.tools.into_iter().nth(index)) {
+                    Some(Tool::Forget(key)) => {
+                        view.drafts.remove(&key);
                     }
-                } else if open {
-                    actions.push(item.open);
+                    Some(Tool::Delete(id)) => actions.push(Action::DeleteDraft(id)),
+                    Some(Tool::SendNow(id)) => actions.push(Action::SendScheduled(id)),
+                    Some(Tool::Reschedule(id, at)) => {
+                        view.schedule = Some(ScheduleForm::new(Scheduling::Again(id), Some(at)));
+                    }
+                    Some(Tool::Edit { id, channel, thread_ts }) => {
+                        actions.push(Action::Unschedule { id, channel, thread_ts });
+                    }
+                    None if open => actions.push(item.open),
+                    None => {}
                 }
             }
         });
@@ -124,7 +143,7 @@ fn drafts(ws: &Workspace, view: &ViewState) -> Vec<Item> {
                     thread_ts: thread_ts.map(str::to_owned),
                     saved: None,
                 },
-                delete: Some(Delete::Local((*key).clone())),
+                tools: vec![Tool::Forget((*key).clone())],
             }
         })
         .collect();
@@ -153,7 +172,7 @@ fn drafts(ws: &Workspace, view: &ViewState) -> Vec<Item> {
                 thread_ts: draft.thread_ts.clone(),
                 saved: Some(draft.id.clone()),
             },
-            delete: Some(Delete::Saved(draft.id.clone())),
+            tools: vec![Tool::Delete(draft.id.clone())],
         }
     }));
     items
@@ -175,7 +194,20 @@ fn scheduled(ws: &Workspace) -> Vec<Item> {
                 thread_ts: draft.thread_ts.clone(),
                 saved: None,
             },
-            delete: Some(Delete::Saved(draft.id.clone())),
+            tools: {
+                let at = draft.scheduled.unwrap_or_default();
+                let mut tools = vec![Tool::Reschedule(draft.id.clone(), at), Tool::Delete(draft.id.clone())];
+                // Its files stay with Slack's copy, which only its time sends.
+                if draft.files.is_empty() {
+                    let edit = Tool::Edit {
+                        id: draft.id.clone(),
+                        channel: draft.channel.clone(),
+                        thread_ts: draft.thread_ts.clone(),
+                    };
+                    tools.splice(0..0, [Tool::SendNow(draft.id.clone()), edit]);
+                }
+                tools
+            },
         })
         .collect()
 }
@@ -204,14 +236,14 @@ fn sent(ws: &Workspace) -> Vec<Item> {
                     ts: hit.message.ts.clone(),
                     thread_ts: hit.message.thread_ts.clone(),
                 },
-                delete: None,
+                tools: Vec::new(),
             }
         })
         .collect()
 }
 
-/// One list row; whether it was clicked, and whether its delete button was.
-fn row(ui: &mut Ui, item: &Item) -> (bool, bool) {
+/// One list row; whether it was clicked, and which of its buttons was.
+fn row(ui: &mut Ui, item: &Item) -> (bool, Option<usize>) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
@@ -219,16 +251,20 @@ fn row(ui: &mut Ui, item: &Item) -> (bool, bool) {
     }
     let left = rect.left() + 20.0;
     let mut right = rect.right() - 20.0;
-    let mut delete = false;
-    if item.delete.is_some() && hovered {
-        let button = Rect::from_center_size(pos2(right - 14.0, rect.center().y), Vec2::splat(28.0));
-        let trash = ui.interact(button, ui.scope_id().with(("delete-draft", &item.id)), Sense::click());
-        widgets::paint_icon_button(ui, button, &trash, Icon::Trash, 16.0, theme::MUTED);
-        delete = widgets::named(trash, "Delete")
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Delete")
-            .clicked();
-        right = button.left() - 8.0;
+    let mut used = None;
+    if hovered {
+        for (index, tool) in item.tools.iter().enumerate().rev() {
+            let (icon, label) = tool.look();
+            let button = Rect::from_center_size(pos2(right - 14.0, rect.center().y), Vec2::splat(28.0));
+            let response = ui.interact(button, ui.scope_id().with((label, &item.id)), Sense::click());
+            widgets::paint_icon_button(ui, button, &response, icon, 16.0, theme::MUTED);
+            let response = widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+            if response.clicked() {
+                used = Some(index);
+            }
+            right = button.left() - 4.0;
+        }
+        right -= 4.0;
     }
     let when = ui.painter().text(
         pos2(right, rect.top() + 21.0),
@@ -258,7 +294,7 @@ fn row(ui: &mut Ui, item: &Item) -> (bool, bool) {
     let open = widgets::named(response, &label)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked();
-    (open && !delete, delete)
+    (open, used)
 }
 
 /// The tab's empty state; true when its New Message button was clicked.
@@ -272,7 +308,7 @@ fn empty(ui: &mut Ui, rect: Rect, tab: DraftsTab) -> bool {
         DraftsTab::Scheduled => (
             Icon::Clock,
             "Schedule messages to send later",
-            "Messages you schedule wait here until they’re sent. Change your mind? Delete them any time before.",
+            "Use the arrow beside the send button to pick a time. Messages wait here until then, and you can change or delete them.",
         ),
         DraftsTab::Sent => (
             Icon::Send,

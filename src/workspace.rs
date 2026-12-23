@@ -15,6 +15,7 @@ use crate::model::{
 use crate::ui::view::{DirectoryTab, ViewState};
 
 pub mod commands;
+pub mod schedule;
 mod drafts;
 mod forms;
 mod notify;
@@ -803,6 +804,11 @@ impl Workspace {
         let emoji = &self.emoji;
         let is_custom = |name: &str| emoji.contains_key(name);
         let blocks = crate::richtext::to_blocks(text, mentions, &is_custom);
+        self.send_blocks(channel, thread_ts, text, blocks, broadcast);
+    }
+
+    /// Sends `blocks`, whose plain text is `text`, shown at once.
+    fn send_blocks(&mut self, channel: &str, thread_ts: Option<String>, text: &str, blocks: serde_json::Value, broadcast: bool) {
         let client_msg_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
         let ts = format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros());
@@ -2129,6 +2135,8 @@ impl Workspace {
             }
             Event::DraftSaved { key, draft } => self.draft_saved(&key, draft),
             Event::DraftNotSaved { key, error } => self.draft_not_saved(&key, &error),
+            Event::Scheduled(draft) => self.message_scheduled(*draft, ctx),
+            Event::NotScheduled { request, error } => self.not_scheduled(*request, &error, ctx),
             Event::SentMessages(hits) => {
                 self.outbox.sent = hits;
                 self.outbox.sent_loading = false;

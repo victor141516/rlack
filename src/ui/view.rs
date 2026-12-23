@@ -164,6 +164,22 @@ pub enum DraftsTab {
     Sent,
 }
 
+/// The dialog that asks when a message goes out: which, and the date and
+/// time picked.
+pub struct ScheduleForm {
+    pub what: Scheduling,
+    pub when: crate::blockkit::Field,
+}
+
+/// What is being scheduled.
+#[derive(Clone, Debug)]
+pub enum Scheduling {
+    /// What a composer holds.
+    Composer { channel: String, thread_ts: Option<String> },
+    /// A message already scheduled, by id: another time.
+    Again(String),
+}
+
 /// A form an app opened, over the window: what is filled in is kept by
 /// [`super::controls`].
 pub struct Form {
@@ -249,6 +265,7 @@ pub struct ViewState {
     pub drafts_tab: DraftsTab,
     /// The Forward this message dialog.
     pub forward: Option<ForwardForm>,
+    pub schedule: Option<ScheduleForm>,
     /// A message drawn as if the pointer were on it, toolbar and all (the
     /// snapshot mode's `RLACK_HOVER`).
     pub hover: Option<String>,
@@ -284,11 +301,12 @@ impl ViewState {
     }
 
     /// Which of the dialogs and popovers drawn over a window are open.
-    pub fn overlays(&self) -> [bool; 6] {
+    pub fn overlays(&self) -> [bool; 7] {
         [
             self.picker.is_some(),
             self.confirm_delete.is_some(),
             self.forward.is_some(),
+            self.schedule.is_some(),
             self.hover_card.is_some(),
             self.viewer.is_some(),
             self.status.is_some(),
@@ -298,7 +316,7 @@ impl ViewState {
     /// After drawing a window: one that opened an overlay owns them, so
     /// they are drawn over it (`owner` names a thread window; `None` is the
     /// main one).
-    pub fn claim_overlays(&mut self, before: [bool; 6], owner: Option<&(String, String)>) {
+    pub fn claim_overlays(&mut self, before: [bool; 7], owner: Option<&(String, String)>) {
         if self.overlays().iter().zip(before).any(|(now, was)| *now && !was) {
             self.overlay_owner = owner.cloned();
         }

@@ -22,6 +22,7 @@ pub mod preferences;
 pub mod profile;
 pub mod rail;
 pub mod saved;
+pub mod schedule;
 pub mod search;
 pub mod sidebar;
 pub mod text;
@@ -125,6 +126,15 @@ pub enum Action {
     MoreFiles,
     ShowThreads,
     ShowDrafts,
+    /// Drafts & sent, on its Scheduled tab.
+    ShowScheduled,
+    /// Schedules what a composer holds for `at` (Unix seconds).
+    Schedule { channel: String, thread_ts: Option<String>, at: i64 },
+    /// Another time for a scheduled message; sending it now; and taking it
+    /// back to its composer.
+    Reschedule { id: String, at: i64 },
+    SendScheduled(String),
+    Unschedule { id: String, channel: String, thread_ts: Option<String> },
     ShowSaved,
     /// Opens a saved message beside the Saved list (Slack's split view).
     OpenSaved { channel: String, ts: String },
@@ -290,6 +300,7 @@ fn overlays(
         }
         confirm_delete(ui, view, actions);
         forward::show(ui.ctx(), ws, view, actions);
+        schedule::show(ui.ctx(), ws, view, actions);
         profile::show(ui.ctx(), ws, view, actions);
         forms::show(ui.ctx(), ws, view, actions);
         attachments::viewer(ui.ctx(), view, actions);
@@ -705,6 +716,17 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Files(action) => attachments::apply(ws, action, ctx),
         Action::ShowThreads => ws.show_threads(),
         Action::ShowDrafts => ws.show_drafts(),
+        Action::ShowScheduled => {
+            ws.view.drafts_tab = view::DraftsTab::Scheduled;
+            ws.show_drafts();
+        }
+        Action::Schedule { channel, thread_ts, at } => ws.schedule(&channel, thread_ts.as_deref(), at),
+        Action::Reschedule { id, at } => ws.reschedule(&id, at),
+        Action::SendScheduled(id) => ws.send_scheduled(&id),
+        Action::Unschedule { id, channel, thread_ts } => {
+            ws.unschedule(&id, ctx);
+            apply(ws, Action::OpenDraft { channel, thread_ts, saved: None }, ctx);
+        }
         Action::ShowSaved => ws.show_saved(),
         Action::OpenSaved { channel, ts } => ws.open_saved(&channel, &ts),
         Action::OpenSavedInHome { channel, ts } => {

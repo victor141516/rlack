@@ -82,14 +82,7 @@ pub fn element(ui: &mut Ui, ws: &Workspace, element: &Element, origin: Option<&O
         Kind::Radio | Kind::Checkboxes => options(ui, element, &mut field),
         Kind::Date => date(ui, element, &mut field, width),
         Kind::Time => time(ui, ws, element, origin, &mut field, width),
-        Kind::DateTime => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let half = (width - 8.0) / 2.0;
-                date(ui, element, &mut field, half);
-                time(ui, ws, element, origin, &mut field, half);
-            });
-        }
+        Kind::DateTime => date_time(ui, ws, element, origin, &mut field, width),
         Kind::Text(kind) => {
             if text(ui, element, origin, *kind, &mut field, width) {
                 keep(ui.ctx(), origin, element, field.clone());
@@ -394,6 +387,21 @@ fn options(ui: &mut Ui, element: &Element, field: &mut Field) {
     });
 }
 
+fn date_time(ui: &mut Ui, ws: &Workspace, element: &Element, origin: &Origin, field: &mut Field, width: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let half = (width - 8.0) / 2.0;
+        date(ui, element, field, half);
+        time(ui, ws, element, origin, field, half);
+    });
+}
+
+/// A date and a time side by side, for a dialog of rlack's own.
+pub fn moment(ui: &mut Ui, ws: &Workspace, name: &str, field: &mut Field, width: f32) {
+    let origin = Origin::View { id: name.to_owned(), dialog: false, service: Default::default() };
+    date_time(ui, ws, &Element::date_time(name), &origin, field, width);
+}
+
 /// A date, picked in a month's calendar.
 fn date(ui: &mut Ui, element: &Element, field: &mut Field, width: f32) {
     const CELL: f32 = 34.0;
@@ -494,9 +502,9 @@ fn time(ui: &mut Ui, ws: &Workspace, element: &Element, origin: &Origin, field: 
     let choice = |time: NaiveTime| Choice::named(&value(time), shown(time));
     let quarters = (0..96).filter_map(|quarter| NaiveTime::from_hms_opt(quarter / 4, quarter % 4 * 15, 0));
     let mut times: Vec<Choice> = quarters.map(choice).collect();
-    if let Some(exact) = clock(&typed)
-        && times.iter().all(|time| time.value != value(exact))
-    {
+    if let Some(exact) = clock(&typed) {
+        // Under what was typed, which "3:30 PM" doesn't hold for "15:30".
+        times.retain(|time| time.value != value(exact));
         times.insert(0, Choice::named(&value(exact), format!("{} ({})", shown(exact), typed.trim())));
     }
     // The list is a menu's, over times for options.

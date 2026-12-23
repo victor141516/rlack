@@ -400,7 +400,7 @@ pub fn permalink(ws: &Workspace, channel: &str, message: &Message) -> String {
 }
 
 /// The More actions menu's reminder times from `now`: Unix seconds.
-fn reminder_times(now: chrono::DateTime<Local>) -> [(&'static str, i64); 5] {
+pub fn reminder_times(now: chrono::DateTime<Local>) -> [(&'static str, i64); 5] {
     let at_nine = |days: u64| {
         let day = now.date_naive() + chrono::Days::new(days);
         day.and_hms_opt(9, 0, 0)

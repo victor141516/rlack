@@ -205,6 +205,11 @@ fn button_field(key: &str) -> bool {
 }
 
 impl Element {
+    /// A date and a time of rlack's own, called `name`.
+    pub fn date_time(name: &str) -> Self {
+        Self { action_id: name.to_owned(), ..Self::new("datetimepicker", Kind::DateTime) }
+    }
+
     fn new(tag: &str, kind: Kind) -> Self {
         Self {
             tag: tag.to_owned(),
@@ -546,14 +551,18 @@ impl Field {
         field.date = value["initial_date"].as_str().and_then(|date| date.parse().ok());
         field.time = value["initial_time"].as_str().and_then(|time| NaiveTime::parse_from_str(time, "%H:%M").ok());
         if let Some(moment) = value["initial_date_time"].as_i64().and_then(|at| Local.timestamp_opt(at, 0).single()) {
-            field.date = Some(moment.date_naive());
-            field.time = Some(moment.time());
+            field = Self::at(moment);
         }
         field
     }
 
+    /// The date and time of `moment`.
+    pub fn at(moment: chrono::DateTime<Local>) -> Self {
+        Self { date: Some(moment.date_naive()), time: Some(moment.time()), ..Self::default() }
+    }
+
     /// The date and time together, in Unix seconds.
-    fn moment(&self) -> Option<i64> {
+    pub fn moment(&self) -> Option<i64> {
         Some(self.date?.and_time(self.time?).and_local_timezone(Local).earliest()?.timestamp())
     }
 }

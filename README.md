@@ -24,7 +24,7 @@ blink.
 - 🎨 Familiar. Slack's dark look and layout: rail, sidebar sections, unread badges, presence, day dividers, the "New" line, in your workspace's Slack theme (Aubergine, Clementine, Jade and the rest, chosen in Preferences > Appearance).
 - 📣 Notifications. Desktop notifications as your Slack settings say: all new messages, only DMs, mentions and keywords, or nothing, replies in threads you follow, each conversation's own choice, mutes and Do Not Disturb. Click one to open its conversation. Preferences (your avatar menu, or Ctrl+, / ⌘,) changes them, shared with Slack's other apps.
 - ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, your system's own emoji and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
-- 📝 Drafts. What you type is kept on Slack as a draft, as the official apps keep it, and drafts from your other devices come back into their message boxes.
+- 📝 Drafts. What you type is kept on Slack as a draft, as the official apps keep it, and drafts from your other devices come back into their message boxes. The arrow beside the send button schedules a message, files included, for later.
 - 🖱️ Right-click text for Cut, Copy, Paste and Select all, or Copy on a message's selected text.
 - 🧵 Threads, reactions and an emoji picker, with "Also send to #channel"; any thread can open in a window of its own.
 - 🔖 Saved: the messages you saved, opened beside the list as Slack's split view.
