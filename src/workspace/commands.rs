@@ -42,17 +42,29 @@ impl Workspace {
         if own && self.run_here(name, channel, rest, mentions, ctx) {
             return;
         }
+        let command = self.slash(channel, thread_ts, text, mentions);
+        self.backend.send(command);
+    }
+
+    /// What has Slack run the command `text` starts with.
+    pub fn slash(
+        &mut self,
+        channel: &str,
+        thread_ts: Option<String>,
+        text: &str,
+        mentions: &[(String, String)],
+    ) -> Command {
+        let (name, rest) = split(text).unwrap_or((text, ""));
         let is_custom = |name: &str| self.emoji.contains_key(name);
         let blocks = (!rest.is_empty()).then(|| crate::richtext::to_blocks(rest, mentions, &is_custom));
-        let token = self.apps.token();
-        self.backend.send(Command::Slash {
+        Command::Slash {
             channel: channel.to_owned(),
             thread_ts,
             text: text.to_owned(),
             name: name.to_owned(),
             blocks,
-            token,
-        });
+            token: self.apps.token(),
+        }
     }
 
     /// The commands rlack does itself; false for the rest.

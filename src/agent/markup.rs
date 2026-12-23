@@ -74,6 +74,9 @@ fn text_of(ws: &Workspace, blocks: &[Block]) -> String {
 
 /// A message's text, its mentions with their ids.
 pub fn message_text(ws: &Workspace, message: &Message) -> String {
+    if let Some(huddle) = &message.huddle {
+        return huddle.says();
+    }
     let text = text_of(ws, &message.blocks);
     if text.is_empty() { message.text.clone() } else { text }
 }
@@ -188,6 +191,7 @@ pub fn message(ws: &Workspace, message: &Message) -> Value {
         "replies": (message.reply_count > 0).then_some(message.reply_count),
         "latest_reply": message.latest_reply,
         "following_thread": message.subscribed,
+        "pinned": message.pinned_by.is_some(),
         "reactions": reactions,
         "files": message.files.iter().map(file).collect::<Vec<_>>(),
         "attachments": attachments,
@@ -212,9 +216,12 @@ pub fn conversation(ws: &Workspace, conversation: &Conversation) -> Value {
         ConvKind::Im { .. } => "dm",
         ConvKind::Mpim => "group_dm",
     };
+    let huddle = ws.huddle(&conversation.id).map(|huddle| &huddle.participants);
     object(json!({
         "id": conversation.id,
         "kind": kind,
+        "in_huddle": huddle.into_iter().flatten().map(|user| ws.user_label(user)).collect::<Vec<_>>(),
+        "section": ws.own_section(&conversation.id),
         "name": ws.title(conversation),
         "person_id": conversation.im_user(),
         "not_a_member": conversation.is_channel() && !conversation.is_member,

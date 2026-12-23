@@ -11,7 +11,7 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 
 use super::{Desk, markup};
-use crate::backend::{ChannelQuery, Command, Event, FileQuery, Receipt, Recipient};
+use crate::backend::{ChannelField, ChannelQuery, Command, Event, FileQuery, Receipt, Recipient, Schedule};
 use crate::model::{ActivityTab, Conversation, Message, ts_seconds};
 use crate::ui::Action;
 use crate::workspace::{Status, Workspace};
@@ -76,6 +76,8 @@ const PAGE: Param = may("page", Kind::Page, "Which page of results, from 1.");
 const TEXT: &str = "The message, in Slack's marks: *bold*, _italic_, ~strike~, `code`, ```code block```, > quote, \
     - or 1. lists (four spaces to nest), [label](https://…), :emoji:. Mention people and user groups as <@ID> and \
     channels as <#CHANNELID>.";
+
+const WHEN: &str = "When Slack sends it, like 2026-12-22T15:00:00+01:00: from two minutes to 120 days from now.";
 
 /// On every tool: which of the open workspaces.
 const WORKSPACE: Param = may(
@@ -218,6 +220,34 @@ const TOOLS: &[Tool] = &[
         about: "The names of the workspace's own emoji. Slack's standard ones work besides.",
         params: &[may("query", Kind::Text, "Only names containing this.")],
     },
+    Tool {
+        name: "list_pins",
+        title: "List pinned messages",
+        effect: Effect::Read,
+        about: "The messages pinned in a conversation, and who pinned each.",
+        params: &[CHANNEL],
+    },
+    Tool {
+        name: "list_bookmarks",
+        title: "List bookmarks",
+        effect: Effect::Read,
+        about: "The links kept at the top of a conversation, with their ids.",
+        params: &[CHANNEL],
+    },
+    Tool {
+        name: "list_sections",
+        title: "List sidebar sections",
+        effect: Effect::Read,
+        about: "The sections the user made in their sidebar, and the conversations in each.",
+        params: &[],
+    },
+    Tool {
+        name: "list_app_commands",
+        title: "List apps' slash commands",
+        effect: Effect::Read,
+        about: "The slash commands the workspace's apps offer, what they do and what they take.",
+        params: &[],
+    },
     // --- Private and undoable
     Tool {
         name: "save_draft",
@@ -311,6 +341,25 @@ const TOOLS: &[Tool] = &[
         effect: Effect::Reversible,
         about: "Puts a conversation among the user's starred ones, or takes it out. Undo with the opposite.",
         params: &[CHANNEL, need("starred", Kind::Flag, "true to star it, false to take the star off.")],
+    },
+    Tool {
+        name: "move_to_section",
+        title: "Move a conversation to a section",
+        effect: Effect::Reversible,
+        about: "Moves a conversation to one of the sections the user made in their sidebar, or out of it. A starred \
+                one loses its star. Undo by moving it back: the answer says where it was.",
+        params: &[
+            CHANNEL,
+            may("section", Kind::Text, "The section's id, from list_sections; out of its section if left out."),
+        ],
+    },
+    Tool {
+        name: "close_dm",
+        title: "Close a DM",
+        effect: Effect::Reversible,
+        about: "Takes a DM or group DM off the user's sidebar until someone writes in it. Nothing is deleted and \
+                nobody is told. Undo with open_dm.",
+        params: &[CHANNEL],
     },
     Tool {
         name: "open_dm",
@@ -418,8 +467,125 @@ const TOOLS: &[Tool] = &[
         name: "cancel_scheduled_message",
         title: "Cancel a scheduled message",
         effect: Effect::Lasting,
-        about: "Cancels a message the user had scheduled: it won't be sent, and can't be scheduled again from here.",
+        about: "Cancels a message the user had scheduled: it won't be sent. The answer has its text.",
         params: &[need("draft", Kind::Text, "Its id, from list_drafts.")],
+    },
+    Tool {
+        name: "schedule_message",
+        title: "Schedule a message",
+        effect: Effect::Lasting,
+        about: "Has Slack send a message as the user at a later time, whether or not rlack is open. Until then \
+                cancel_scheduled_message stops it.",
+        params: &[
+            CHANNEL,
+            need("text", Kind::Text, TEXT),
+            need("at", Kind::Text, WHEN),
+            IN_THREAD,
+            may("also_to_channel", Kind::Flag, "Show a thread's reply in the channel too."),
+        ],
+    },
+    Tool {
+        name: "reschedule_message",
+        title: "Move a scheduled message",
+        effect: Effect::Lasting,
+        about: "Changes when a scheduled message is sent.",
+        params: &[
+            need("draft", Kind::Text, "Its id, from list_drafts."),
+            need("at", Kind::Text, WHEN),
+        ],
+    },
+    Tool {
+        name: "pin_message",
+        title: "Pin a message",
+        effect: Effect::Lasting,
+        about: "Pins a message in its conversation, for everybody there. In a channel Slack may announce it.",
+        params: &[CHANNEL, TS],
+    },
+    Tool {
+        name: "unpin_message",
+        title: "Un-pin a message",
+        effect: Effect::Lasting,
+        about: "Takes a message off its conversation's pinned ones, for everybody there.",
+        params: &[CHANNEL, TS],
+    },
+    Tool {
+        name: "save_bookmark",
+        title: "Add or change a bookmark",
+        effect: Effect::Lasting,
+        about: "Adds a link to the top of a conversation, for everybody there, or changes one.",
+        params: &[
+            CHANNEL,
+            need("title", Kind::Text, "What it is called."),
+            need("link", Kind::Text, "Its address, https://…"),
+            may("emoji", Kind::Text, "An emoji's name to show by it; the site's icon if left out."),
+            may("bookmark", Kind::Text, "To change one: its id, from list_bookmarks."),
+        ],
+    },
+    Tool {
+        name: "remove_bookmark",
+        title: "Remove a bookmark",
+        effect: Effect::Lasting,
+        about: "Removes a link from the top of a conversation, for everybody there.",
+        params: &[CHANNEL, need("bookmark", Kind::Text, "Its id, from list_bookmarks.")],
+    },
+    Tool {
+        name: "add_people",
+        title: "Add people to a channel",
+        effect: Effect::Lasting,
+        about: "Adds people to a channel. They are told, and can read what was said there.",
+        params: &[CHANNEL, need("people", Kind::Texts, "The people's ids (U…).")],
+    },
+    Tool {
+        name: "remove_person",
+        title: "Remove a person from a channel",
+        effect: Effect::Lasting,
+        about: "Takes someone out of a channel. They are told.",
+        params: &[CHANNEL, need("person", Kind::Text, "The person's id (U…).")],
+    },
+    Tool {
+        name: "set_channel_info",
+        title: "Rename or describe a channel",
+        effect: Effect::Lasting,
+        about: "Changes a channel's name, topic or description, for everybody. The channel says so.",
+        params: &[
+            CHANNEL,
+            need("field", Kind::Choice(&["name", "topic", "description"]), "What changes."),
+            may("text", Kind::Text, "Its new text; empties the topic or description if left out."),
+        ],
+    },
+    Tool {
+        name: "archive_channel",
+        title: "Archive a channel",
+        effect: Effect::Lasting,
+        about: "Closes a channel for everybody in it: it can be read and searched, not written in.",
+        params: &[CHANNEL],
+    },
+    Tool {
+        name: "unarchive_channel",
+        title: "Unarchive a channel",
+        effect: Effect::Lasting,
+        about: "Opens an archived channel again, for everybody.",
+        params: &[CHANNEL],
+    },
+    Tool {
+        name: "mark_all_read",
+        title: "Mark everything read",
+        effect: Effect::Lasting,
+        about: "Marks every conversation of the workspace read. Only the user sees it, but what was unread can't be \
+                known again; for one conversation use mark_read.",
+        params: &[],
+    },
+    Tool {
+        name: "run_app_command",
+        title: "Run an app's slash command",
+        effect: Effect::Lasting,
+        about: "Runs a slash command of one of the workspace's apps in a conversation, as the user. What it does is \
+                up to the app, and others may see it. The answer has what the app says at once, if anything; the \
+                rest shows in the conversation, and forms open in rlack for the user.",
+        params: &[
+            CHANNEL,
+            need("command", Kind::Text, "The command, from list_app_commands, with what follows it: /name what follows."),
+        ],
     },
 ];
 
@@ -796,6 +962,18 @@ impl Call {
             "list_members" => self.list_members().await,
             "list_files" => self.list_files().await,
             "list_custom_emoji" => self.list_custom_emoji().await,
+            "list_pins" => self.list_pins().await,
+            "list_bookmarks" => self.list_bookmarks().await,
+            "list_sections" => self.list_sections().await,
+            "list_app_commands" => self.list_app_commands().await,
+            "move_to_section" => self.move_to_section().await,
+            "schedule_message" => self.schedule_message().await,
+            "reschedule_message" => self.reschedule_message().await,
+            "run_app_command" => self.run_app_command().await,
+            "mark_all_read" => {
+                self.act(|ws, ctx| ws.mark_everything_read(ctx)).await?;
+                Ok(json!({"done": true}))
+            }
             "save_draft" => self.save_draft().await,
             "delete_draft" => self.delete_draft(false).await,
             "cancel_scheduled_message" => self.delete_draft(true).await,
@@ -1174,7 +1352,106 @@ impl Call {
         .await
     }
 
+    async fn list_pins(&self) -> Result<Value> {
+        let channel = self.conversation("channel").await?;
+        let events = self.ask(Command::LoadPins(channel)).await?;
+        let pins = pick(events, |event| match event {
+            Event::Pins { pins, .. } => Some(pins),
+            _ => None,
+        })?;
+        let (by, messages): (Vec<_>, Vec<_>) = pins.into_iter().map(|pin| (pin.by, pin.message)).unzip();
+        self.meet(by.clone()).await?;
+        let shown = self.show(messages).await?;
+        self.ws(move |ws, _| {
+            let pins: Vec<Value> = shown
+                .into_iter()
+                .zip(by)
+                .map(|(message, by)| json!({"message": message, "pinned_by": ws.user_label(&by)}))
+                .collect();
+            json!({"pins": pins})
+        })
+        .await
+    }
+
+    async fn list_bookmarks(&self) -> Result<Value> {
+        let channel = self.conversation("channel").await?;
+        let events = self.ask(Command::LoadBookmarks(channel)).await?;
+        let bookmarks = pick(events, |event| match event {
+            Event::Bookmarks { bookmarks, .. } => Some(bookmarks),
+            _ => None,
+        })?;
+        let bookmarks: Vec<Value> = bookmarks
+            .iter()
+            .map(|bookmark| {
+                json!({
+                    "id": bookmark.id,
+                    "title": bookmark.title,
+                    "link": bookmark.link,
+                    "emoji": bookmark.emoji,
+                    "is_folder": bookmark.folder,
+                    "in_folder": bookmark.parent,
+                })
+            })
+            .collect();
+        Ok(json!({"bookmarks": bookmarks}))
+    }
+
+    async fn list_sections(&self) -> Result<Value> {
+        self.ws(|ws, _| {
+            let sections: Vec<Value> = ws
+                .sections
+                .iter()
+                .filter(|section| section.is_own())
+                .map(|section| {
+                    let holds = section.channel_ids.iter().filter_map(|id| ws.conversation(id));
+                    let holds: Vec<Value> = holds.map(|c| json!({"id": c.id, "name": ws.title(c)})).collect();
+                    json!({"id": section.id, "name": section.name, "emoji": section.emoji, "conversations": holds})
+                })
+                .collect();
+            json!({"sections": sections})
+        })
+        .await
+    }
+
+    async fn list_app_commands(&self) -> Result<Value> {
+        self.ws(|ws, _| {
+            let commands: Vec<Value> = ws
+                .commands
+                .iter()
+                .filter_map(|command| {
+                    let app = command.app.as_ref()?;
+                    Some(json!({"command": command.name, "app": app.name, "does": command.about, "takes": command.usage}))
+                })
+                .collect();
+            json!({"commands": commands})
+        })
+        .await
+    }
+
+    /// The time an argument gives, in Unix seconds.
+    fn when(&self, argument: &str) -> Result<i64> {
+        let at = self.text(argument);
+        let time = chrono::DateTime::parse_from_rfc3339(at)
+            .with_context(|| format!("\"{at}\" isn't a time like 2026-12-22T15:00:00+01:00"))?;
+        Ok(time.timestamp())
+    }
+
     // --- Private and undoable
+
+    async fn move_to_section(&self) -> Result<Value> {
+        let channel = self.conversation("channel").await?;
+        let to = self.optional("section");
+        let (moved, wanted) = (channel.clone(), to.clone());
+        let was = self
+            .ws(move |ws, _| {
+                let known = |id: &String| ws.sections.iter().any(|section| section.is_own() && section.id == *id);
+                ensure!(wanted.as_ref().is_none_or(known), "no such section; see list_sections");
+                Ok((ws.own_section(&moved).map(str::to_owned), ws.starred.contains(&moved)))
+            })
+            .await??;
+        self.act(move |ws, _| ws.move_to_section(&channel, to)).await?;
+        Ok(json!({"done": true, "was_in": was.0, "was_starred": was.1}))
+    }
 
     async fn save_draft(&self) -> Result<Value> {
         /// How long to wait for the message box's last draft to be saved.
@@ -1331,6 +1608,75 @@ impl Call {
         Ok(json!({"sent": true, "channel": channel, "files": ids}))
     }
 
+    /// When to send, if Slack would take it.
+    fn sending_time(&self) -> Result<i64> {
+        let at = self.when("at")?;
+        if let Some(why) = crate::workspace::schedule::refusal(at) {
+            bail!("Not scheduled. {why}");
+        }
+        Ok(at)
+    }
+
+    async fn schedule_message(&self) -> Result<Value> {
+        let at = self.sending_time()?;
+        let channel = self.conversation("channel").await?;
+        let thread_ts = self.optional("thread_ts");
+        let broadcast = self.flag("also_to_channel");
+        ensure!(!broadcast || thread_ts.is_some(), "Not scheduled. also_to_channel is for replies: it needs thread_ts.");
+        let (text, mentions) = markup::composed(self.text("text").trim(), &str::to_owned);
+        let target = channel.clone();
+        let draft = self
+            .act(move |ws, _| {
+                let blocks = crate::richtext::to_blocks(&text, &mentions, &|name: &str| ws.emoji.contains_key(name));
+                ws.backend.send(Command::Schedule(Box::new(Schedule {
+                    id: None,
+                    channel: target,
+                    thread_ts,
+                    broadcast,
+                    blocks,
+                    file_ids: Vec::new(),
+                    files: Vec::new(),
+                    at,
+                    typed: None,
+                })));
+            })
+            .await?;
+        Ok(json!({"scheduled": true, "channel": channel, "draft": draft, "for": markup::time(at as f64)}))
+    }
+
+    async fn reschedule_message(&self) -> Result<Value> {
+        let at = self.sending_time()?;
+        let id = self.text("draft").to_owned();
+        let drafts = self.drafts().await?;
+        ensure!(
+            drafts.iter().any(|draft| draft.id == id && draft.scheduled.is_some()),
+            "no scheduled message {id}; see list_drafts"
+        );
+        self.learn(vec![Event::Drafts(drafts)]).await?;
+        let draft = self.act(move |ws, _| ws.reschedule(&id, at)).await?;
+        Ok(json!({"scheduled": true, "draft": draft, "for": markup::time(at as f64)}))
+    }
+
+    async fn run_app_command(&self) -> Result<Value> {
+        let channel = self.conversation("channel").await?;
+        let (text, mentions) = markup::composed(self.text("command").trim(), &str::to_owned);
+        let command = self
+            .ws(move |ws, _| {
+                let name = crate::workspace::commands::split(&text).map(|(name, _)| name);
+                let of_app = ws.commands.iter().any(|c| c.app.is_some() && Some(c.name.as_str()) == name);
+                ensure!(of_app, "Not done. \"{text}\" isn't a command of an app; see list_app_commands");
+                Ok(ws.slash(&channel, None, &text, &mentions))
+            })
+            .await??;
+        let events = self.ask(command).await?;
+        let reply = pick(events, |event| match event {
+            Event::CommandRan { reply, .. } => Some(reply),
+            _ => None,
+        })?;
+        let reply = reply.map_err(anyhow::Error::msg)?;
+        Ok(json!({"done": true, "answer": reply.text}))
+    }
+
     async fn forward_message(&self) -> Result<Value> {
         let channel = self.conversation("channel").await?;
         let to = self.conversation("to").await?;
@@ -1389,9 +1735,7 @@ impl Call {
             }
             "save_message" => match self.optional("remind_at") {
                 Some(at) => {
-                    let due = chrono::DateTime::parse_from_rfc3339(&at)
-                        .with_context(|| format!("\"{at}\" isn't a time like 2026-12-22T15:00:00+01:00"))?
-                        .timestamp();
+                    let due = self.when("remind_at")?;
                     ensure!(due > chrono::Utc::now().timestamp(), "{at} is past");
                     self.act(move |ws, _| ws.remind(&channel, &ts, due)).await?;
                 }
@@ -1426,9 +1770,49 @@ impl Call {
                 let join = tool == "join_channel";
                 self.act(move |ws, _| ws.set_membership(&channel, join)).await?;
             }
-            _ => bail!("{tool} can't be used"),
+            "pin_message" | "unpin_message" => {
+                let on = tool == "pin_message";
+                self.act(move |ws, _| ws.pin(&channel, &ts, on)).await?;
+            }
+            _ => {
+                let command = self.change_command(tool, channel)?;
+                self.act(move |ws, _| ws.backend.send(command)).await?;
+            }
         }
         Ok(json!({"done": true}))
+    }
+
+    /// The changes that are one command to Slack, and nothing in the window
+    /// until it answers.
+    fn change_command(&self, tool: &str, channel: String) -> Result<Command> {
+        Ok(match tool {
+            "close_dm" => {
+                ensure!(!channel.starts_with('C'), "{channel} is a channel: leave_channel, if the user asked to");
+                Command::Close(channel)
+            }
+            "save_bookmark" => Command::SaveBookmark {
+                channel,
+                id: self.optional("bookmark"),
+                title: self.text("title").trim().to_owned(),
+                link: self.text("link").trim().to_owned(),
+                emoji: self.optional("emoji").map(|name| format!(":{}:", name.trim().trim_matches(':'))),
+            },
+            "remove_bookmark" => Command::RemoveBookmark { channel, id: self.text("bookmark").to_owned() },
+            "add_people" => Command::Invite { channel, users: self.texts("people") },
+            "remove_person" => Command::Kick { channel, user: self.text("person").to_owned() },
+            "archive_channel" | "unarchive_channel" => Command::Archive { channel, on: tool == "archive_channel" },
+            "set_channel_info" => {
+                let value = self.text("text").trim().to_owned();
+                let field = match self.text("field") {
+                    "name" => ChannelField::Name,
+                    "topic" => ChannelField::Topic,
+                    _ => ChannelField::Purpose,
+                };
+                ensure!(!(value.is_empty() && self.text("field") == "name"), "a channel needs a name");
+                Command::SetChannelInfo { channel, field, value }
+            }
+            _ => bail!("{tool} can't be used"),
+        })
     }
 }
 

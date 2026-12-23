@@ -81,9 +81,9 @@ While rlack runs, an AI agent on the same computer can use your open workspaces 
 
 Its tools come in three kinds, which each one states:
 
-- **Read**: conversations, threads, reactions, files, people, search. Nothing is marked read.
-- **Reversible**: only you see it and it can be undone. Drafts, read and unread, Saved, stars, following a thread.
-- **Lasting**: others see it, or it can't be undone. Sending, editing, deleting, forwarding, reacting, joining, leaving or creating a channel, cancelling a scheduled message.
+- **Read**: conversations, threads, reactions, pins, bookmarks, files, people, search. Nothing is marked read.
+- **Reversible**: only you see it and it can be undone. Drafts, read and unread, Saved, stars, sidebar sections, closing a DM, following a thread.
+- **Lasting**: others see it, or it can't be undone. Sending, editing, deleting, forwarding, reacting, scheduling, pinning, bookmarks, managing a channel and who is in it, running an app's command, marking everything read.
 
 Agents are told to leave what they write as a draft for you to send, and to use a lasting tool only when you explicitly ask for it, quoting your words; without them the tool refuses. rlack can't check that the quote is true, so an agent that ignores its instructions can still send. Settings, your status and notifications are not exposed.
 
