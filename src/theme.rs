@@ -172,7 +172,7 @@ const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const LATO_BLACK: &[u8] = include_bytes!("../assets/fonts/Lato-Black.ttf");
 const LATO_ITALIC: &[u8] = include_bytes!("../assets/fonts/Lato-Italic.ttf");
 const LATO_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/Lato-BoldItalic.ttf");
-const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/Noto-COLRv1.ttf");
 
 fn family(name: &'static str) -> FontFamily {
     FontFamily::Name(name.into())

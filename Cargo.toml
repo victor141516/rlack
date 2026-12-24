@@ -49,7 +49,8 @@ bytes = "1"
 rfd = "0.18"
 uuid = { version = "1", features = ["v4"] }
 # The shared foundation of ZapFast and Spotifast (github.com/crmne/fastframe).
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+# Without its bundled Inter: Lato leads and the system's fonts follow.
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", default-features = false }
 fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 fastframe-emoji = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
