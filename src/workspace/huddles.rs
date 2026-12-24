@@ -8,6 +8,7 @@ use crate::backend::Command;
 use crate::call::ink::Stroke;
 use crate::call::video::Video;
 use crate::call::{Call, Phase, Room, State, sound};
+use crate::capture::screen::Source;
 use crate::model::{Conversation, Huddle, Message};
 use crate::notifications::{Notice, Target};
 
@@ -36,6 +37,10 @@ pub struct Calls {
     muted: bool,
     /// Its window is open, with the cameras and the shared screens.
     window: bool,
+    /// Our camera is on.
+    camera: bool,
+    /// What we share.
+    sharing: Option<Source>,
     lost: u8,
     pub invite: Option<Invite>,
 }
@@ -122,6 +127,12 @@ impl Workspace {
         match call {
             Ok(call) => {
                 call.watch(self.calls.window);
+                if self.calls.camera {
+                    call.camera(true);
+                }
+                if self.calls.sharing.is_some() {
+                    call.share(self.calls.sharing.clone());
+                }
                 self.calls.call = Some(call);
             }
             Err(error) => {
@@ -136,6 +147,8 @@ impl Workspace {
         self.calls.call = None;
         self.calls.since = None;
         self.calls.window = false;
+        self.calls.camera = false;
+        self.calls.sharing = None;
         self.calls.lost = 0;
     }
 
@@ -173,6 +186,22 @@ impl Workspace {
         if let Some(call) = &self.calls.call {
             call.mute(on);
         }
+    }
+
+    /// Turns our camera on or off in the huddle we are in.
+    pub fn film_huddle(&mut self, on: bool) {
+        self.calls.camera = on;
+        if let Some(call) = &self.calls.call {
+            call.camera(on);
+        }
+    }
+
+    /// Shares a screen or a window in the huddle we are in, or stops.
+    pub fn share_in_huddle(&mut self, source: Option<Source>) {
+        if let Some(call) = &self.calls.call {
+            call.share(source.clone());
+        }
+        self.calls.sharing = source;
     }
 
     /// Changes the devices of the huddle we are in.

@@ -65,6 +65,9 @@
 //! - `RLACK_HUDDLE_SOUND=file` keeps what a huddle would play, as 32-bit
 //!   floats at 48 kHz. Snapshots talk in huddles with a beep, and leave the
 //!   microphone and the speakers alone.
+//! - `RLACK_CAMERA=name` is the only camera a snapshot may turn on.
+//! - `RLACK_SHARE=name` lets a snapshot see only the screens and windows with
+//!   that in their name, to share them.
 //! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
 //!   running (snapshots don't check otherwise).
 //!

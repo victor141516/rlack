@@ -305,6 +305,8 @@ fastframe_icons::icons! {
         Mic => "mic",
         MicOff => "mic-off",
         Enlarge => "maximize-2",
+        VideoOff => "video-off",
+        ShareScreen => "monitor-up",
         Video => "video",
         ArrowUp => "arrow-up",
         Bold => "bold",

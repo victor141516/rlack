@@ -5,8 +5,10 @@ use egui::{Align, CornerRadius, CursorIcon, Frame, Id, Layout, Popup, Rect, Sens
 
 use super::widgets;
 use crate::app::{App, AppAction};
+use crate::call::Sharing;
 use crate::call::sound::Devices;
-use crate::call::video::Video;
+use crate::call::video::{Feed, Video};
+use crate::capture::screen::{self, Source};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -15,6 +17,9 @@ pub enum HuddleAction {
     Show,
     Join,
     Mute(bool),
+    Camera(bool),
+    /// Shares it, or stops sharing.
+    Share(Option<Source>),
     /// Opens its window, or closes it.
     Window(bool),
     Leave,
@@ -42,6 +47,9 @@ pub struct Going {
     pub people: Vec<Person>,
     /// Cameras and shared screens.
     pub videos: Vec<Video>,
+    /// Your own camera, while it is on.
+    pub camera: Option<Feed>,
+    pub sharing: Option<Sharing>,
     /// Whether it has its window open.
     window: bool,
     muted: bool,
@@ -106,6 +114,8 @@ impl Going {
             own: ws.self_id.clone(),
             people: people.collect(),
             videos: state.map(|state| state.videos.clone()).unwrap_or_default(),
+            camera: state.and_then(|state| state.camera.clone()),
+            sharing: state.and_then(|state| state.sharing.clone()),
             window: ws.huddle_window(),
             muted: going.muted,
             trouble: state.and_then(|state| state.trouble.clone()),
@@ -202,6 +212,10 @@ fn going(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>) {
             });
         }
     }
+    if let Some(sharing) = &card.sharing {
+        let text = egui::RichText::new(sharing.label()).font(theme::regular(13.0)).color(theme::TEXT);
+        ui.add(egui::Label::new(text).truncate().selectable(false));
+    }
     if let Some(trouble) = &card.trouble {
         ui.add(egui::Label::new(egui::RichText::new(trouble).font(theme::regular(13.0)).color(theme::DANGER)).wrap());
     }
@@ -218,14 +232,28 @@ pub fn controls(ui: &mut Ui, card: &Going, own: bool, actions: &mut Vec<AppActio
         first(ui);
         let (icon, label) =
             if card.muted { (Icon::MicOff, "Unmute your microphone") } else { (Icon::Mic, "Mute your microphone") };
-        let (rect, response) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
         let fill = if card.muted { theme::DANGER } else { theme::REACTION_BG };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-        widgets::paint_icon(ui, icon, rect.center(), 17.0, theme::TEXT_STRONG);
-        if widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
+        if switch(ui, icon, label, fill) {
             chosen = Some(HuddleAction::Mute(!card.muted));
         }
-        let more = widgets::icon_button(ui, Icon::Settings, 17.0, 30.0, theme::MUTED, "Microphone and speaker");
+        let filming = card.camera.is_some();
+        let (icon, label, fill) = if filming {
+            (Icon::Video, "Turn off your camera", theme::SEND)
+        } else {
+            (Icon::VideoOff, "Turn on your camera", theme::REACTION_BG)
+        };
+        if switch(ui, icon, label, fill) {
+            chosen = Some(HuddleAction::Camera(!filming));
+        }
+        if card.sharing.is_some() {
+            if switch(ui, Icon::ShareScreen, "Stop sharing your screen", theme::SEND) {
+                chosen = Some(HuddleAction::Share(None));
+            }
+        } else if screen::POSSIBLE && switch(ui, Icon::ShareScreen, "Share your screen", theme::REACTION_BG) {
+            super::share::open(ui.ctx(), own);
+        }
+        let label = "Microphone, speaker and camera";
+        let more = widgets::icon_button(ui, Icon::Settings, 17.0, 30.0, theme::MUTED, label);
         let menu = Popup::menu(&more).width(380.0).show(|ui| devices_menu(ui, more.id, &card.link));
         actions.extend(menu.and_then(|menu| menu.inner));
         if !own {
@@ -244,7 +272,16 @@ pub fn controls(ui: &mut Ui, card: &Going, own: bool, actions: &mut Vec<AppActio
             }
         });
     });
-    actions.extend(chosen.map(|action| AppAction::Huddle(card.at, String::new(), action)));
+    let shared = super::share::show(ui.ctx(), own).map(|source| HuddleAction::Share(Some(source)));
+    actions.extend(chosen.or(shared).map(|action| AppAction::Huddle(card.at, String::new(), action)));
+}
+
+/// A button that shows how things are on `fill`. Whether it was clicked.
+fn switch(ui: &mut Ui, icon: Icon, label: &str, fill: egui::Color32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    widgets::paint_icon(ui, icon, rect.center(), 17.0, theme::TEXT_STRONG);
+    widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked()
 }
 
 /// Someone there: ringed while they talk, marked while muted.
@@ -268,10 +305,10 @@ fn tile(ui: &mut Ui, person: &Person) {
     response.on_hover_text(label);
 }
 
-/// The devices to talk and to listen with. Looking for them takes a moment,
-/// so it is done once each time the menu opens.
+/// The devices to talk, to listen and to be seen with. Looking for them takes
+/// a moment, so it is done once each time the menu opens.
 fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
-    type Found = (Vec<String>, Vec<String>, Devices);
+    type Found = (Vec<String>, Vec<String>, Vec<String>, Devices);
     let key = id.with("devices");
     let frame = ui.ctx().cumulative_pass_nr();
     let known: Option<(u64, Found)> = ui.data(|data| data.get_temp(key));
@@ -279,10 +316,11 @@ fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
         Some((last, found)) if last + 2 >= frame => found,
         _ => {
             let (microphones, speakers) = crate::call::sound::devices();
-            (microphones, speakers, crate::settings::load().huddles)
+            let cameras = crate::capture::camera::cameras();
+            (microphones, speakers, cameras, crate::settings::load().huddles)
         }
     };
-    let (microphones, speakers, mut chosen) = found.clone();
+    let (microphones, speakers, cameras, mut chosen) = found.clone();
     ui.data_mut(|data| data.insert_temp(key, (frame, found)));
 
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -313,6 +351,12 @@ fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
     }
     if let Some(name) = list(ui, "Speaker", &speakers, &chosen.speaker) {
         chosen.speaker = name;
+        picked = Some(AppAction::HuddleDevices(chosen.clone()));
+    }
+    if !cameras.is_empty()
+        && let Some(name) = list(ui, "Camera", &cameras, &chosen.camera)
+    {
+        chosen.camera = name;
         picked = Some(AppAction::HuddleDevices(chosen));
     }
     ui.add_space(6.0);

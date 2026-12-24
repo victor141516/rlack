@@ -41,7 +41,7 @@ fn sharer(attendee: &str) -> &str {
 }
 
 /// What an attendee sharing a screen has after their own id.
-const CONTENT: &str = "#content";
+pub const CONTENT: &str = "#content";
 /// With more cameras than this, each is small.
 const LARGE: usize = 4;
 
@@ -111,7 +111,7 @@ impl std::fmt::Debug for Feed {
 }
 
 impl Feed {
-    fn put(&self, picture: ColorImage) {
+    pub fn put(&self, picture: ColorImage) {
         self.0.lock().expect("feed").fresh = Some(picture);
     }
 

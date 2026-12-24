@@ -35,6 +35,7 @@ const FULL: usize = 25 * BLOCK;
 pub struct Devices {
     pub microphone: Option<String>,
     pub speaker: Option<String>,
+    pub camera: Option<String>,
 }
 
 fn name(device: &cpal::Device) -> Option<String> {

@@ -35,7 +35,7 @@ blink.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - ▶️ Sound and video. Audio files and clips play in the conversation, videos in the viewer, in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
-- 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone and speaker. Its window shows people's cameras and the screens they share, which you can draw on when they are shared from Slack's desktop app. Showing your own camera or screen needs Slack's page: "Huddle in the browser", on a right-click on the headphones.
+- 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone, speaker and camera. Its window shows people's cameras and the screens they share, which you can draw on when whoever shares allows it. Turn on your own camera, or share a whole screen or a single window (on Windows and macOS), where the others can draw too.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, where people are added or removed and it can be archived, or a DM's person (local time, email, full profile) with muting.
@@ -55,7 +55,7 @@ from [GitHub Releases](https://github.com/victor141516/rlack/releases).
 
 - **Windows**: unzip and run `rlack.exe`.
 - **Linux**: untar and run `rlack`; `rlack.desktop` and `rlack.png` are included for your launcher.
-- **macOS**: unzip and move `Rlack.app` to Applications. The app is ad-hoc signed, so the first time right-click it and choose **Open**.
+- **macOS**: unzip and move `Rlack.app` to Applications. It needs macOS 12.3 or newer. The app is ad-hoc signed, so the first time right-click it and choose **Open**. To share your screen, allow it in System Settings › Privacy & Security › Screen Recording and open it again.
 
 ## Signing In
 
@@ -99,9 +99,11 @@ cargo run --release
 Rust 1.98 is pinned in `rust-toolchain.toml` (fastframe needs it). On Linux
 install the usual windowing and TLS headers first (`libssl-dev`,
 `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libgl1-mesa-dev`,
-`libfontconfig1-dev`, `libasound2-dev`). Huddles' sound needs CMake to build.
-With [NASM](https://nasm.us) installed, videos decode faster. Pushing a `v*` tag
-builds and publishes a release for every platform.
+`libfontconfig1-dev`, `libasound2-dev`). Huddles need CMake and
+[LLVM](https://llvm.org)'s libclang to build, and Xcode on macOS. With
+[NASM](https://nasm.us) installed, videos take several times less work to play
+and to send. Pushing a `v*` tag builds and publishes a release for every
+platform.
 
 For development, `RLACK_SNAPSHOT=out.png` saves a picture of the window once
 the conversation has loaded and exits, without taking the keyboard focus:

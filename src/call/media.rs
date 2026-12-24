@@ -1,5 +1,5 @@
-//! The media connection of a huddle: one WebRTC audio track each way and
-//! the videos asked for, through Chime's relay.
+//! The media connection of a huddle: one WebRTC audio track each way, the
+//! videos asked for and the one shown, through Chime's relay.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_remote::TrackRemote;
 
 use super::Room;
+use super::show::{Kind, Way};
 use super::signal::{Relay, Signal, SubscribeAck};
 use super::sound::{FRAME_TIME, Listener, Speaker};
 use super::video::{Feed, Video, Watcher};
@@ -41,10 +42,13 @@ pub struct Media {
     connection: Arc<RTCPeerConnection>,
     voice: Arc<TrackLocalStaticSample>,
     state: watch::Receiver<State>,
-    /// The videos' sections, in the offer's order; those over carry the
-    /// stream 0.
+    /// The videos' sections, in the offer's order; those over and those of
+    /// what we show carry the stream 0.
     sections: Vec<(Arc<RTCRtpTransceiver>, u32)>,
     feeds: Feeds,
+    /// For what we show, its section once it has one, and whether it is on.
+    pub way: Arc<Way>,
+    shown: (Option<Arc<RTCRtpTransceiver>>, bool),
 }
 
 fn opus() -> RTCRtpCodecCapability {
@@ -57,9 +61,13 @@ fn opus() -> RTCRtpCodecCapability {
     }
 }
 
+/// Constrained baseline, which is what our encoder makes; baseline, main and
+/// high.
+const PROFILES: [&str; 4] = ["42e01f", "42001f", "4d001f", "64001f"];
+
 /// The only video Chime is told we take: all of Slack's apps can send it, and
 /// do when someone needs it.
-fn h264(profile: &str) -> RTCRtpCodecCapability {
+fn h264_of(profile: &str) -> RTCRtpCodecCapability {
     let feedback = |typ: &str, parameter: &str| RTCPFeedback { typ: typ.to_owned(), parameter: parameter.to_owned() };
     RTCRtpCodecCapability {
         mime_type: MIME_TYPE_H264.to_owned(),
@@ -70,13 +78,17 @@ fn h264(profile: &str) -> RTCRtpCodecCapability {
     }
 }
 
+/// The video we send.
+pub fn h264() -> RTCRtpCodecCapability {
+    h264_of(PROFILES[0])
+}
+
 async fn connection(relay: Relay) -> Result<RTCPeerConnection> {
     let mut engine = MediaEngine::default();
     let codec = RTCRtpCodecParameters { capability: opus(), payload_type: 111, ..Default::default() };
     engine.register_codec(codec, RTPCodecType::Audio)?;
-    // Constrained baseline, baseline, main and high.
-    for (profile, payload_type) in [("42e01f", 102), ("42001f", 104), ("4d001f", 106), ("64001f", 108)] {
-        let codec = RTCRtpCodecParameters { capability: h264(profile), payload_type, ..Default::default() };
+    for (profile, payload_type) in PROFILES.into_iter().zip(102..) {
+        let codec = RTCRtpCodecParameters { capability: h264_of(profile), payload_type, ..Default::default() };
         engine.register_codec(codec, RTPCodecType::Video)?;
     }
     for uri in [
@@ -149,13 +161,14 @@ async fn look(track: Arc<TrackRemote>, connection: std::sync::Weak<RTCPeerConnec
 
 impl Media {
     /// Connects to the meeting `signal` has joined; what the others say goes
-    /// to `speaker`.
+    /// to `speaker`, if there is one.
     pub async fn connect(
         room: &Room,
         signal: &mut Signal,
         relay: Relay,
         muted: bool,
-        speaker: Arc<Speaker>,
+        speaker: Option<Arc<Speaker>>,
+        shows: Kind,
         ctx: egui::Context,
     ) -> Result<Self> {
         let connection = Arc::new(connection(relay).await?);
@@ -168,7 +181,9 @@ impl Media {
         let (here, places) = (Arc::downgrade(&connection), feeds.clone());
         connection.on_track(Box::new(move |track, _, transceiver| {
             if track.kind() == RTPCodecType::Audio {
-                tokio::spawn(listen(track, speaker.clone()));
+                if let Some(speaker) = &speaker {
+                    tokio::spawn(listen(track, speaker.clone()));
+                }
             } else {
                 let section = transceiver.mid().unwrap_or_default();
                 if let Some(feed) = places.lock().expect("feeds").get(section.as_str()) {
@@ -183,6 +198,8 @@ impl Media {
             state,
             sections: Vec::new(),
             feeds,
+            way: Way::new(shows),
+            shown: (None, false),
         };
         if let Err(error) = media.negotiate(room, signal, muted).await {
             media.close().await;
@@ -204,7 +221,7 @@ impl Media {
         if !offer.sdp.contains("a=candidate") {
             bail!("the huddle's media servers can't be reached (UDP port 3478 may be blocked)");
         }
-        signal.subscribe(room, offer.sdp, vec![0], muted).await?;
+        signal.subscribe(room, offer.sdp, vec![0], None, muted).await?;
         let answer = loop {
             if let Some(answer) = signal.next().await?.subscribe_ack {
                 break answer;
@@ -219,14 +236,39 @@ impl Media {
         }
     }
 
-    /// Whether these videos aren't the ones asked for.
-    pub fn differ(&self, videos: &[Video]) -> bool {
+    /// Whether these videos aren't the ones asked for, or what we show is to
+    /// be turned on or off.
+    pub fn differ(&self, videos: &[Video], show: bool) -> bool {
         let asked = || self.sections.iter().map(|(_, stream)| *stream).filter(|stream| *stream != 0);
-        asked().count() != videos.len() || !videos.iter().all(|video| asked().any(|stream| stream == video.stream))
+        asked().count() != videos.len()
+            || !videos.iter().all(|video| asked().any(|stream| stream == video.stream))
+            || self.shown.1 != show
     }
 
-    /// Asks for these videos and no others. The answer is still to come.
-    pub async fn watch(&mut self, room: &Room, signal: &mut Signal, videos: &[Video], muted: bool) -> Result<()> {
+    /// Asks for these videos and no others, and to `show` ours or not. The
+    /// answer is still to come.
+    pub async fn ask(
+        &mut self,
+        room: &Room,
+        signal: &mut Signal,
+        videos: &[Video],
+        show: bool,
+        muted: bool,
+    ) -> Result<()> {
+        if self.shown.1 != show {
+            let direction = if show { Direction::Sendonly } else { Direction::Inactive };
+            // Always the same section: the server takes no other.
+            if let Some(section) = &self.shown.0 {
+                section.set_direction(direction).await;
+            } else {
+                let init = RTCRtpTransceiverInit { direction, send_encodings: Vec::new() };
+                let section = self.connection.add_transceiver_from_track(self.way.track.clone(), Some(init)).await?;
+                self.way.follow(section.sender().await);
+                self.sections.push((section.clone(), 0));
+                self.shown.0 = Some(section);
+            }
+            self.shown.1 = show;
+        }
         for (section, stream) in &mut self.sections {
             if *stream != 0 && !videos.iter().any(|video| video.stream == *stream) {
                 section.stop().await?;
@@ -251,7 +293,7 @@ impl Media {
         }
         let offer = self.connection.local_description().await.context("no offer")?;
         let streams = self.sections.iter().map(|(_, stream)| *stream).collect();
-        signal.subscribe(room, offer.sdp, streams, muted).await
+        signal.subscribe(room, offer.sdp, streams, show.then_some(self.way.kind), muted).await
     }
 
     /// Takes the answer to what was last asked for.

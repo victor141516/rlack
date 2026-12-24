@@ -19,7 +19,7 @@ use super::huddle::{Going, HuddleAction, Person};
 use super::widgets;
 use crate::app::{App, AppAction};
 use crate::call::ink::{self, Ink, Pencil};
-use crate::call::video::Video;
+use crate::call::video::{Feed, Video};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -35,6 +35,9 @@ const WIDE: f32 = 16.0 / 9.0;
 struct Tile<'a> {
     person: &'a Person,
     video: Option<&'a Video>,
+    feed: Option<&'a Feed>,
+    /// As in a mirror, which is how people know themselves.
+    mirrored: bool,
 }
 
 impl Tile<'_> {
@@ -156,11 +159,14 @@ fn bar(ui: &mut Ui, going: &Going, screen: Option<&Video>, rect: Rect, actions: 
         let place = egui::RichText::new(&going.place).font(theme::bold(15.0)).color(theme::TEXT_STRONG);
         ui.add(egui::Label::new(place).truncate().selectable(false));
         ui.label(egui::RichText::new(going.clock()).font(theme::regular(13.0)).color(theme::MUTED));
-        if let Some(trouble) = &going.trouble {
-            let trouble = egui::RichText::new(trouble).font(theme::regular(13.0)).color(theme::DANGER);
-            ui.add(egui::Label::new(trouble).truncate());
+        let width = if screen.is_some() { 304.0 } else { 264.0 };
+        let sharing = going.sharing.as_ref().map(|sharing| (sharing.label(), theme::TEXT));
+        if let Some((text, colour)) = going.trouble.clone().map(|trouble| (trouble, theme::DANGER)).or(sharing) {
+            let room = vec2((ui.available_width() - width - 10.0).max(0.0), 20.0);
+            let text = egui::RichText::new(text).font(theme::regular(13.0)).color(colour);
+            let builder = Layout::left_to_right(Align::Center);
+            ui.allocate_ui_with_layout(room, builder, |ui| ui.add(egui::Label::new(text).truncate()));
         }
-        let width = if screen.is_some() { 224.0 } else { 184.0 };
         ui.add_space((ui.available_width() - width).max(0.0));
         super::huddle::controls(ui, going, true, actions, |ui| {
             if let Some(screen) = screen {
@@ -201,11 +207,17 @@ fn pencil(ui: &mut Ui, screen: &Video) {
 fn stage<'a>(ui: &mut Ui, going: &'a Going, rect: Rect, strokes: &mut Vec<(&'a Video, ink::Stroke)>) -> Option<&'a Video> {
     let person = |id: &str| going.people.iter().find(|person| person.id == id);
     let screens = going.videos.iter().filter(|video| video.screen);
-    let mut tiles: Vec<Tile> =
-        screens.filter_map(|video| Some(Tile { person: person(&video.user)?, video: Some(video) })).collect();
+    let shared = |video: &'a Video| {
+        let person = person(&video.user)?;
+        Some(Tile { person, video: Some(video), feed: Some(&video.feed), mirrored: false })
+    };
+    let mut tiles: Vec<Tile> = screens.filter_map(shared).collect();
     tiles.extend(going.people.iter().map(|person| {
+        if person.id == going.own {
+            return Tile { person, video: None, feed: going.camera.as_ref(), mirrored: true };
+        }
         let camera = going.videos.iter().find(|video| !video.screen && video.user == person.id);
-        Tile { person, video: camera }
+        Tile { person, video: camera, feed: camera.map(|video| &video.feed), mirrored: false }
     }));
 
     let focus: Focus = ui.data(|data| data.get_temp(focus_id())).unwrap_or_default();
@@ -321,8 +333,8 @@ fn hsl(hue: i32, saturation: f32, lightness: f32, alpha: f32) -> Color32 {
 }
 
 /// Shows what is drawn over the `picture` of a screen, and whose pencil is
-/// where.
-fn lines(ui: &Ui, going: &Going, ink: &Ink, picture: Rect, enlarged: bool) {
+/// where. Whether there is anything.
+pub fn lines(ui: &Ui, going: &Going, ink: &Ink, picture: Rect, enlarged: bool) -> bool {
     let (lines, next) = ink.lines(Instant::now());
     let painter = ui.painter().with_clip_rect(picture.intersect(ui.clip_rect()));
     let place = |at: egui::Pos2| picture.min + at.to_vec2() * picture.size();
@@ -358,6 +370,7 @@ fn lines(ui: &Ui, going: &Going, ink: &Ink, picture: Rect, enlarged: bool) {
     if let Some(next) = next {
         ui.ctx().request_repaint_after(next.max(std::time::Duration::from_millis(16)));
     }
+    !lines.is_empty()
 }
 
 /// How many columns show `count` tiles the largest, and how large.
@@ -377,7 +390,7 @@ fn grid(count: usize, room: Vec2) -> (usize, Vec2) {
 fn tile(ui: &mut Ui, going: &Going, tile: &Tile, rect: Rect, enlarged: bool) -> (Response, Rect) {
     let person = tile.person;
     let round = CornerRadius::same(10);
-    let picture = tile.video.and_then(|video| video.feed.picture(ui.ctx()));
+    let picture = tile.feed.and_then(|feed| feed.picture(ui.ctx()));
     ui.painter().rect_filled(rect, round, theme::POPUP_BG);
     let label = if tile.screen() { format!("{}'s screen", person.label) } else { person.label.clone() };
     let mut shown = rect;
@@ -393,6 +406,7 @@ fn tile(ui: &mut Ui, going: &Going, tile: &Tile, rect: Rect, enlarged: bool) -> 
                 let scale = (rect.size() / size).max_elem();
                 (rect, rect.size() / (size * scale))
             };
+            let part = if tile.mirrored { vec2(-part.x, part.y) } else { part };
             let uv = Rect::from_center_size(pos2(0.5, 0.5), part);
             egui::Image::new((picture.id(), size)).uv(uv).corner_radius(round).paint_at(ui, place);
             shown = place;

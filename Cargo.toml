@@ -63,6 +63,9 @@ webrtc = "0.17.4"
 opus = "0.4"
 sonora = "0.3"
 prost = "0.14"
+# The cameras, and making what is shown as small as it is sent.
+ccap-rs = "1.6"
+fast_image_resize = "6.2"
 
 [profile.release]
 opt-level = 3
@@ -83,10 +86,15 @@ winresource = "0.1"
 winreg = "0.56"
 # Desktop notifications (Windows' toasts) that open their conversation.
 tauri-winrt-notification = "0.8"
+# Screens and windows, to share them in huddles.
+windows-capture = "2.0"
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Desktop notifications (Notification Center) that open their conversation.
 mac-notification-sys = "0.6"
+# Screens and windows, to share them in huddles.
+screencapturekit = { version = "12.0", features = ["macos_14_0"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Desktop notifications over D-Bus that open their conversation.

@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::H
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::Room;
+use super::show::Kind;
 
 /// `FRAME_TYPE_RTC`, before every message.
 const RTC: u8 = 5;
@@ -209,6 +210,8 @@ pub struct Voices {
 pub struct Voice {
     #[prost(uint32, optional, tag = "1")]
     pub stream: Option<u32>,
+    #[prost(string, optional, tag = "2")]
+    pub attendee_id: Option<String>,
     #[prost(bool, optional, tag = "3")]
     pub muted: Option<bool>,
     /// `<team>-<room>-<user>`.
@@ -345,9 +348,16 @@ impl Signal {
     }
 
     /// Hands over the media offer, asking for `videos`: the stream for each
-    /// of its video sections, in order, zero for those that carry none. The
-    /// answer comes as a frame's `subscribe_ack`.
-    pub async fn subscribe(&mut self, room: &Room, sdp: String, videos: Vec<u32>, muted: bool) -> Result<()> {
+    /// of its video sections, in order, zero for those that carry none, as the
+    /// one with what we `show`. The answer comes as a frame's `subscribe_ack`.
+    pub async fn subscribe(
+        &mut self,
+        room: &Room,
+        sdp: String,
+        videos: Vec<u32>,
+        show: Option<Kind>,
+        muted: bool,
+    ) -> Result<()> {
         // As Slack's app describes its voice, down to a voice's frame rate.
         let voice = Stream {
             stream_id: Some(1),
@@ -360,10 +370,21 @@ impl Signal {
             media_type: Some(1),
             external_user_id: None,
         };
+        let video = show.map(|kind| Stream {
+            stream_id: Some(2),
+            framerate: Some(crate::capture::RATE),
+            max_bitrate_kbps: Some(kind.kbps()),
+            track_label: Some("AmazonChimeExpressVideo".to_owned()),
+            group_id: Some(2),
+            avg_bitrate_bps: Some(0),
+            attendee_id: Some(room.attendee.clone()),
+            media_type: Some(VIDEO),
+            external_user_id: None,
+        });
         let subscribe = Subscribe {
-            // Receiving only: it is about video.
-            duplex: Some(1),
-            send_streams: vec![voice],
+            // Whether video is only received, or sent too.
+            duplex: Some(if video.is_some() { 3 } else { 1 }),
+            send_streams: std::iter::once(voice).chain(video).collect(),
             receive_stream_ids: videos,
             sdp_offer: Some(sdp),
             audio_host: Some(room.audio_host.clone()),

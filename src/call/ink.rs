@@ -132,6 +132,12 @@ impl Stroke {
     }
 }
 
+/// Tells the others whether the screen we share, as the attendee `from`, can
+/// be drawn on.
+pub fn allow(from: &str, draw: bool) -> Vec<u8> {
+    Peer { draw: None, from: from.to_owned(), capabilities: Some(Capabilities { draw }) }.encode_to_vec()
+}
+
 /// From the pencil up until the line starts to fade.
 const REST: Duration = Duration::from_millis(700);
 /// The same with the pencil still down and quiet: its end may be lost.

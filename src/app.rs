@@ -80,6 +80,7 @@ pub struct App {
     notifier: Option<crate::notifications::Notifier>,
     pub agents: crate::agent::Agents,
     pub huddle_window: crate::ui::huddle_window::Link,
+    pub overlay: crate::ui::overlay::Link,
 }
 
 impl App {
@@ -109,6 +110,7 @@ impl App {
                 .then(|| crate::notifications::Notifier::start(cc.egui_ctx.clone())),
             agents,
             huddle_window: Default::default(),
+            overlay: Default::default(),
         };
         for creds in auth::load() {
             app.add(creds, &cc.egui_ctx);
@@ -299,6 +301,8 @@ impl App {
             }
             HuddleAction::Join => ws.join_huddle(&channel),
             HuddleAction::Mute(on) => ws.mute_huddle(on),
+            HuddleAction::Camera(on) => ws.film_huddle(on),
+            HuddleAction::Share(source) => ws.share_in_huddle(source),
             // Open, but behind others or minimized.
             HuddleAction::Window(true) if ws.huddle_window() => {
                 let window = crate::call::window();
@@ -417,6 +421,12 @@ impl eframe::App for App {
         self.updates.poll(self.runtime.handle(), ctx);
     }
 
+    /// Nothing, for the overlay on a shared screen to show what is under it;
+    /// the others paint all of their window.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for ws in &mut self.workspaces {
             ws.end_huddle();
@@ -434,6 +444,7 @@ impl eframe::App for App {
         fastframe_titlebar::align_traffic_lights(frame, ui.ctx(), crate::ui::TOP_BAR);
         crate::ui::thread_windows(self, &ui.ctx().clone());
         crate::ui::huddle_window::show(self, &ui.ctx().clone());
+        crate::ui::overlay::show(self, &ui.ctx().clone());
         let focused = ui.input(|input| input.focused);
         let ctx = ui.ctx().clone();
         let save_drafts = self.snapshot.as_ref().is_none_or(|snapshot| snapshot.save_drafts);

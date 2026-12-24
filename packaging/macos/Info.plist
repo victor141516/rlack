@@ -19,7 +19,9 @@
   <key>CFBundleVersion</key>
   <string>@VERSION@</string>
   <key>LSMinimumSystemVersion</key>
-  <string>11.0</string>
+  <string>12.3</string>
+  <key>NSCameraUsageDescription</key>
+  <string>rlack uses the camera for others to see you in huddles, when you turn it on.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>rlack uses the microphone for you to talk in huddles.</string>
   <key>NSHighResolutionCapable</key>

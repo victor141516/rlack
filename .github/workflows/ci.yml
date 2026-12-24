@@ -31,8 +31,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev \
-            libasound2-dev nasm
-      # Without it OpenH264 builds too, only slower at decoding video.
+            libasound2-dev libclang-dev nasm
+      # Without it OpenH264 builds too, only slower with video.
       - name: Install NASM
         if: runner.os != 'Linux'
         uses: ilammy/setup-nasm@v1
