@@ -69,10 +69,7 @@ impl Source {
     }
 
     /// Captures it into `outlet` until the capture is dropped, or it is gone.
-    pub fn capture(&self, outlet: Outlet) -> Result<Capture> {
-        system::Capture::start(&self.target, Use::Share, outlet).map(Capture)
+    pub fn capture(&self, outlet: Outlet) -> Result<impl Send + use<>> {
+        system::Capture::start(&self.target, Use::Share, outlet)
     }
 }
-
-/// A screen or a window being captured, until dropped.
-pub struct Capture(#[expect(dead_code, reason = "it is there to be dropped")] system::Capture);

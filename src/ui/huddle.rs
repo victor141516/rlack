@@ -360,7 +360,8 @@ fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
         picked = Some(AppAction::HuddleDevices(chosen));
     }
     ui.add_space(6.0);
-    if widgets::menu_item(ui, "Open in the browser", "to show your camera or screen", theme::TEXT).clicked() {
+    let why = if screen::POSSIBLE { "" } else { "to share your screen" };
+    if widgets::menu_item(ui, "Open in the browser", why, theme::TEXT).clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(link));
     }
     if picked.is_some() {
