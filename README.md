@@ -35,7 +35,7 @@ blink.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - ▶️ Sound and video. Audio files and clips play in the conversation, videos in the viewer, in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
-- 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone and speaker. The camera and shared screens need Slack's page: "Huddle in the browser", on a right-click on the headphones.
+- 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone and speaker. Its window shows people's cameras and the screens they share, which you can draw on when they are shared from Slack's desktop app. Showing your own camera or screen needs Slack's page: "Huddle in the browser", on a right-click on the headphones.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, where people are added or removed and it can be archived, or a DM's person (local time, email, full profile) with muting.

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::Workspace;
 use crate::backend::Command;
+use crate::call::ink::Stroke;
+use crate::call::video::Video;
 use crate::call::{Call, Phase, Room, State, sound};
 use crate::model::{Conversation, Huddle, Message};
 use crate::notifications::{Notice, Target};
@@ -32,6 +34,8 @@ pub struct Calls {
     /// When we came in, through every connection since.
     since: Option<Instant>,
     muted: bool,
+    /// Its window is open, with the cameras and the shared screens.
+    window: bool,
     lost: u8,
     pub invite: Option<Invite>,
 }
@@ -116,7 +120,10 @@ impl Workspace {
             Call::start(channel, room, self.calls.muted, devices, ctx.clone()).map_err(|error| error.to_string())
         });
         match call {
-            Ok(call) => self.calls.call = Some(call),
+            Ok(call) => {
+                call.watch(self.calls.window);
+                self.calls.call = Some(call);
+            }
             Err(error) => {
                 self.leave_huddle();
                 self.toast(format!("Couldn't join the huddle: {error}"), ctx);
@@ -128,7 +135,30 @@ impl Workspace {
         self.calls.opening = None;
         self.calls.call = None;
         self.calls.since = None;
+        self.calls.window = false;
         self.calls.lost = 0;
+    }
+
+    /// Whether the huddle we are in has its window open.
+    pub fn huddle_window(&self) -> bool {
+        self.calls.window
+    }
+
+    /// Opens the window of the huddle we are in, or closes it. The others'
+    /// videos are only received while it is open.
+    pub fn show_huddle_window(&mut self, open: bool) {
+        self.calls.window = open && self.in_huddle().is_some();
+        if let Some(call) = &self.calls.call {
+            call.watch(self.calls.window);
+        }
+    }
+
+    /// Draws over a screen shared in the huddle we are in.
+    pub fn draw_on_screen(&self, video: &Video, stroke: Stroke) {
+        if let (Some(call), Some(ink)) = (&self.calls.call, &video.ink) {
+            ink.draw(&self.self_id, stroke, Instant::now());
+            call.draw(video.sharer(), stroke);
+        }
     }
 
     /// Leaves for good, waiting for the others to be told.

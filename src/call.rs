@@ -1,14 +1,17 @@
 //! A huddle we are in. Slack's huddles are voice meetings of Amazon Chime,
 //! which `rooms.join` lets us into: a control socket ([`signal`]) and a
 //! WebRTC connection ([`media`]) between them and the sound devices
-//! ([`sound`]). Slack counts us in while the media is connected.
+//! ([`sound`]), with the others' cameras and shared screens ([`video`])
+//! while they are watched. Slack counts us in while the media is connected.
 //!
 //! Each call runs on a thread of its own; the interface reads its [`State`]
 //! and gives it orders.
 
+pub mod ink;
 mod media;
 mod signal;
 pub mod sound;
+pub mod video;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -18,9 +21,12 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use ink::{Ink, Peer, Stroke};
 use media::Media;
-use signal::{Signal, Voices, Volumes};
+use prost::Message as _;
+use signal::{DataMessage, Signal, Voices, Volumes};
 use sound::{Cleaner, Devices, Microphone, Speaker};
+use video::Video;
 
 /// The way into a huddle, as `rooms.join` gives it.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +70,9 @@ pub struct State {
     pub talking: HashSet<String>,
     pub silent: HashSet<String>,
     pub self_talking: bool,
+    /// The cameras and the screens shared, screens first: ones that aren't
+    /// watched have no picture.
+    pub videos: Vec<Video>,
     /// What is wrong: why it was lost, or a device that can't be used.
     pub trouble: Option<String>,
 }
@@ -71,6 +80,9 @@ pub struct State {
 enum Order {
     Mute(bool),
     Use(Devices),
+    Watch(bool),
+    /// Over the screen this attendee shares.
+    Draw(String, Stroke),
     HangUp,
 }
 
@@ -110,6 +122,7 @@ impl Call {
             talking: HashSet::new(),
             silent: HashSet::new(),
             self_talking: false,
+            videos: Vec::new(),
             trouble: None,
         };
         let state = Shared { state: Arc::new(Mutex::new(state)), ctx };
@@ -145,6 +158,16 @@ impl Call {
         let _ = self.orders.send(Order::Use(devices));
     }
 
+    /// Receives the others' videos, or stops.
+    pub fn watch(&self, on: bool) {
+        let _ = self.orders.send(Order::Watch(on));
+    }
+
+    /// Draws over the screen this attendee shares, for everyone.
+    pub fn draw(&self, on: &str, stroke: Stroke) {
+        let _ = self.orders.send(Order::Draw(on.to_owned(), stroke));
+    }
+
     pub fn hang_up(&self) {
         let _ = self.orders.send(Order::HangUp);
     }
@@ -153,7 +176,9 @@ impl Call {
     /// would keep seeing us there.
     pub fn end(mut self) {
         self.hang_up();
-        let Some(thread) = self.thread.take() else { return };
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
         let limit = Instant::now() + Duration::from_secs(2);
         while !thread.is_finished() && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(20));
@@ -165,6 +190,11 @@ impl Drop for Call {
     fn drop(&mut self) {
         self.hang_up();
     }
+}
+
+/// Slack's id for the person in `<team>-<room>-<user>`.
+fn user(external: &str) -> Option<&str> {
+    external.rsplit('-').find(|part| part.starts_with(['U', 'W']))
 }
 
 /// Whose each voice of the meeting is, and how it is. The server only tells
@@ -189,7 +219,7 @@ impl People {
                 self.spoke.remove(&id);
                 continue;
             }
-            if let Some(user) = voice.external_user_id().rsplit('-').find(|part| part.starts_with(['U', 'W'])) {
+            if let Some(user) = user(voice.external_user_id()) {
                 self.users.insert(id, user.to_owned());
             }
             if let Some(muted) = voice.muted {
@@ -228,11 +258,19 @@ const QUIET: u32 = 42;
 const PAUSE: Duration = Duration::from_millis(700);
 
 /// Waits for the call to be hung up, minding the other orders.
-async fn hung_up(orders: &mut mpsc::UnboundedReceiver<Order>, devices: &mut Devices, state: &Shared) {
+async fn hung_up(
+    orders: &mut mpsc::UnboundedReceiver<Order>,
+    devices: &mut Devices,
+    watching: &mut bool,
+    state: &Shared,
+) {
     loop {
         match orders.recv().await {
             Some(Order::Mute(on)) => state.change(|state| state.muted = on),
             Some(Order::Use(chosen)) => *devices = chosen,
+            Some(Order::Watch(on)) => *watching = on,
+            // Nobody is there yet to share anything.
+            Some(Order::Draw(..)) => {}
             Some(Order::HangUp) | None => return,
         }
     }
@@ -247,17 +285,19 @@ async fn run(
     let cleaner = Arc::new(Cleaner::new());
     let speaker = Speaker::new(cleaner.clone());
     let muted = state.read().muted;
+    let mut watching = false;
     let connecting = async {
         let mut signal = Signal::connect(room).await?;
         let relay = signal.join().await?;
-        let media = Media::connect(room, &mut signal, relay, muted, speaker.clone()).await?;
+        let media = Media::connect(room, &mut signal, relay, muted, speaker.clone(), state.ctx.clone()).await?;
         anyhow::Ok((signal, media))
     };
-    let (mut signal, media) = tokio::select! {
+    let (mut signal, mut media) = tokio::select! {
         connected = tokio::time::timeout(Duration::from_secs(40), connecting) => connected.context("it takes too long")??,
-        () = hung_up(&mut orders, &mut devices, state) => return Ok(()),
+        () = hung_up(&mut orders, &mut devices, &mut watching, state) => return Ok(()),
     };
-    let ended = talk(&mut signal, &media, &speaker, cleaner, devices, orders, state).await;
+    let talk = Talk { room, state, speaker, cleaner, devices, watching };
+    let ended = talk.on(&mut signal, &mut media, orders).await;
     if let Err(error) = signal.leave().await {
         log::debug!("leaving the huddle: {error:#}");
     }
@@ -265,83 +305,145 @@ async fn run(
     ended
 }
 
-/// The call itself, until someone ends it.
-async fn talk(
-    signal: &mut Signal,
-    media: &Media,
-    speaker: &Arc<Speaker>,
-    cleaner: Arc<Cleaner>,
-    mut devices: Devices,
-    mut orders: mpsc::UnboundedReceiver<Order>,
-    state: &Shared,
-) -> Result<()> {
-    let (frames, mut voice) = mpsc::unbounded_channel();
-    let muted = state.read().muted;
-    let mut microphone = Microphone::new(cleaner, muted, frames)?;
-    signal.mute(muted).await?;
-    // The playing stream, kept for as long as it is to play.
-    let mut playing = None;
-    let mut open = |microphone: &mut Microphone, devices: &Devices| {
-        playing = None;
-        let heard = speaker.open(devices.speaker.as_deref()).map(|stream| playing = stream);
-        let trouble = match (microphone.open(devices.microphone.as_deref()), heard) {
-            (Err(error), _) => Some(format!("Nobody hears you: {error:#}")),
-            (_, Err(error)) => Some(format!("You can't hear anybody: {error:#}")),
-            _ => None,
-        };
-        if let Some(trouble) = &trouble {
-            log::warn!("huddle: {trouble}");
+/// What someone's app tells the others: a line over a screen, or whether
+/// theirs can be drawn on.
+fn hear_app(message: &DataMessage, inks: &mut HashMap<String, Ink>) {
+    if message.topic() != ink::TOPIC {
+        return;
+    }
+    let Ok(peer) = Peer::decode(message.data()) else { return };
+    if let Some(capabilities) = &peer.capabilities {
+        inks.entry(message.sender().to_owned()).or_default().set_open(capabilities.draw);
+    }
+    if let (Some(draw), Some(user)) = (&peer.draw, user(message.sender_user())) {
+        if draw.on.is_empty() {
+            // From when only one screen could be shared.
+            inks.values().for_each(|ink| ink.hear(user, draw));
+        } else if let Some(ink) = inks.get(&draw.on) {
+            ink.hear(user, draw);
         }
-        state.change(|state| state.trouble = trouble);
-    };
-    open(&mut microphone, &devices);
-    state.change(|state| state.phase = Phase::On(Instant::now()));
+    }
+}
 
-    let mut people = People::default();
-    let mut spoke: Option<Instant> = None;
-    let mut ping = tokio::time::interval(Duration::from_secs(10));
-    let mut look = tokio::time::interval(Duration::from_millis(200));
-    loop {
-        tokio::select! {
-            order = orders.recv() => match order {
-                Some(Order::Mute(on)) => {
-                    microphone.muted.store(on, std::sync::atomic::Ordering::Relaxed);
-                    signal.mute(on).await?;
-                    state.change(|state| state.muted = on);
-                }
-                Some(Order::Use(chosen)) => {
-                    devices = chosen;
-                    open(&mut microphone, &devices);
-                }
-                Some(Order::HangUp) | None => return Ok(()),
-            },
-            Some(frame) = voice.recv() => media.say(frame).await?,
-            frame = signal.next() => {
-                let frame = frame?;
-                if let Some(voices) = &frame.voices {
-                    people.learn(voices);
-                    state.change(|state| state.silent = people.silent());
-                }
-                if let Some(volumes) = &frame.volumes {
-                    people.hear(volumes);
-                }
+/// The call itself.
+struct Talk<'a> {
+    room: &'a Room,
+    state: &'a Shared,
+    speaker: Arc<Speaker>,
+    cleaner: Arc<Cleaner>,
+    devices: Devices,
+    watching: bool,
+}
+
+impl Talk<'_> {
+    /// Goes on until someone ends it.
+    async fn on(
+        self,
+        signal: &mut Signal,
+        media: &mut Media,
+        mut orders: mpsc::UnboundedReceiver<Order>,
+    ) -> Result<()> {
+        let Self { room, state, speaker, cleaner, mut devices, mut watching } = self;
+        let (frames, mut voice) = mpsc::unbounded_channel();
+        let muted = state.read().muted;
+        let mut microphone = Microphone::new(cleaner, muted, frames)?;
+        signal.mute(muted).await?;
+        // The playing stream, kept for as long as it is to play.
+        let mut playing = None;
+        let mut open = |microphone: &mut Microphone, devices: &Devices| {
+            playing = None;
+            let heard = speaker.open(devices.speaker.as_deref()).map(|stream| playing = stream);
+            let trouble = match (microphone.open(devices.microphone.as_deref()), heard) {
+                (Err(error), _) => Some(format!("Nobody hears you: {error:#}")),
+                (_, Err(error)) => Some(format!("You can't hear anybody: {error:#}")),
+                _ => None,
+            };
+            if let Some(trouble) = &trouble {
+                log::warn!("huddle: {trouble}");
             }
-            _ = ping.tick() => signal.ping().await?,
-            _ = look.tick() => {
-                let now = Instant::now();
-                if microphone.talking() {
-                    spoke = Some(now);
-                }
-                state.change(|state| {
-                    state.talking = people.talking(now);
-                    state.self_talking = !state.muted && spoke.is_some_and(|at| now.duration_since(at) < PAUSE);
-                });
-                // Unplugged: on to another.
-                if microphone.lost() | speaker.lost() {
-                    open(&mut microphone, &devices);
-                }
+            state.change(|state| state.trouble = trouble);
+        };
+        open(&mut microphone, &devices);
+        state.change(|state| state.phase = Phase::On(Instant::now()));
+
+        let mut people = People::default();
+        let mut videos: Vec<Video> = Vec::new();
+        let mut inks: HashMap<String, Ink> = HashMap::new();
+        // The answer to the videos last asked for is still to come.
+        let mut asked = false;
+        let mut spoke: Option<Instant> = None;
+        let mut ping = tokio::time::interval(Duration::from_secs(10));
+        let mut look = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            let found = video::videos(&signal.sources, &room.attendee, &videos, &mut inks);
+            if found != videos {
+                videos = found;
+                state.change(|state| state.videos.clone_from(&videos));
             }
-            () = media.lost() => anyhow::bail!("the connection was lost"),
+            let watched: &[Video] = if watching { &videos } else { &[] };
+            if !asked && media.differ(watched) {
+                let muted = state.read().muted;
+                media.watch(room, signal, watched, muted).await?;
+                asked = true;
+            }
+            tokio::select! {
+                order = orders.recv() => match order {
+                    Some(Order::Draw(on, stroke)) => {
+                        signal.tell(ink::TOPIC, stroke.message(&room.attendee, &on)).await?;
+                    }
+                    Some(Order::Watch(on)) => {
+                        watching = on;
+                        if !on {
+                            videos.iter().for_each(|video| video.feed.clear());
+                        }
+                    }
+                    Some(Order::Mute(on)) => {
+                        microphone.muted.store(on, std::sync::atomic::Ordering::Relaxed);
+                        signal.mute(on).await?;
+                        state.change(|state| state.muted = on);
+                    }
+                    Some(Order::Use(chosen)) => {
+                        devices = chosen;
+                        open(&mut microphone, &devices);
+                    }
+                    Some(Order::HangUp) | None => return Ok(()),
+                },
+                Some(frame) = voice.recv() => media.say(frame).await?,
+                frame = signal.next() => {
+                    let frame = frame?;
+                    if let Some(voices) = &frame.voices {
+                        people.learn(voices);
+                        state.change(|state| state.silent = people.silent());
+                    }
+                    if let Some(volumes) = &frame.volumes {
+                        people.hear(volumes);
+                    }
+                    if let Some(data) = &frame.data {
+                        data.messages.iter().for_each(|message| hear_app(message, &mut inks));
+                        state.ctx.request_repaint();
+                    }
+                    if let Some(answer) = frame.subscribe_ack {
+                        media.answer(answer).await?;
+                        asked = false;
+                    }
+                }
+                _ = ping.tick() => signal.ping().await?,
+                _ = look.tick() => {
+                    let now = Instant::now();
+                    if microphone.talking() {
+                        spoke = Some(now);
+                    }
+                    state.change(|state| {
+                        state.talking = people.talking(now);
+                        state.self_talking = !state.muted && spoke.is_some_and(|at| now.duration_since(at) < PAUSE);
+                    });
+                    // Unplugged: on to another.
+                    if microphone.lost() | speaker.lost() {
+                        open(&mut microphone, &devices);
+                    }
+                }
+                () = media.lost() => anyhow::bail!("the connection was lost"),
+            }
         }
     }
 }

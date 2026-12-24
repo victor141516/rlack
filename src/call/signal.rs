@@ -20,10 +20,10 @@ mod kind {
     pub const JOIN: i32 = 1;
     pub const JOIN_ACK: i32 = 2;
     pub const SUBSCRIBE: i32 = 3;
-    pub const SUBSCRIBE_ACK: i32 = 4;
     pub const LEAVE: i32 = 9;
     pub const AUDIO_CONTROL: i32 = 16;
     pub const PING_PONG: i32 = 19;
+    pub const DATA: i32 = 22;
 }
 
 const PING: i32 = 1;
@@ -44,7 +44,9 @@ pub struct Frame {
     #[prost(message, optional, tag = "6")]
     subscribe: Option<Subscribe>,
     #[prost(message, optional, tag = "7")]
-    subscribe_ack: Option<SubscribeAck>,
+    pub subscribe_ack: Option<SubscribeAck>,
+    #[prost(message, optional, tag = "8")]
+    index: Option<Index>,
     #[prost(message, optional, tag = "11")]
     leave: Option<Leave>,
     #[prost(message, optional, tag = "17")]
@@ -55,6 +57,8 @@ pub struct Frame {
     pub voices: Option<Voices>,
     #[prost(message, optional, tag = "20")]
     ping_pong: Option<PingPong>,
+    #[prost(message, optional, tag = "23")]
+    pub data: Option<DataMessages>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -128,30 +132,44 @@ struct Subscribe {
     audio_muted: Option<bool>,
 }
 
+/// Everything sent in the meeting, whole each time it changes.
 #[derive(Clone, PartialEq, prost::Message)]
-struct Stream {
+struct Index {
+    #[prost(message, repeated, tag = "2")]
+    sources: Vec<Stream>,
+}
+
+/// `Stream::media_type`.
+pub const VIDEO: i32 = 2;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Stream {
     #[prost(uint32, optional, tag = "1")]
-    stream_id: Option<u32>,
+    pub stream_id: Option<u32>,
     #[prost(uint32, optional, tag = "2")]
-    framerate: Option<u32>,
+    pub framerate: Option<u32>,
     #[prost(uint32, optional, tag = "3")]
-    max_bitrate_kbps: Option<u32>,
+    pub max_bitrate_kbps: Option<u32>,
     #[prost(string, optional, tag = "4")]
-    track_label: Option<String>,
+    pub track_label: Option<String>,
+    /// The same picture at other qualities has the same group.
     #[prost(uint32, optional, tag = "6")]
-    group_id: Option<u32>,
+    pub group_id: Option<u32>,
     #[prost(uint32, optional, tag = "7")]
-    avg_bitrate_bps: Option<u32>,
+    pub avg_bitrate_bps: Option<u32>,
     #[prost(string, optional, tag = "8")]
-    attendee_id: Option<String>,
+    pub attendee_id: Option<String>,
     #[prost(int32, optional, tag = "9")]
-    media_type: Option<i32>,
+    pub media_type: Option<i32>,
+    /// `<team>-<room>-<user>`.
+    #[prost(string, optional, tag = "10")]
+    pub external_user_id: Option<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct SubscribeAck {
+pub struct SubscribeAck {
     #[prost(string, optional, tag = "3")]
-    sdp_answer: Option<String>,
+    pub sdp_answer: Option<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -200,6 +218,26 @@ pub struct Voice {
     pub dropped: Option<bool>,
 }
 
+/// What the apps of those in the meeting tell each other.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DataMessages {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: Vec<DataMessage>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DataMessage {
+    #[prost(string, optional, tag = "1")]
+    pub topic: Option<String>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub data: Option<Vec<u8>>,
+    #[prost(string, optional, tag = "4")]
+    pub sender: Option<String>,
+    /// `<team>-<room>-<user>`.
+    #[prost(string, optional, tag = "6")]
+    pub sender_user: Option<String>,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct PingPong {
     #[prost(int32, required, tag = "1")]
@@ -211,6 +249,8 @@ struct PingPong {
 pub struct Signal {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pings: u32,
+    /// What is sent in the meeting now, as last told.
+    pub sources: Vec<Stream>,
 }
 
 impl Signal {
@@ -224,7 +264,7 @@ impl Signal {
         let protocols = HeaderValue::from_str(&format!("_aws_wt_session,{}", room.token))?;
         request.headers_mut().insert("Sec-WebSocket-Protocol", protocols);
         let (socket, _) = tokio_tungstenite::connect_async(request).await.context("the huddle's server")?;
-        Ok(Self { socket, pings: 0 })
+        Ok(Self { socket, pings: 0, sources: Vec::new() })
     }
 
     async fn send(&mut self, frame: Frame) -> Result<()> {
@@ -249,8 +289,13 @@ impl Signal {
                 }
                 _ => continue,
             };
-            let Some((_, body)) = data.split_first() else { continue };
-            let frame = Frame::decode(body)?;
+            let Some((_, body)) = data.split_first() else {
+                continue;
+            };
+            let mut frame = Frame::decode(body)?;
+            if let Some(index) = frame.index.take() {
+                self.sources = index.sources;
+            }
             if let Some(error) = &frame.error {
                 bail!("{} {}", error.status(), error.description());
             }
@@ -299,8 +344,10 @@ impl Signal {
         }
     }
 
-    /// Hands over the media offer, for the answer to it.
-    pub async fn subscribe(&mut self, room: &Room, sdp: String, muted: bool) -> Result<String> {
+    /// Hands over the media offer, asking for `videos`: the stream for each
+    /// of its video sections, in order, zero for those that carry none. The
+    /// answer comes as a frame's `subscribe_ack`.
+    pub async fn subscribe(&mut self, room: &Room, sdp: String, videos: Vec<u32>, muted: bool) -> Result<()> {
         // As Slack's app describes its voice, down to a voice's frame rate.
         let voice = Stream {
             stream_id: Some(1),
@@ -311,25 +358,26 @@ impl Signal {
             avg_bitrate_bps: Some(400_000),
             attendee_id: Some(room.attendee.clone()),
             media_type: Some(1),
+            external_user_id: None,
         };
         let subscribe = Subscribe {
             // Receiving only: it is about video.
             duplex: Some(1),
             send_streams: vec![voice],
-            // Everybody's sound.
-            receive_stream_ids: vec![0],
+            receive_stream_ids: videos,
             sdp_offer: Some(sdp),
             audio_host: Some(room.audio_host.clone()),
             audio_checkin: Some(false),
             audio_muted: Some(muted),
         };
-        self.send(Frame { kind: kind::SUBSCRIBE, subscribe: Some(subscribe), ..Frame::default() }).await?;
-        loop {
-            let frame = self.next().await?;
-            if frame.kind == kind::SUBSCRIBE_ACK {
-                return frame.subscribe_ack.and_then(|ack| ack.sdp_answer).context("no answer to the offer");
-            }
-        }
+        self.send(Frame { kind: kind::SUBSCRIBE, subscribe: Some(subscribe), ..Frame::default() }).await
+    }
+
+    /// Tells the others' apps something.
+    pub async fn tell(&mut self, topic: &str, data: Vec<u8>) -> Result<()> {
+        let message = DataMessage { topic: Some(topic.to_owned()), data: Some(data), ..DataMessage::default() };
+        let data = Some(DataMessages { messages: vec![message] });
+        self.send(Frame { kind: kind::DATA, data, ..Frame::default() }).await
     }
 
     /// Tells the others whether we are muted.

@@ -16,6 +16,7 @@ pub mod format;
 pub mod forms;
 pub mod forward;
 pub mod huddle;
+pub mod huddle_window;
 pub mod login;
 pub mod members;
 pub mod message;

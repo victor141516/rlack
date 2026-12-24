@@ -33,7 +33,9 @@
 //!   `jump:YYYY-MM-DD` (the open conversation jumps to that day),
 //!   `thread-options` (the open thread's ⋮ menu, with `RLACK_THREAD`),
 //!   `saved[:ts]` (the Saved view, with that saved message open beside
-//!   it), `saved-clean-up` (its Clean up menu), `saved-more:ts` (that
+//!   it), `huddle` (goes into the open conversation's huddle, its window
+//!   drawn inside the main one),
+//!   `saved-clean-up` (the Saved view's Clean up menu), `saved-more:ts` (that
 //!   item's toolbar and ⋮ menu), `saved-clear-all` (the "Remove all saved
 //!   items?" confirmation),
 //!   `more:ts` (the More actions menu of the open conversation's message
@@ -612,6 +614,11 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
             }
             Err(error) => log::warn!("RLACK_SHOW=jump:{argument}: {error}"),
         },
+        "huddle" => {
+            ws.join_huddle(&channel);
+            ws.show_huddle_window(true);
+            ctx.set_embed_viewports(true);
+        }
         "me-menu" => egui::Popup::open_id(ctx, ui::rail::me_menu_id()),
         "saved" | "saved-clean-up" | "saved-more" => ui::apply(ws, Action::ShowSaved, ctx),
         "saved-clear-all" => {

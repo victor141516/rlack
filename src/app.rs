@@ -297,6 +297,7 @@ impl App {
             }
             HuddleAction::Join => ws.join_huddle(&channel),
             HuddleAction::Mute(on) => ws.mute_huddle(on),
+            HuddleAction::Window(open) => ws.show_huddle_window(open),
             HuddleAction::Leave => ws.leave_huddle(),
             HuddleAction::Dismiss => ws.dismiss_invite(),
         }
@@ -424,6 +425,7 @@ impl eframe::App for App {
         fastframe_titlebar::window_menu(frame, ui.ctx());
         fastframe_titlebar::align_traffic_lights(frame, ui.ctx(), crate::ui::TOP_BAR);
         crate::ui::thread_windows(self, &ui.ctx().clone());
+        crate::ui::huddle_window::show(self, &ui.ctx().clone());
         let focused = ui.input(|input| input.focused);
         let ctx = ui.ctx().clone();
         let save_drafts = self.snapshot.as_ref().is_none_or(|snapshot| snapshot.save_drafts);

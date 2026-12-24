@@ -304,6 +304,7 @@ fastframe_icons::icons! {
         Reminder => "alarm-clock",
         Mic => "mic",
         MicOff => "mic-off",
+        Enlarge => "maximize-2",
         Video => "video",
         ArrowUp => "arrow-up",
         Bold => "bold",

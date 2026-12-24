@@ -281,7 +281,7 @@ fn seconds(micros: u64) -> f64 {
     micros as f64 / 1e6
 }
 
-fn image(picture: &DecodedYUV<'_>) -> ColorImage {
+pub fn image(picture: &DecodedYUV<'_>) -> ColorImage {
     let (width, height) = picture.dimensions();
     let mut pixels = vec![0; width * height * 4];
     picture.write_rgba8(&mut pixels);

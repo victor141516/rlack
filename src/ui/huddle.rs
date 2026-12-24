@@ -6,6 +6,7 @@ use egui::{Align, CornerRadius, CursorIcon, Frame, Id, Layout, Popup, Rect, Sens
 use super::widgets;
 use crate::app::{App, AppAction};
 use crate::call::sound::Devices;
+use crate::call::video::Video;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -14,30 +15,41 @@ pub enum HuddleAction {
     Show,
     Join,
     Mute(bool),
+    /// Opens its window, or closes it.
+    Window(bool),
     Leave,
     Dismiss,
 }
 
 pub struct Person {
-    id: String,
-    label: String,
-    avatar: Option<String>,
-    talking: bool,
+    pub id: String,
+    pub label: String,
+    pub avatar: Option<String>,
+    pub talking: bool,
+    pub muted: bool,
+}
+
+/// The huddle you are in.
+pub struct Going {
+    /// The workspace, by its place in the rail.
+    pub at: usize,
+    pub place: String,
+    clock: Option<u64>,
+    /// Your id, one of theirs.
+    pub own: String,
+    pub people: Vec<Person>,
+    /// Cameras and shared screens.
+    pub videos: Vec<Video>,
+    /// Whether it has its window open.
+    window: bool,
     muted: bool,
+    pub trouble: Option<String>,
+    link: String,
 }
 
 /// What the cards say, whichever workspace is on screen.
 pub enum Card {
-    Going {
-        /// The workspace, by its place in the rail.
-        at: usize,
-        place: String,
-        clock: Option<u64>,
-        people: Vec<Person>,
-        muted: bool,
-        trouble: Option<String>,
-        link: String,
-    },
+    Going(Going),
     Invite { at: usize, channel: String, person: Person, place: Option<String> },
 }
 
@@ -62,31 +74,48 @@ impl Card {
                 let place = Some(place(ws, &invite.channel)).filter(|place| place.starts_with('#'));
                 cards.push(Card::Invite { at, channel: invite.channel.clone(), person: person(ws, &invite.from), place });
             }
-            let Some(going) = ws.going() else { continue };
-            let state = going.state.as_ref();
-            let mut there = ws.huddle(&going.channel).map(|huddle| huddle.participants.clone()).unwrap_or_default();
-            if !there.contains(&ws.self_id) {
-                there.insert(0, ws.self_id.clone());
-            }
-            let people = there.iter().map(|id| {
-                let own = *id == ws.self_id;
-                Person {
-                    talking: state.is_some_and(|state| if own { state.self_talking } else { state.talking.contains(id) }),
-                    muted: if own { going.muted } else { state.is_some_and(|state| state.silent.contains(id)) },
-                    ..person(ws, id)
-                }
-            });
-            cards.push(Card::Going {
-                at,
-                place: place(ws, &going.channel),
-                clock: going.since.filter(|_| state.is_some()).map(|since| since.elapsed().as_secs()),
-                people: people.collect(),
-                muted: going.muted,
-                trouble: state.and_then(|state| state.trouble.clone()),
-                link: ws.huddle_link(&going.channel),
-            });
+            cards.extend(Going::of(at, ws).map(Card::Going));
         }
         cards
+    }
+}
+
+impl Going {
+    /// The one a workspace is in.
+    pub fn of(at: usize, ws: &Workspace) -> Option<Self> {
+        let going = ws.going()?;
+        let state = going.state.as_ref();
+        let mut there = ws.huddle(&going.channel).map(|huddle| huddle.participants.clone()).unwrap_or_default();
+        if !there.contains(&ws.self_id) {
+            there.insert(0, ws.self_id.clone());
+        }
+        let people = there.iter().map(|id| {
+            let own = *id == ws.self_id;
+            Person {
+                talking: state.is_some_and(|state| if own { state.self_talking } else { state.talking.contains(id) }),
+                muted: if own { going.muted } else { state.is_some_and(|state| state.silent.contains(id)) },
+                ..person(ws, id)
+            }
+        });
+        Some(Self {
+            at,
+            place: place(ws, &going.channel),
+            clock: going.since.filter(|_| state.is_some()).map(|since| since.elapsed().as_secs()),
+            own: ws.self_id.clone(),
+            people: people.collect(),
+            videos: state.map(|state| state.videos.clone()).unwrap_or_default(),
+            window: ws.huddle_window(),
+            muted: going.muted,
+            trouble: state.and_then(|state| state.trouble.clone()),
+            link: ws.huddle_link(&going.channel),
+        })
+    }
+
+    pub fn clock(&self) -> String {
+        match self.clock {
+            Some(clock) => super::player::clock(clock as f64),
+            None => "Joining…".to_owned(),
+        }
     }
 }
 
@@ -106,7 +135,7 @@ pub fn show(ui: &mut Ui, cards: &[Card], actions: &mut Vec<AppAction>) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().min(396.0));
                     match card {
-                        Card::Going { .. } => going(ui, card, actions),
+                        Card::Going(card) => going(ui, card, actions),
                         Card::Invite { .. } => invite(ui, card, actions),
                     }
                 });
@@ -132,20 +161,15 @@ fn invite(ui: &mut Ui, card: &Card, actions: &mut Vec<AppAction>) {
     });
 }
 
-fn going(ui: &mut Ui, card: &Card, actions: &mut Vec<AppAction>) {
-    let Card::Going { at, place, clock, people, muted, trouble, link } = card else { return };
+fn going(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>) {
     let mut chosen = None;
     ui.horizontal(|ui| {
         let (icon, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
         widgets::paint_icon(ui, Icon::Headphones, icon.center(), 16.0, theme::PRESENCE);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let clock = match clock {
-                Some(clock) => super::player::clock(*clock as f64),
-                None => "Joining…".to_owned(),
-            };
-            ui.label(egui::RichText::new(clock).font(theme::regular(13.0)).color(theme::MUTED));
+            ui.label(egui::RichText::new(card.clock()).font(theme::regular(13.0)).color(theme::MUTED));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let title = egui::RichText::new(place).font(theme::bold(14.0)).color(theme::TEXT_STRONG);
+                let title = egui::RichText::new(&card.place).font(theme::bold(14.0)).color(theme::TEXT_STRONG);
                 let title = ui.add(egui::Label::new(title).truncate().selectable(false).sense(Sense::click()));
                 if title.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     chosen = Some(HuddleAction::Show);
@@ -155,33 +179,66 @@ fn going(ui: &mut Ui, card: &Card, actions: &mut Vec<AppAction>) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for person in people {
+        for person in &card.people {
             tile(ui, person);
         }
     });
-    if let Some(trouble) = trouble {
+    if !card.window {
+        for video in card.videos.iter().filter(|video| video.screen) {
+            let Some(person) = card.people.iter().find(|person| person.id == video.user) else { continue };
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::outline_button(ui, "Watch").clicked() {
+                        chosen = Some(HuddleAction::Window(true));
+                    }
+                    let text = format!("{} is sharing", person.label);
+                    let text = egui::RichText::new(text).font(theme::regular(13.0)).color(theme::TEXT);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(text).truncate().selectable(false));
+                    });
+                });
+            });
+        }
+    }
+    if let Some(trouble) = &card.trouble {
         ui.add(egui::Label::new(egui::RichText::new(trouble).font(theme::regular(13.0)).color(theme::DANGER)).wrap());
     }
+    controls(ui, card, actions, |_| {});
+    actions.extend(chosen.map(|action| AppAction::Huddle(card.at, String::new(), action)));
+}
+
+/// Mute, the devices, the huddle's window and hanging up, in a row after
+/// `first`.
+pub fn controls(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>, first: impl FnOnce(&mut Ui)) {
+    let mut chosen = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        first(ui);
         let (icon, label) =
-            if *muted { (Icon::MicOff, "Unmute your microphone") } else { (Icon::Mic, "Mute your microphone") };
+            if card.muted { (Icon::MicOff, "Unmute your microphone") } else { (Icon::Mic, "Mute your microphone") };
         let (rect, response) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
-        ui.painter().rect_filled(rect, CornerRadius::same(6), if *muted { theme::DANGER } else { theme::REACTION_BG });
+        let fill = if card.muted { theme::DANGER } else { theme::REACTION_BG };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         widgets::paint_icon(ui, icon, rect.center(), 17.0, theme::TEXT_STRONG);
         if widgets::named(response, label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
-            chosen = Some(HuddleAction::Mute(!muted));
+            chosen = Some(HuddleAction::Mute(!card.muted));
         }
         let more = widgets::icon_button(ui, Icon::Settings, 17.0, 30.0, theme::MUTED, "Microphone and speaker");
-        let menu = Popup::menu(&more).width(380.0).show(|ui| devices_menu(ui, more.id, link));
+        let menu = Popup::menu(&more).width(380.0).show(|ui| devices_menu(ui, more.id, &card.link));
         actions.extend(menu.and_then(|menu| menu.inner));
+        if !card.window {
+            let label = "Open its window, with cameras and shared screens";
+            if widgets::icon_button(ui, Icon::Enlarge, 16.0, 30.0, theme::MUTED, label).clicked() {
+                chosen = Some(HuddleAction::Window(true));
+            }
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::primary_button(ui, "Leave", theme::DANGER, true).clicked() {
                 chosen = Some(HuddleAction::Leave);
             }
         });
     });
-    actions.extend(chosen.map(|action| AppAction::Huddle(*at, String::new(), action)));
+    actions.extend(chosen.map(|action| AppAction::Huddle(card.at, String::new(), action)));
 }
 
 /// Someone there: ringed while they talk, marked while muted.
@@ -253,7 +310,7 @@ fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
         picked = Some(AppAction::HuddleDevices(chosen));
     }
     ui.add_space(6.0);
-    if widgets::menu_item(ui, "Open in the browser", "camera, shared screens", theme::TEXT).clicked() {
+    if widgets::menu_item(ui, "Open in the browser", "to show your camera or screen", theme::TEXT).clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(link));
     }
     if picked.is_some() {
