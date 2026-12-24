@@ -303,6 +303,7 @@ fastframe_icons::icons! {
         BookmarkFilled => "bookmark-filled",
         Reminder => "alarm-clock",
         Mic => "mic",
+        MicOff => "mic-off",
         Video => "video",
         ArrowUp => "arrow-up",
         Bold => "bold",

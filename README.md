@@ -35,7 +35,7 @@ blink.
 - 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
 - ▶️ Sound and video. Audio files and clips play in the conversation, videos in the viewer, in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
-- 🎧 Huddles. See which conversations have one and who is in it, get told when someone calls you, and start or join one in Slack's page in your browser; rlack doesn't carry the call itself.
+- 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone and speaker. The camera and shared screens need Slack's page: "Huddle in the browser", on a right-click on the headphones.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.
 - ⌨️ Keyboard. Alt+↑ and Alt+↓ open the conversation above or below in the sidebar, ⌘[ and ⌘] (Alt+← and Alt+→ on Windows and Linux) go back and forward.
 - ℹ️ Details. Click a conversation's name for its details: a channel's, where people are added or removed and it can be archived, or a DM's person (local time, email, full profile) with muting.
@@ -99,9 +99,9 @@ cargo run --release
 Rust 1.98 is pinned in `rust-toolchain.toml` (fastframe needs it). On Linux
 install the usual windowing and TLS headers first (`libssl-dev`,
 `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libgl1-mesa-dev`,
-`libfontconfig1-dev`, `libasound2-dev`). With [NASM](https://nasm.us) installed,
-videos decode faster. Pushing a `v*` tag builds and publishes a release for
-every platform.
+`libfontconfig1-dev`, `libasound2-dev`). Huddles' sound needs CMake to build.
+With [NASM](https://nasm.us) installed, videos decode faster. Pushing a `v*` tag
+builds and publishes a release for every platform.
 
 For development, `RLACK_SNAPSHOT=out.png` saves a picture of the window once
 the conversation has loaded and exits, without taking the keyboard focus:
@@ -120,6 +120,7 @@ and views such as `RLACK_SHOW=files`, `RLACK_SHOW=browse` / `people` /
 ## Note
 
 rlack is an unofficial client and is not affiliated with Slack. It uses the
-same web protocol as the app.slack.com tab, with your own session. Lato (OFL),
+same web protocol as the app.slack.com tab, with your own session. Huddles rest
+on what [slaq](https://github.com/DangerBlack/slaq) found out of theirs. Lato (OFL),
 Noto Color Emoji (OFL) and Lucide icons (ISC) are bundled; their licences are
 in `assets/`.

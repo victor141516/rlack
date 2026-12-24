@@ -25,6 +25,11 @@ pub enum AppAction {
     SystemTitleBar(bool),
     /// AI agents' access (the MCP server), on or off.
     Agents(bool),
+    /// About the huddle of a workspace, by its place in the rail; the
+    /// conversation, when it is one we aren't in.
+    Huddle(usize, String, crate::ui::huddle::HuddleAction),
+    /// The microphone and speaker for huddles, saved.
+    HuddleDevices(crate::call::sound::Devices),
     /// A new token for agents; the old one stops working.
     NewAgentToken,
 }
@@ -250,6 +255,17 @@ impl App {
                         log::error!("saving settings: {error:#}");
                     }
                 }
+                AppAction::Huddle(index, channel, action) => self.huddle(index, channel, action, ctx),
+                AppAction::HuddleDevices(devices) => {
+                    for ws in &self.workspaces {
+                        ws.use_devices(&devices);
+                    }
+                    let mut settings = crate::settings::load();
+                    settings.huddles = devices;
+                    if let Err(error) = crate::settings::save(&settings) {
+                        log::error!("saving settings: {error:#}");
+                    }
+                }
                 AppAction::Agents(on) => self.agents.set_enabled(on),
                 AppAction::NewAgentToken => self.agents.new_token(),
                 AppAction::Sidebar(mode) => {
@@ -265,6 +281,34 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn huddle(&mut self, index: usize, channel: String, action: crate::ui::huddle::HuddleAction, ctx: &egui::Context) {
+        use crate::ui::huddle::HuddleAction;
+        let Some(ws) = self.workspaces.get_mut(index) else { return };
+        match action {
+            HuddleAction::Show => {
+                if let Some(channel) = ws.in_huddle().map(str::to_owned) {
+                    self.active = index;
+                    crate::ui::apply(ws, crate::ui::Action::Open(channel), ctx);
+                }
+            }
+            HuddleAction::Join => ws.join_huddle(&channel),
+            HuddleAction::Mute(on) => ws.mute_huddle(on),
+            HuddleAction::Leave => ws.leave_huddle(),
+            HuddleAction::Dismiss => ws.dismiss_invite(),
+        }
+    }
+
+    /// One huddle at a time: going into one takes you out of another
+    /// workspace's.
+    fn one_huddle(&mut self) {
+        let Some(joining) = self.workspaces.iter().position(Workspace::joining_huddle) else { return };
+        for (index, ws) in self.workspaces.iter_mut().enumerate() {
+            if index != joining && ws.in_huddle().is_some() {
+                ws.leave_huddle();
             }
         }
     }
@@ -357,10 +401,17 @@ impl eframe::App for App {
             ws.foreground = index == self.active;
             ws.poll(ctx);
         }
+        self.one_huddle();
         crate::agent::work(self, ctx);
         self.notify(ctx);
         self.poll_login(ctx);
         self.updates.poll(self.runtime.handle(), ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for ws in &mut self.workspaces {
+            ws.end_huddle();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

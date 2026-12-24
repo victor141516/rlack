@@ -20,6 +20,8 @@
   <string>@VERSION@</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>rlack uses the microphone for you to talk in huddles.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

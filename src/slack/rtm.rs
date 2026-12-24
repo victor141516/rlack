@@ -210,6 +210,7 @@ fn parse(value: &Value) -> Option<Rtm> {
             channel: text(&value["channel_id"]),
             from: text(&value["sender_user_id"]),
         },
+        "huddle_invite_cancel" => Rtm::HuddleUninvite(text(&value["channel_id"])),
         "channel_section_upserted"
         | "channel_section_deleted"
         | "channel_section_reset"

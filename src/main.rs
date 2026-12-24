@@ -7,6 +7,7 @@ mod app;
 mod auth;
 mod backend;
 mod blockkit;
+mod call;
 mod images;
 mod media;
 mod model;

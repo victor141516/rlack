@@ -310,6 +310,7 @@ pub struct Workspace {
     pub muted: bool,
     /// By conversation, the huddles going on.
     huddles: HashMap<String, Huddle>,
+    calls: huddles::Calls,
     /// By conversation: what the apps' DMs opened offer.
     pub homes: HashMap<String, crate::blockkit::AppHome>,
     pub pane: Pane,
@@ -414,6 +415,7 @@ impl Workspace {
             // Snapshots are taken without disturbing.
             muted: crate::snapshot::enabled(),
             huddles: HashMap::new(),
+            calls: huddles::Calls::default(),
             homes: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
@@ -1742,6 +1744,7 @@ impl Workspace {
         for event in events {
             self.apply(event, ctx);
         }
+        self.tick_huddles(ctx);
         changed
     }
 
@@ -2102,6 +2105,7 @@ impl Workspace {
                 self.conn = state;
             }
             Event::Error(error) => self.toast(error, ctx),
+            Event::HuddleOpened { channel, room } => self.huddle_opened(&channel, room, ctx),
             Event::Staged { key, files } => {
                 show_previews(&files, ctx);
                 self.staged.entry(key.clone()).or_default().extend(files);
@@ -2530,6 +2534,7 @@ impl Workspace {
             Rtm::SectionsChanged => self.backend.send(Command::LoadSections),
             Rtm::Huddle { channel, huddle } => self.huddle_changed(&channel, huddle),
             Rtm::HuddleInvite { channel, from } => self.huddle_invite(&channel, &from),
+            Rtm::HuddleUninvite(channel) => self.huddle_uninvite(&channel),
             Rtm::MembersChanged(channel) => {
                 if self.members.contains_key(&channel) {
                     self.refresh_members(&channel);

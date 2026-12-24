@@ -55,6 +55,13 @@ fastframe-emoji = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" 
 fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # The window's buttons in rlack's own top bar, as Slack's desktop app has.
 fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+# Huddles: the connection, the voices' codec, echo and noise cancelling, and
+# the control socket's protobuf. WebRTC's 0.17 line, which its authors keep
+# up, is the one known to talk to Chime.
+webrtc = "0.17.4"
+opus = "0.4"
+sonora = "0.3"
+prost = "0.14"
 
 [profile.release]
 opt-level = 3

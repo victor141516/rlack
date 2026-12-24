@@ -385,27 +385,39 @@ fn notify_option(ui: &mut Ui, icon: Icon, title: &str, detail: &str, chosen: boo
     widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Starts a huddle, or joins the one going on, in Slack's own page: green
-/// while someone is in one.
+/// Starts a huddle, or goes into the one there is, or out of it: green while
+/// someone is in one. Its menu has Slack's own page.
 fn huddle_button(ui: &Ui, ws: &Workspace, channel: &str, center: egui::Pos2, actions: &mut Vec<Action>) {
     let button = Rect::from_center_size(center, Vec2::splat(28.0));
     let response = ui.interact(button, ui.scope_id().with(("channel-huddle", channel)), Sense::click());
     let going = ws.huddle(channel);
+    let inside = ws.in_huddle() == Some(channel);
     let label = match going {
+        _ if inside => {
+            ui.painter().rect_filled(button, CornerRadius::same(6), theme::SEND);
+            widgets::paint_icon(ui, Icon::Headphones, center, 17.0, Color32::WHITE);
+            "Leave the huddle".to_owned()
+        }
         Some(huddle) => {
             ui.painter().rect_filled(button, CornerRadius::same(6), theme::SEND);
             widgets::paint_icon(ui, Icon::Headphones, center, 17.0, Color32::WHITE);
             let people: Vec<String> = huddle.participants.iter().map(|user| ws.user_label(user)).collect();
-            format!("Join huddle in the browser: {}", people.join(", "))
+            format!("Join the huddle: {}", people.join(", "))
         }
         None => {
             widgets::paint_icon_button(ui, button, &response, Icon::Headphones, 17.0, theme::MUTED);
-            "Start a huddle in the browser".to_owned()
+            "Start a huddle".to_owned()
         }
     };
-    if widgets::named(response, &label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
-        actions.push(Action::OpenUrl(ws.huddle_link(channel)));
+    let response = widgets::named(response, &label).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+    if response.clicked() {
+        actions.push(if inside { Action::LeaveHuddle } else { Action::JoinHuddle(channel.to_owned()) });
     }
+    egui::Popup::context_menu(&response).width(240.0).show(|ui| {
+        if widgets::icon_menu_item(ui, Some(Icon::ExternalLink), "Huddle in the browser", "", theme::TEXT).clicked() {
+            actions.push(Action::OpenUrl(ws.huddle_link(channel)));
+        }
+    });
 }
 
 /// Starts a search of this conversation in the top bar's search box.

@@ -59,6 +59,9 @@
 //!   then takes the picture: time for messages to come in and notify.
 //! - `RLACK_MCP=47526:token` runs the agents' MCP server on that port with
 //!   that token (snapshots leave the settings' one alone).
+//! - `RLACK_HUDDLE_SOUND=file` keeps what a huddle would play, as 32-bit
+//!   floats at 48 kHz. Snapshots talk in huddles with a beep, and leave the
+//!   microphone and the speakers alone.
 //! - `RLACK_VERSION=0.1.0` checks for updates as if that version were
 //!   running (snapshots don't check otherwise).
 //!
@@ -119,6 +122,43 @@ pub fn size() -> Option<[f32; 2]> {
 
 pub fn enabled() -> bool {
     std::env::var_os("RLACK_SNAPSHOT").is_some()
+}
+
+/// Runs `step` every hundredth of a second until it says it is done.
+fn beat(mut step: impl FnMut() -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        let mut next = std::time::Instant::now();
+        while !step() {
+            next += std::time::Duration::from_millis(10);
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+    });
+}
+
+/// A voice for huddles: a 620 Hz beep, on and off four times a second, at
+/// 48 kHz.
+pub fn hum(voice: std::sync::mpsc::Sender<Vec<f32>>) {
+    let mut at = 0u32;
+    beat(move || {
+        let sample = |at: u32| {
+            let on = (at / 6000).is_multiple_of(2);
+            if on { (at as f32 * 620.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3 } else { 0.0 }
+        };
+        let chunk = (at..at + 480).map(sample).collect();
+        at = (at + 480) % 48_000;
+        voice.send(chunk).is_err()
+    });
+}
+
+/// Takes the sound of a huddle in place of the speakers, for
+/// `RLACK_HUDDLE_SOUND`.
+pub fn record(mut next: impl FnMut() -> f32 + Send + 'static) {
+    use std::io::Write as _;
+    let mut file = std::env::var_os("RLACK_HUDDLE_SOUND").and_then(|path| std::fs::File::create(path).ok());
+    beat(move || {
+        let bytes: Vec<u8> = (0..480).flat_map(|_| next().to_le_bytes()).collect();
+        file.as_mut().is_some_and(|file| file.write_all(&bytes).is_err())
+    });
 }
 
 impl Snapshot {

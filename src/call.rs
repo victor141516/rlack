@@ -1,0 +1,397 @@
+//! A huddle we are in. Slack's huddles are voice meetings of Amazon Chime,
+//! which `rooms.join` lets us into: a control socket ([`signal`]) and a
+//! WebRTC connection ([`media`]) between them and the sound devices
+//! ([`sound`]). Slack counts us in while the media is connected.
+//!
+//! Each call runs on a thread of its own; the interface reads its [`State`]
+//! and gives it orders.
+
+mod media;
+mod signal;
+pub mod sound;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use media::Media;
+use signal::{Signal, Voices, Volumes};
+use sound::{Cleaner, Devices, Microphone, Speaker};
+
+/// The way into a huddle, as `rooms.join` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Room {
+    signaling_url: String,
+    audio_host: String,
+    attendee: String,
+    token: String,
+}
+
+impl Room {
+    /// Slack's `call`.
+    pub fn from_json(call: &Value) -> Option<Self> {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let (meeting, attendee) = (&call["free_willy"]["meeting"], &call["free_willy"]["attendee"]);
+        Some(Self {
+            signaling_url: text(&meeting["MediaPlacement"]["SignalingUrl"])?,
+            audio_host: text(&meeting["MediaPlacement"]["AudioHostUrl"])?,
+            attendee: text(&attendee["AttendeeId"])?,
+            token: text(&attendee["JoinToken"])?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Joining,
+    On(Instant),
+    /// We hung up.
+    Left,
+    /// It failed, or the connection was lost.
+    Lost,
+}
+
+/// How a call is going.
+#[derive(Clone, Debug, PartialEq)]
+pub struct State {
+    pub phase: Phase,
+    pub muted: bool,
+    /// The people talking now, and those muted, by id: the others, not us.
+    pub talking: HashSet<String>,
+    pub silent: HashSet<String>,
+    pub self_talking: bool,
+    /// What is wrong: why it was lost, or a device that can't be used.
+    pub trouble: Option<String>,
+}
+
+enum Order {
+    Mute(bool),
+    Use(Devices),
+    HangUp,
+}
+
+pub struct Call {
+    pub channel: String,
+    state: Shared,
+    orders: mpsc::UnboundedSender<Order>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct Shared {
+    state: Arc<Mutex<State>>,
+    ctx: egui::Context,
+}
+
+impl Shared {
+    fn read(&self) -> State {
+        self.state.lock().expect("call").clone()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state.lock().expect("call");
+        let before = state.clone();
+        change(&mut state);
+        if *state != before {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl Call {
+    pub fn start(channel: &str, room: Room, muted: bool, devices: Devices, ctx: egui::Context) -> Result<Self> {
+        let state = State {
+            phase: Phase::Joining,
+            muted,
+            talking: HashSet::new(),
+            silent: HashSet::new(),
+            self_talking: false,
+            trouble: None,
+        };
+        let state = Shared { state: Arc::new(Mutex::new(state)), ctx };
+        let (orders, incoming) = mpsc::unbounded_channel();
+        let shared = state.clone();
+        let thread = std::thread::Builder::new().name("huddle".to_owned()).spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => return log::error!("huddle: {error}"),
+            };
+            let ended = runtime.block_on(run(&room, devices, incoming, &shared));
+            shared.change(|state| match ended {
+                Ok(()) => state.phase = Phase::Left,
+                Err(error) => {
+                    log::warn!("huddle: {error:#}");
+                    state.phase = Phase::Lost;
+                    state.trouble = Some(format!("{error:#}"));
+                }
+            });
+        })?;
+        Ok(Self { channel: channel.to_owned(), state, orders, thread: Some(thread) })
+    }
+
+    pub fn state(&self) -> State {
+        self.state.read()
+    }
+
+    pub fn mute(&self, on: bool) {
+        let _ = self.orders.send(Order::Mute(on));
+    }
+
+    pub fn use_devices(&self, devices: Devices) {
+        let _ = self.orders.send(Order::Use(devices));
+    }
+
+    pub fn hang_up(&self) {
+        let _ = self.orders.send(Order::HangUp);
+    }
+
+    /// Hangs up and waits a moment for it, before rlack closes: the others
+    /// would keep seeing us there.
+    pub fn end(mut self) {
+        self.hang_up();
+        let Some(thread) = self.thread.take() else { return };
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.hang_up();
+    }
+}
+
+/// Whose each voice of the meeting is, and how it is. The server only tells
+/// what changes.
+#[derive(Default)]
+struct People {
+    users: HashMap<u32, String>,
+    muted: HashMap<u32, bool>,
+    volumes: HashMap<u32, u32>,
+    /// When each was last loud.
+    spoke: HashMap<u32, Instant>,
+}
+
+impl People {
+    fn learn(&mut self, voices: &Voices) {
+        for voice in &voices.streams {
+            let id = voice.stream();
+            if voice.dropped() {
+                self.users.remove(&id);
+                self.muted.remove(&id);
+                self.volumes.remove(&id);
+                self.spoke.remove(&id);
+                continue;
+            }
+            if let Some(user) = voice.external_user_id().rsplit('-').find(|part| part.starts_with(['U', 'W'])) {
+                self.users.insert(id, user.to_owned());
+            }
+            if let Some(muted) = voice.muted {
+                self.muted.insert(id, muted);
+            }
+        }
+    }
+
+    fn silent(&self) -> HashSet<String> {
+        let muted = self.muted.iter().filter(|(_, muted)| **muted);
+        muted.filter_map(|(id, _)| self.users.get(id).cloned()).collect()
+    }
+
+    fn hear(&mut self, volumes: &Volumes) {
+        for state in &volumes.states {
+            if let Some(volume) = state.volume {
+                self.volumes.insert(state.stream(), volume);
+            }
+        }
+    }
+
+    fn talking(&mut self, now: Instant) -> HashSet<String> {
+        for (&id, &volume) in &self.volumes {
+            if volume < QUIET && !self.muted.get(&id).is_some_and(|muted| *muted) {
+                self.spoke.insert(id, now);
+            }
+        }
+        let talking = self.spoke.iter().filter(|(_, at)| now.duration_since(**at) < PAUSE);
+        talking.filter_map(|(id, _)| self.users.get(id).cloned()).collect()
+    }
+}
+
+/// How far under the loudest there is, in decibels, stops being talking.
+const QUIET: u32 = 42;
+/// The silences between words are talking too.
+const PAUSE: Duration = Duration::from_millis(700);
+
+/// Waits for the call to be hung up, minding the other orders.
+async fn hung_up(orders: &mut mpsc::UnboundedReceiver<Order>, devices: &mut Devices, state: &Shared) {
+    loop {
+        match orders.recv().await {
+            Some(Order::Mute(on)) => state.change(|state| state.muted = on),
+            Some(Order::Use(chosen)) => *devices = chosen,
+            Some(Order::HangUp) | None => return,
+        }
+    }
+}
+
+async fn run(
+    room: &Room,
+    mut devices: Devices,
+    mut orders: mpsc::UnboundedReceiver<Order>,
+    state: &Shared,
+) -> Result<()> {
+    let cleaner = Arc::new(Cleaner::new());
+    let speaker = Speaker::new(cleaner.clone());
+    let muted = state.read().muted;
+    let connecting = async {
+        let mut signal = Signal::connect(room).await?;
+        let relay = signal.join().await?;
+        let media = Media::connect(room, &mut signal, relay, muted, speaker.clone()).await?;
+        anyhow::Ok((signal, media))
+    };
+    let (mut signal, media) = tokio::select! {
+        connected = tokio::time::timeout(Duration::from_secs(40), connecting) => connected.context("it takes too long")??,
+        () = hung_up(&mut orders, &mut devices, state) => return Ok(()),
+    };
+    let ended = talk(&mut signal, &media, &speaker, cleaner, devices, orders, state).await;
+    if let Err(error) = signal.leave().await {
+        log::debug!("leaving the huddle: {error:#}");
+    }
+    media.close().await;
+    ended
+}
+
+/// The call itself, until someone ends it.
+async fn talk(
+    signal: &mut Signal,
+    media: &Media,
+    speaker: &Arc<Speaker>,
+    cleaner: Arc<Cleaner>,
+    mut devices: Devices,
+    mut orders: mpsc::UnboundedReceiver<Order>,
+    state: &Shared,
+) -> Result<()> {
+    let (frames, mut voice) = mpsc::unbounded_channel();
+    let muted = state.read().muted;
+    let mut microphone = Microphone::new(cleaner, muted, frames)?;
+    signal.mute(muted).await?;
+    // The playing stream, kept for as long as it is to play.
+    let mut playing = None;
+    let mut open = |microphone: &mut Microphone, devices: &Devices| {
+        playing = None;
+        let heard = speaker.open(devices.speaker.as_deref()).map(|stream| playing = stream);
+        let trouble = match (microphone.open(devices.microphone.as_deref()), heard) {
+            (Err(error), _) => Some(format!("Nobody hears you: {error:#}")),
+            (_, Err(error)) => Some(format!("You can't hear anybody: {error:#}")),
+            _ => None,
+        };
+        if let Some(trouble) = &trouble {
+            log::warn!("huddle: {trouble}");
+        }
+        state.change(|state| state.trouble = trouble);
+    };
+    open(&mut microphone, &devices);
+    state.change(|state| state.phase = Phase::On(Instant::now()));
+
+    let mut people = People::default();
+    let mut spoke: Option<Instant> = None;
+    let mut ping = tokio::time::interval(Duration::from_secs(10));
+    let mut look = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            order = orders.recv() => match order {
+                Some(Order::Mute(on)) => {
+                    microphone.muted.store(on, std::sync::atomic::Ordering::Relaxed);
+                    signal.mute(on).await?;
+                    state.change(|state| state.muted = on);
+                }
+                Some(Order::Use(chosen)) => {
+                    devices = chosen;
+                    open(&mut microphone, &devices);
+                }
+                Some(Order::HangUp) | None => return Ok(()),
+            },
+            Some(frame) = voice.recv() => media.say(frame).await?,
+            frame = signal.next() => {
+                let frame = frame?;
+                if let Some(voices) = &frame.voices {
+                    people.learn(voices);
+                    state.change(|state| state.silent = people.silent());
+                }
+                if let Some(volumes) = &frame.volumes {
+                    people.hear(volumes);
+                }
+            }
+            _ = ping.tick() => signal.ping().await?,
+            _ = look.tick() => {
+                let now = Instant::now();
+                if microphone.talking() {
+                    spoke = Some(now);
+                }
+                state.change(|state| {
+                    state.talking = people.talking(now);
+                    state.self_talking = !state.muted && spoke.is_some_and(|at| now.duration_since(at) < PAUSE);
+                });
+                // Unplugged: on to another.
+                if microphone.lost() | speaker.lost() {
+                    open(&mut microphone, &devices);
+                }
+            }
+            () = media.lost() => anyhow::bail!("the connection was lost"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signal::{Voice, Volume};
+    use super::*;
+
+    fn voice(stream: u32, user: Option<&str>, muted: Option<bool>) -> Voice {
+        let external_user_id = user.map(|user| format!("T0CUUBJE9JL-R0CV7U54E68-{user}"));
+        Voice { stream: Some(stream), muted, external_user_id, dropped: None }
+    }
+
+    fn set(users: &[&str]) -> HashSet<String> {
+        users.iter().map(|&user| user.to_owned()).collect()
+    }
+
+    #[test]
+    fn voices_have_people_and_some_are_muted() {
+        let mut people = People::default();
+        people.learn(&Voices { streams: vec![voice(1, Some("U1"), Some(false)), voice(2, Some("W2"), Some(true))] });
+        assert_eq!(people.silent(), set(&["W2"]));
+        // Later ones say no name.
+        people.learn(&Voices { streams: vec![voice(1, None, Some(true)), voice(2, None, Some(false))] });
+        assert_eq!(people.silent(), set(&["U1"]));
+        let hear = |people: &mut People, volumes: &[(u32, u32)]| {
+            let volume = |&(stream, volume): &(u32, u32)| Volume { stream: Some(stream), volume: Some(volume) };
+            people.hear(&Volumes { states: volumes.iter().map(volume).collect() });
+        };
+        let start = Instant::now();
+        hear(&mut people, &[(1, 10), (2, 20), (3, 5)]);
+        assert_eq!(people.talking(start), set(&["W2"]));
+        // As loud as before, so nothing said about it.
+        hear(&mut people, &[(3, 6)]);
+        assert_eq!(people.talking(start + PAUSE), set(&["W2"]));
+        hear(&mut people, &[(2, 80)]);
+        assert_eq!(people.talking(start + PAUSE * 3 / 2), set(&["W2"]), "between words");
+        assert!(people.talking(start + PAUSE * 2).is_empty());
+        people.learn(&Voices { streams: vec![Voice { dropped: Some(true), ..voice(1, None, None) }] });
+        assert!(people.silent().is_empty() && !people.users.contains_key(&1));
+    }
+
+    #[test]
+    fn a_room_needs_all_of_its_way_in() {
+        let call = serde_json::json!({ "call_id": "R1", "free_willy": {
+            "meeting": { "MediaPlacement": { "SignalingUrl": "wss://a", "AudioHostUrl": "b:3478" } },
+            "attendee": { "AttendeeId": "c", "JoinToken": "d" },
+        }});
+        assert!(Room::from_json(&call).is_some_and(|room| room.signaling_url == "wss://a" && room.token == "d"));
+        assert_eq!(Room::from_json(&serde_json::json!({ "call_id": "R1" })), None);
+    }
+}

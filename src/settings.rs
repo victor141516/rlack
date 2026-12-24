@@ -11,6 +11,8 @@ pub struct Settings {
     /// The release "Skip this version" chose not to be offered again.
     pub skipped_version: Option<String>,
     pub agents: Agents,
+    /// The devices huddles use.
+    pub huddles: crate::call::sound::Devices,
 }
 
 /// AI agents' access to the open workspaces (the MCP server).

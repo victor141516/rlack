@@ -15,6 +15,7 @@ pub mod files;
 pub mod format;
 pub mod forms;
 pub mod forward;
+pub mod huddle;
 pub mod login;
 pub mod members;
 pub mod message;
@@ -73,6 +74,9 @@ pub enum Action {
     Edit { channel: String, ts: String, text: String, mentions: Vec<(String, String)> },
     Delete { channel: String, ts: String },
     OpenUrl(String),
+    /// Goes into a conversation's huddle, starting one if there is none.
+    JoinHuddle(String),
+    LeaveHuddle,
     Typing { channel: String, thread_ts: Option<String> },
     Picker(PickerTarget, egui::Pos2),
     /// Opens the conversation with these people.
@@ -231,6 +235,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut app_actions = Vec::new();
     rail::show(ui, app, rail_rect, &mut app_actions);
 
+    let cards = huddle::Card::all(app);
     let active = app.active;
     let ws = &mut app.workspaces[active];
     let mut view = std::mem::take(&mut ws.view);
@@ -253,7 +258,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     match ws.status.clone() {
         Status::Booting => loading(&mut child, ws),
         Status::Failed { error, auth } => failed(&mut child, ws, active, &error, auth, &mut app_actions),
-        Status::Ready => workspace(&mut child, ws, &mut view, &mut actions, &mut app_actions),
+        Status::Ready => workspace(&mut child, ws, &mut view, &cards, &mut actions, &mut app_actions),
     }
     ui.painter().rect_stroke(
         container,
@@ -433,13 +438,17 @@ fn workspace(
     ui: &mut Ui,
     ws: &Workspace,
     view: &mut ViewState,
+    cards: &[huddle::Card],
     actions: &mut Vec<Action>,
     app_actions: &mut Vec<AppAction>,
 ) {
     if view.sidebar == view::SidebarMode::Activity {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(theme::MAIN_BG).corner_radius(CornerRadius::same(8)))
-            .show(ui, |ui| activity::show(ui, ws, view, actions));
+            .show(ui, |ui| {
+                huddle::show(ui, cards, app_actions);
+                activity::show(ui, ws, view, actions);
+            });
         return;
     }
     egui::Panel::left("sidebar")
@@ -452,9 +461,12 @@ fn workspace(
             ne: 0,
             se: 0,
         }))
-        .show(ui, |ui| match view.sidebar {
-            view::SidebarMode::Files => files::sidebar(ui, ws, view, actions),
-            _ => sidebar::show(ui, ws, view, actions, app_actions),
+        .show(ui, |ui| {
+            huddle::show(ui, cards, app_actions);
+            match view.sidebar {
+                view::SidebarMode::Files => files::sidebar(ui, ws, view, actions),
+                _ => sidebar::show(ui, ws, view, actions, app_actions),
+            }
         });
     if let Some(user) = view.profile.clone() {
         side_panel(ui, |ui| profile::panel(ui, ws, view, &user, actions));
@@ -708,6 +720,8 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         }
         Action::SetNotify { channel, notify } => ws.set_notify(&channel, notify),
         Action::Mute { channel, on } => ws.set_muted(&channel, on),
+        Action::JoinHuddle(channel) => ws.join_huddle(&channel),
+        Action::LeaveHuddle => ws.leave_huddle(),
         Action::MoreResults => ws.more_results(),
         Action::ListFiles(query) => ws.list_files(query),
         Action::MoreFiles => ws.more_files(),

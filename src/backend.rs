@@ -24,6 +24,8 @@ use crate::slack::api::{self, Client};
 use crate::workspace::commands::Reply;
 
 pub enum Command {
+    /// Opens a conversation's huddle for us, starting it if there is none.
+    JoinHuddle(String),
     LoadHistory { channel: String, before: Option<String> },
     LoadReplies { channel: String, thread_ts: String },
     Send {
@@ -409,6 +411,8 @@ pub enum CustomEmoji {
 }
 
 pub enum Event {
+    /// The way into the huddle asked for, or why there is none.
+    HuddleOpened { channel: String, room: Result<crate::call::Room, String> },
     Booted(Box<Boot>),
     BootFailed { error: String, auth: bool },
     Emoji(HashMap<String, CustomEmoji>),
@@ -615,6 +619,8 @@ pub enum Rtm {
     Huddle { channel: String, huddle: Huddle },
     /// Someone calls you to a huddle.
     HuddleInvite { channel: String, from: String },
+    /// They don't any more.
+    HuddleUninvite(String),
     Archived { channel: String, on: bool },
 }
 
@@ -1813,6 +1819,13 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                     error: format!("{error:#}"),
                 }),
             }
+        }
+        Command::JoinHuddle(channel) => {
+            let answer = client.call("rooms.join", &[("channel_id", channel.as_str()), ("regions", "")]).await;
+            let room = answer.map_err(|error| format!("{error:#}")).and_then(|value| {
+                crate::call::Room::from_json(&value["call"]).ok_or_else(|| "Slack gave no way into it".to_owned())
+            });
+            events.emit(Event::HuddleOpened { channel, room });
         }
         // Some conversations have neither: nothing to tell.
         Command::LoadPins(channel) => match client.call("pins.list", &[("channel", channel.as_str())]).await {

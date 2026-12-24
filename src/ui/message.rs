@@ -458,10 +458,10 @@ fn huddle_line(ui: &mut Ui, ws: &Workspace, channel: &str, huddle: &crate::model
             let more = format!("+{}", people.len() - SHOWN);
             ui.label(egui::RichText::new(more).font(theme::regular(13.0)).color(theme::MUTED));
         }
-        if !huddle.over {
+        if !huddle.over && ws.in_huddle() != Some(channel) {
             ui.add_space(4.0);
-            if widgets::outline_button(ui, "Join in the Browser").clicked() {
-                actions.push(Action::OpenUrl(ws.huddle_link(channel)));
+            if widgets::outline_button(ui, "Join").clicked() {
+                actions.push(Action::JoinHuddle(channel.to_owned()));
             }
         }
     });
