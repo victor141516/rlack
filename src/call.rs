@@ -109,7 +109,7 @@ impl Shared {
         let before = state.clone();
         change(&mut state);
         if *state != before {
-            self.ctx.request_repaint();
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 }
@@ -190,6 +190,11 @@ impl Drop for Call {
     fn drop(&mut self) {
         self.hang_up();
     }
+}
+
+/// The huddle's own window, where the videos show.
+pub fn window() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("huddle")
 }
 
 /// Slack's id for the person in `<team>-<room>-<user>`.
@@ -420,7 +425,7 @@ impl Talk<'_> {
                     }
                     if let Some(data) = &frame.data {
                         data.messages.iter().for_each(|message| hear_app(message, &mut inks));
-                        state.ctx.request_repaint();
+                        state.ctx.request_repaint_of(window());
                     }
                     if let Some(answer) = frame.subscribe_ack {
                         media.answer(answer).await?;

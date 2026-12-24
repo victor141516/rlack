@@ -79,6 +79,7 @@ pub struct App {
     /// Desktop notifications; snapshots show none unless `RLACK_NOTIFY`.
     notifier: Option<crate::notifications::Notifier>,
     pub agents: crate::agent::Agents,
+    pub huddle_window: crate::ui::huddle_window::Link,
 }
 
 impl App {
@@ -107,6 +108,7 @@ impl App {
             notifier: (!crate::snapshot::enabled() || std::env::var_os("RLACK_NOTIFY").is_some())
                 .then(|| crate::notifications::Notifier::start(cc.egui_ctx.clone())),
             agents,
+            huddle_window: Default::default(),
         };
         for creds in auth::load() {
             app.add(creds, &cc.egui_ctx);
@@ -297,6 +299,12 @@ impl App {
             }
             HuddleAction::Join => ws.join_huddle(&channel),
             HuddleAction::Mute(on) => ws.mute_huddle(on),
+            // Open, but behind others or minimized.
+            HuddleAction::Window(true) if ws.huddle_window() => {
+                let window = crate::call::window();
+                ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+            }
             HuddleAction::Window(open) => ws.show_huddle_window(open),
             HuddleAction::Leave => ws.leave_huddle(),
             HuddleAction::Dismiss => ws.dismiss_invite(),

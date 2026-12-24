@@ -52,7 +52,8 @@
 //!   from the one point to the other, `type:text` types, `key:ctrl+Enter`
 //!   presses, `copy` and `paste` copy and paste (without the system's
 //!   clipboard), `scroll:-300` turns the wheel, `wait:3` waits that many
-//!   seconds, and `;` runs several in turn.
+//!   seconds, `huddle` gives the next ones to the huddle's own window and
+//!   `main` to the main one again, and `;` runs several in turn.
 //! - `RLACK_SAVE_DRAFTS=1` lets the composers' text go to Slack as drafts
 //!   (snapshots keep it to themselves otherwise).
 //! - `RLACK_NOTIFY=1` shows desktop notifications (snapshots show none
@@ -102,9 +103,9 @@ pub struct Snapshot {
     saved_menu: Option<Option<String>>,
     /// `RLACK_KEYS` and `RLACK_CLICK`, each a frame's input, the next
     /// last.
-    inputs: Vec<Vec<egui::Event>>,
+    inputs: Vec<Input>,
     /// The input for the next frame.
-    press: Vec<egui::Event>,
+    press: Input,
     /// When the last input went in.
     pressed_at: f64,
     /// `RLACK_SAVE_DRAFTS`: the composers' text goes to Slack.
@@ -114,6 +115,13 @@ pub struct Snapshot {
     settled_since: Option<f64>,
     requested: bool,
     done: Arc<AtomicBool>,
+}
+
+/// What a window gets in a frame.
+#[derive(Default)]
+struct Input {
+    window: egui::ViewportId,
+    events: Vec<egui::Event>,
 }
 
 pub fn size() -> Option<[f32; 2]> {
@@ -182,7 +190,7 @@ impl Snapshot {
             saved_item: None,
             saved_menu: None,
             inputs: inputs(),
-            press: Vec::new(),
+            press: Input::default(),
             pressed_at: 0.0,
             save_drafts: std::env::var_os("RLACK_SAVE_DRAFTS").is_some(),
             hold: std::env::var("RLACK_HOLD").ok().and_then(|secs| secs.parse().ok()).unwrap_or(1.5),
@@ -371,15 +379,16 @@ impl Snapshot {
         // Half a second apart, for a dialog just opened to be drawn.
         if loaded && thread_ready && !self.inputs.is_empty() {
             if now - self.pressed_at >= 0.5
-                && let Some(events) = self.inputs.pop()
+                && let Some(input) = self.inputs.pop()
             {
-                self.press = events;
-                for event in &mut self.press {
+                self.press = input;
+                for event in &mut self.press.events {
                     if let egui::Event::Paste(text) = event {
                         *text = ui::textmenu::copied_text(ctx).unwrap_or_default();
                     }
                 }
                 self.pressed_at = now;
+                ctx.request_repaint_of(self.press.window);
             }
             self.settled_since = None;
             ctx.request_repaint();
@@ -392,12 +401,16 @@ impl Snapshot {
     /// Before a frame: the key press or click `RLACK_KEYS` or
     /// `RLACK_CLICK` has next.
     pub fn input(&mut self, raw: &mut egui::RawInput) {
-        if !self.press.is_empty() {
+        // The huddle's window may be drawn inside the main one.
+        if self.press.window != raw.viewport_id && raw.viewports.contains_key(&self.press.window) {
+            return;
+        }
+        if !self.press.events.is_empty() {
             // The window is never brought to the front, and some keys only
             // count with it there.
             raw.focused = true;
         }
-        raw.events.append(&mut self.press);
+        raw.events.append(&mut self.press.events);
     }
 
     fn settle(&mut self, now: f64, ready: bool, ctx: &egui::Context) {
@@ -440,7 +453,7 @@ impl Snapshot {
 
 /// The frames of input `RLACK_KEYS` and `RLACK_CLICK` ask for, the first
 /// last.
-fn inputs() -> Vec<Vec<egui::Event>> {
+fn inputs() -> Vec<Input> {
     let mut inputs: Vec<Vec<egui::Event>> = std::env::var("RLACK_KEYS")
         .map(|keys| {
             keys.split(',')
@@ -449,6 +462,8 @@ fn inputs() -> Vec<Vec<egui::Event>> {
                 .collect()
         })
         .unwrap_or_default();
+    // From which input on each window gets them.
+    let mut windows = vec![(0, egui::ViewportId::ROOT)];
     let point = |at: &str| {
         let (x, y) = at.split_once(',')?;
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
@@ -461,10 +476,14 @@ fn inputs() -> Vec<Vec<egui::Event>> {
     };
     for step in std::env::var("RLACK_CLICK").unwrap_or_default().split(';').filter(|step| !step.trim().is_empty()) {
         let (kind, at) = match step.trim() {
-            step @ ("copy" | "paste") => (step, ""),
+            step @ ("copy" | "paste" | "huddle" | "main") => (step, ""),
             step => step.split_once(':').unwrap_or(("left", step)),
         };
         match kind {
+            "huddle" | "main" => {
+                let window = if kind == "huddle" { crate::call::window() } else { egui::ViewportId::ROOT };
+                windows.push((inputs.len(), window));
+            }
             "copy" => inputs.push(vec![egui::Event::Copy]),
             "paste" => inputs.push(vec![egui::Event::Paste(String::new())]),
             "drag" => {
@@ -506,8 +525,8 @@ fn inputs() -> Vec<Vec<egui::Event>> {
             _ => log::warn!("RLACK_CLICK: unknown step {step}"),
         }
     }
-    inputs.reverse();
-    inputs
+    let window = |at| windows.iter().rfind(|(from, _)| *from <= at).map(|(_, window)| *window).unwrap_or_default();
+    inputs.into_iter().enumerate().map(|(at, events)| Input { window: window(at), events }).rev().collect()
 }
 
 fn key_press((modifiers, key): (egui::Modifiers, egui::Key)) -> Vec<egui::Event> {

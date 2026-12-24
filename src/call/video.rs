@@ -285,7 +285,7 @@ fn decode(
         match decoder.decode(&picture) {
             Ok(Some(picture)) => {
                 feed.put(crate::media::image(&picture));
-                ctx.request_repaint();
+                ctx.request_repaint_of(super::window());
             }
             Ok(None) => {}
             Err(error) => {

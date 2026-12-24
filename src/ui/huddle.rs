@@ -21,6 +21,7 @@ pub enum HuddleAction {
     Dismiss,
 }
 
+#[derive(PartialEq)]
 pub struct Person {
     pub id: String,
     pub label: String,
@@ -30,6 +31,7 @@ pub struct Person {
 }
 
 /// The huddle you are in.
+#[derive(PartialEq)]
 pub struct Going {
     /// The workspace, by its place in the rail.
     pub at: usize,
@@ -203,13 +205,13 @@ fn going(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>) {
     if let Some(trouble) = &card.trouble {
         ui.add(egui::Label::new(egui::RichText::new(trouble).font(theme::regular(13.0)).color(theme::DANGER)).wrap());
     }
-    controls(ui, card, actions, |_| {});
+    controls(ui, card, false, actions, |_| {});
     actions.extend(chosen.map(|action| AppAction::Huddle(card.at, String::new(), action)));
 }
 
-/// Mute, the devices, the huddle's window and hanging up, in a row after
-/// `first`.
-pub fn controls(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>, first: impl FnOnce(&mut Ui)) {
+/// Mute, the devices, the huddle's window unless this is it (`own`), and
+/// hanging up, in a row after `first`.
+pub fn controls(ui: &mut Ui, card: &Going, own: bool, actions: &mut Vec<AppAction>, first: impl FnOnce(&mut Ui)) {
     let mut chosen = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -226,8 +228,12 @@ pub fn controls(ui: &mut Ui, card: &Going, actions: &mut Vec<AppAction>, first: 
         let more = widgets::icon_button(ui, Icon::Settings, 17.0, 30.0, theme::MUTED, "Microphone and speaker");
         let menu = Popup::menu(&more).width(380.0).show(|ui| devices_menu(ui, more.id, &card.link));
         actions.extend(menu.and_then(|menu| menu.inner));
-        if !card.window {
-            let label = "Open its window, with cameras and shared screens";
+        if !own {
+            let label = if card.window {
+                "Go to its window"
+            } else {
+                "Open its window, with cameras and shared screens"
+            };
             if widgets::icon_button(ui, Icon::Enlarge, 16.0, 30.0, theme::MUTED, label).clicked() {
                 chosen = Some(HuddleAction::Window(true));
             }

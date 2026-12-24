@@ -1,8 +1,12 @@
 //! The window of the huddle you are in: people with their cameras, and the
 //! screens they share. A click on one enlarges it, beside the rest; a screen
 //! can be drawn on if whoever shares it allows it.
+//!
+//! It is drawn apart from the main window: a video repaints this one alone,
+//! and either goes on while the other is minimized.
 
 use std::hash::{Hash as _, Hasher as _};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::epaint::{CubicBezierShape, PathStroke};
@@ -74,8 +78,31 @@ fn drawing_id() -> Id {
     Id::unique("huddle pencil")
 }
 
+/// What the main window and the huddle's tell each other.
+#[derive(Clone, Default)]
+pub struct Link(Arc<Mutex<Shared>>);
+
+#[derive(Default)]
+struct Shared {
+    going: Option<Going>,
+    actions: Vec<AppAction>,
+    strokes: Vec<(Video, ink::Stroke)>,
+}
+
 /// The window, while the huddle of some workspace has it open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    let link = app.huddle_window.clone();
+    let (actions, strokes) = {
+        let mut shared = link.0.lock().expect("huddle window");
+        (std::mem::take(&mut shared.actions), std::mem::take(&mut shared.strokes))
+    };
+    if let Some(ws) = app.workspaces.iter().find(|ws| ws.huddle_window()) {
+        strokes.iter().for_each(|(video, stroke)| ws.draw_on_screen(video, *stroke));
+    }
+    if !strokes.is_empty() {
+        ctx.request_repaint_of(crate::call::window());
+    }
+    app.apply(actions, ctx);
     let Some(at) = app.workspaces.iter().position(Workspace::huddle_window) else {
         // The next one starts anew.
         ctx.data_mut(|data| {
@@ -85,32 +112,40 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let Some(going) = Going::of(at, &app.workspaces[at]) else { return };
+    let title = format!("Huddle in {} - rlack", going.place);
+    let id = crate::call::window();
+    {
+        let mut shared = link.0.lock().expect("huddle window");
+        if shared.going.as_ref() != Some(&going) {
+            shared.going = Some(going);
+            ctx.request_repaint_of(id);
+        }
+    }
     let builder = egui::ViewportBuilder::default()
         .with_active(!crate::snapshot::enabled())
-        .with_title(format!("Huddle in {} - rlack", going.place))
+        .with_title(title)
         .with_app_id("rlack")
         .with_icon(theme::app_icon())
         .with_inner_size([960.0, 640.0])
         .with_min_inner_size([420.0, 320.0]);
-    let mut actions = Vec::new();
-    let mut strokes = Vec::new();
-    let id = egui::ViewportId::from_hash_of("huddle");
-    let closed = ctx.show_viewport_immediate(id, builder, |ui, _| {
+    ctx.show_viewport_deferred(id, builder, move |ui, _| {
+        let shared = &mut *link.0.lock().expect("huddle window");
+        let Some(going) = &shared.going else { return };
+        let mut strokes = Vec::new();
         let closed = super::closing(ui);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::MAIN_BG);
         let foot = Rect::from_min_max(pos2(full.left(), full.bottom() - BAR), full.max);
-        let screen = stage(ui, &going, Rect::from_min_max(full.min, foot.right_top()).shrink(GAP), &mut strokes);
-        bar(ui, &going, screen, foot, &mut actions);
-        closed
+        let screen = stage(ui, going, Rect::from_min_max(full.min, foot.right_top()).shrink(GAP), &mut strokes);
+        bar(ui, going, screen, foot, &mut shared.actions);
+        if closed {
+            shared.actions.push(AppAction::Huddle(going.at, String::new(), HuddleAction::Window(false)));
+        }
+        shared.strokes.extend(strokes.into_iter().map(|(video, stroke)| (video.clone(), stroke)));
+        if !shared.actions.is_empty() || !shared.strokes.is_empty() {
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
     });
-    for (video, stroke) in strokes {
-        app.workspaces[at].draw_on_screen(video, stroke);
-    }
-    if closed {
-        actions.push(AppAction::Huddle(at, String::new(), HuddleAction::Window(false)));
-    }
-    app.apply(actions, ctx);
 }
 
 /// The place, the pencil for the enlarged `screen` and the controls.
@@ -127,7 +162,7 @@ fn bar(ui: &mut Ui, going: &Going, screen: Option<&Video>, rect: Rect, actions: 
         }
         let width = if screen.is_some() { 224.0 } else { 184.0 };
         ui.add_space((ui.available_width() - width).max(0.0));
-        super::huddle::controls(ui, going, actions, |ui| {
+        super::huddle::controls(ui, going, true, actions, |ui| {
             if let Some(screen) = screen {
                 pencil(ui, screen);
             }
