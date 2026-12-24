@@ -1476,7 +1476,7 @@ impl Call {
                         None => ws.user_label(id),
                     };
                     let (text, mentions) = markup::composed(&text, &name);
-                    let previous = ws.composer_text(&channel, thread_ts).to_owned();
+                    let previous = crate::richtext::readable(ws.composer_text(&channel, thread_ts));
                     if !previous.is_empty() && previous != text && !replace {
                         return Written::Taken(previous);
                     }

@@ -2,6 +2,7 @@
 //! and receives), the older `mrkdwn` text, and the composer's text turned
 //! back into `rich_text` the way the web client's editor does.
 
+pub mod doc;
 pub mod html;
 
 use std::ops::Range;
@@ -639,8 +640,20 @@ pub fn decode_entities(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Typed marks mean nothing against a word (`5*3*2`). Where a style starts
+/// or ends inside one, this invisible character (a word joiner) stands
+/// between the two. It isn't sent.
+const EDGE: char = '\u{2060}';
+/// Before a mark that is only a character. Invisible, and not sent either.
+const ESCAPE: char = '\u{2062}';
+
+/// Marked text for others to read, without the invisible characters.
+pub fn readable(marked: &str) -> String {
+    marked.replace([EDGE, ESCAPE], "")
+}
+
 fn is_boundary(c: Option<char>) -> bool {
-    c.is_none_or(|c| c.is_whitespace() || (c.is_ascii_punctuation() && !is_mark(c)))
+    c.is_none_or(|c| c.is_whitespace() || c == EDGE || (c.is_ascii_punctuation() && !is_mark(c)))
 }
 
 fn is_mark(c: char) -> bool {
@@ -656,7 +669,12 @@ fn at_edge(neighbour: Option<char>, delimiter: char) -> bool {
 /// The length of the `` `code` `` opening `rest`; typed code stays on its line.
 fn code_length(rest: &str, multiline: bool) -> Option<usize> {
     let body = rest.strip_prefix('`')?;
-    let end = body.find(|c| c == '`' || (!multiline && c == '\n'))?;
+    let mut escaped = false;
+    let end = body.find(|c| {
+        let ends = (c == '`' && !escaped) || (!multiline && c == '\n');
+        escaped = c == ESCAPE;
+        ends
+    })?;
     (end > 0 && body[end..].starts_with('`')).then_some(end + 2)
 }
 
@@ -762,6 +780,17 @@ fn parse_styled(
             continue;
         }
 
+        if mode == Mode::Composer && matches!(c, EDGE | ESCAPE) {
+            i += c.len_utf8();
+            if c == ESCAPE
+                && let Some(literal) = text[i..].chars().next()
+            {
+                buffer.push(literal);
+                i += literal.len_utf8();
+            }
+            continue;
+        }
+
         if c == '`' && let Some(len) = code_length(rest, mode == Mode::Mrkdwn) {
             flush(&mut buffer, out);
             let code = &rest[1..len - 1];
@@ -769,7 +798,7 @@ fn parse_styled(
                 text: if mode == Mode::Mrkdwn {
                     decode_entities(code)
                 } else {
-                    code.to_owned()
+                    readable(code)
                 },
                 style: Style { code: true, ..style },
             });
@@ -923,6 +952,7 @@ fn closing(rest: &str, delimiter: char) -> Option<usize> {
             return None;
         }
         if c == delimiter
+            && prev != Some(ESCAPE)
             && offset > 0
             && prev.is_some_and(|p: char| !p.is_whitespace())
             && at_edge(body[offset + 1..].chars().next(), delimiter)
@@ -1146,34 +1176,8 @@ fn composer_pieces(text: &str) -> Vec<Piece> {
     pieces
 }
 
-/// The formatting typed text will be sent with, for drawing it as it is
-/// typed and telling what the cursor is in. Spans nest; block marks
-/// (code blocks, quotes, list items) come before the inline ones inside.
-pub fn composer_spans(text: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
-    for piece in composer_pieces(text) {
-        let mark = match piece.kind {
-            PieceKind::Text => None,
-            PieceKind::Code => Some(Mark::CodeBlock),
-            PieceKind::Quote => Some(Mark::Quote),
-            PieceKind::List { ordered: true, .. } => Some(Mark::Ordered),
-            PieceKind::List { .. } => Some(Mark::Bullet),
-        };
-        if let Some(mark) = mark {
-            spans.push(Span {
-                mark,
-                outer: piece.outer.clone(),
-                inner: piece.inner.clone(),
-            });
-        }
-        if piece.kind != PieceKind::Code {
-            inline_spans(text, piece.inner, &mut spans);
-        }
-    }
-    spans
-}
-
 /// The inline marks `parse_styled` reads in composer text, with offsets.
+/// Spans nest, the outer first; an address alone is a link with no marks.
 fn inline_spans(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
     let base = range.start;
     let line = &text[range];
@@ -1183,6 +1187,10 @@ fn inline_spans(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
         let c = rest.chars().next().unwrap_or_default();
         let prev = line[..i].chars().next_back();
         let at = base + i;
+        if c == ESCAPE {
+            i += rest.chars().take(2).map(char::len_utf8).sum::<usize>();
+            continue;
+        }
         if c == '`' && let Some(len) = code_length(rest, false) {
             out.push(Span { mark: Mark::Code, outer: at..at + len, inner: at + 1..at + len - 1 });
             i += len;
@@ -1378,18 +1386,99 @@ pub fn composer_text(blocks: &[Block], name: &dyn Fn(&Inline) -> String) -> Stri
     out
 }
 
+/// Marked text being written. A mark that closed against what comes next,
+/// or that opens against what came before, gets an [`EDGE`].
+struct Marker<'a> {
+    out: &'a mut String,
+    /// The marks open, the outer first.
+    open: Vec<char>,
+    /// Where `out` ended when the last mark closed.
+    closed: usize,
+    /// Whitespace held back until the marks before it are closed.
+    pending: String,
+}
+
+impl Marker<'_> {
+    fn text(&mut self, text: &str) {
+        if self.closed == self.out.len()
+            && let Some(mark) = self.out.chars().next_back().filter(|&c| is_mark(c) && c != '`')
+            && text.chars().next().is_some_and(|c| !at_edge(Some(c), mark))
+        {
+            self.out.push(EDGE);
+        }
+        self.out.push_str(text);
+    }
+
+    /// Closes the marks past the first `keep`, then lets the whitespace go.
+    fn close(&mut self, keep: usize) {
+        if keep < self.open.len() {
+            self.out.extend(self.open.drain(keep..).rev());
+            self.closed = self.out.len();
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.text(&pending);
+    }
+
+    fn open(&mut self, mark: char) {
+        if mark != '`' && !at_edge(self.out.chars().next_back(), mark) {
+            self.out.push(EDGE);
+        }
+        self.out.push(mark);
+        self.open.push(mark);
+    }
+}
+
+/// Plain text with an [`ESCAPE`] before what would read as a mark: in the
+/// marks `open`, next to others `used` in the same text.
+fn escaped(text: &str, open: &[char], used: &[char]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev = None;
+    // Where the address being gone over ends: nothing in it is a mark.
+    let mut address = 0;
+    for (at, c) in text.char_indices() {
+        let rest = &text[at + c.len_utf8()..];
+        if is_boundary(prev) && (text[at..].starts_with("https://") || text[at..].starts_with("http://")) {
+            address = at + link_length(&text[at..]).unwrap_or(0);
+        }
+        if at < address {
+            out.push(c);
+            prev = Some(c);
+            continue;
+        }
+        let paired = used.contains(&c) || rest.contains(c);
+        let live = match c {
+            _ if open.contains(&c) => true,
+            '*' | '_' | '~' => paired && at_edge(prev, c) && !rest.starts_with(char::is_whitespace),
+            '`' => paired,
+            '[' => labelled_link(&text[at..]).is_some(),
+            _ => false,
+        };
+        if live {
+            out.push(ESCAPE);
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
 /// Inline elements with their styles as marks. Marks stay open across
 /// elements that share them and hug the text (spaces go outside), so they
 /// read back the same; a line break closes them all.
 fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut String) {
-    let mut open: Vec<char> = Vec::new();
-    // Whitespace held back until the marks before it are closed.
-    let mut pending = String::new();
-    let close_all = |open: &mut Vec<char>, pending: &mut String, out: &mut String| {
-        out.extend(open.drain(..).rev());
-        out.push_str(pending);
-        pending.clear();
+    let marks = |style: Style| {
+        [(style.bold, '*'), (style.italic, '_'), (style.strike, '~'), (style.code, '`')]
+            .into_iter()
+            .filter_map(|(on, mark)| on.then_some(mark))
     };
+    let used: Vec<char> = inlines
+        .iter()
+        .flat_map(|inline| match inline {
+            Inline::Text { style, .. } | Inline::Link { style, .. } => marks(*style),
+            _ => marks(Style::default()),
+        })
+        .collect();
+    let mut marker = Marker { out, open: Vec::new(), closed: usize::MAX, pending: String::new() };
     for inline in inlines {
         let (style, body) = match inline {
             Inline::Text { text, style } => (*style, text.clone()),
@@ -1407,40 +1496,30 @@ fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut S
             // Mentions and emoji carry no marks of their own, and are only
             // text inside code.
             other => {
-                if let Some(code) = open.iter().position(|&mark| mark == '`') {
-                    out.extend(open.drain(code..).rev());
-                }
-                out.push_str(&pending);
-                pending.clear();
+                let code = marker.open.iter().position(|&mark| mark == '`');
+                marker.close(code.unwrap_or(marker.open.len()));
                 match other {
-                    Inline::Broadcast(range) => out.push_str(&format!("@{range}")),
-                    Inline::Emoji { unicode: Some(unicode), .. } => out.push_str(unicode),
-                    Inline::Emoji { name, unicode: None } => out.push_str(&format!(":{name}:")),
-                    reference => out.push_str(&name(reference)),
+                    Inline::Broadcast(range) => marker.text(&format!("@{range}")),
+                    Inline::Emoji { unicode: Some(unicode), .. } => marker.text(unicode),
+                    Inline::Emoji { name, unicode: None } => marker.text(&format!(":{name}:")),
+                    reference => marker.text(&name(reference)),
                 }
                 continue;
             }
         };
-        let wanted: Vec<char> = [
-            (style.bold, '*'),
-            (style.italic, '_'),
-            (style.strike, '~'),
-            (style.code, '`'),
-        ]
-        .into_iter()
-        .filter_map(|(on, mark)| on.then_some(mark))
-        .collect();
+        let wanted: Vec<char> = marks(style).collect();
         for (number, part) in body.split('\n').enumerate() {
             if number > 0 {
-                close_all(&mut open, &mut pending, out);
-                out.push('\n');
+                marker.close(0);
+                marker.out.push('\n');
             }
             let core = part.trim();
             if core.is_empty() {
-                pending.push_str(part);
+                marker.pending.push_str(part);
                 continue;
             }
-            pending.push_str(&part[..part.len() - part.trim_start().len()]);
+            marker.pending.push_str(&part[..part.len() - part.trim_start().len()]);
+            let open = &marker.open;
             let mut keep = open.iter().take_while(|mark| wanted.contains(mark)).count();
             // Nothing opens inside code: close it to open the others.
             if let Some(code) = open[..keep].iter().position(|&mark| mark == '`')
@@ -1448,20 +1527,24 @@ fn marked_text(inlines: &[Inline], name: &dyn Fn(&Inline) -> String, out: &mut S
             {
                 keep = code;
             }
-            out.extend(open.drain(keep..).rev());
-            out.push_str(&pending);
-            pending.clear();
+            marker.close(keep);
             for &mark in &wanted {
-                if !open.contains(&mark) {
-                    out.push(mark);
-                    open.push(mark);
+                if !marker.open.contains(&mark) {
+                    marker.open(mark);
                 }
             }
-            out.push_str(core);
-            pending.push_str(&part[part.trim_end().len()..]);
+            match inline {
+                Inline::Text { .. } if style.code => marker.text(&core.replace('`', &format!("{ESCAPE}`"))),
+                Inline::Text { .. } => {
+                    let core = escaped(core, &marker.open, &used);
+                    marker.text(&core);
+                }
+                _ => marker.text(core),
+            }
+            marker.pending.push_str(&part[part.trim_end().len()..]);
         }
     }
-    close_all(&mut open, &mut pending, out);
+    marker.close(0);
 }
 
 fn inline_json(inlines: &[Inline]) -> Vec<Value> {
@@ -1775,23 +1858,22 @@ mod tests {
     }
 
     #[test]
-    fn spans_follow_the_text() {
-        let text = "*b* `c` [l](https://x.y)\n> q\n  - i\n```\nz\n```";
-        let spans: Vec<(Mark, &str, &str)> = composer_spans(text)
-            .into_iter()
-            .map(|span| (span.mark, &text[span.outer], &text[span.inner]))
-            .collect();
-        assert_eq!(
-            spans,
-            vec![
-                (Mark::Bold, "*b*", "b"),
-                (Mark::Code, "`c`", "c"),
-                (Mark::Link, "[l](https://x.y)", "l"),
-                (Mark::Quote, "> q", "q"),
-                (Mark::Bullet, "  - i", "i"),
-                (Mark::CodeBlock, "```\nz\n```", "z"),
-            ]
-        );
+    fn marks_survive_words_and_literal_ones() {
+        let styled = |text: &str, style: Style| Inline::Text { text: text.into(), style };
+        let plain = |text: &str| styled(text, Style::default());
+        let bold = Style { bold: true, ..Style::default() };
+        let code = Style { code: true, ..Style::default() };
+        for inlines in [
+            vec![plain("ho"), styled("la", bold), plain("mundo")],
+            vec![plain("say *hi* and `x` to snake_case, 5*3*2")],
+            vec![plain("*a "), styled("b*c", bold)],
+            vec![styled("a`b", code)],
+        ] {
+            let marked = composer_text(&[Block::Paragraph(inlines.clone())], &|_| String::new());
+            assert_eq!(from_blocks(to_blocks(&marked, &[], &no_custom).as_array().unwrap()), [Block::Paragraph(inlines)]);
+        }
+        let marked = composer_text(&[Block::Paragraph(vec![plain("ho"), styled("la", bold)])], &|_| String::new());
+        assert_eq!(readable(&marked), "ho*la*");
     }
 
     #[test]

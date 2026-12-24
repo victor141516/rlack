@@ -4,16 +4,17 @@
 
 use std::ops::Range;
 
-use egui::text::{CCursor, CCursorRange};
+use egui::text::CCursor;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke, Ui,
     Vec2, pos2, vec2,
 };
 
 use super::view::{PickerTarget, ScheduleForm, Scheduling, ViewState};
-use super::{Action, attachments, clip, format, schedule, widgets};
+use super::{Action, attachments, format, schedule, textbox, widgets};
 use crate::backend::CustomEmoji;
 use crate::model::{ConvKind, Conversation, Shortcut};
+use crate::richtext::doc::Look;
 use crate::theme::{self, Icon};
 use crate::workspace::{NEW_MESSAGE, Workspace, commands};
 
@@ -59,15 +60,13 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     let staged = ws.staged.get(&spec.key).map_or(&[][..], Vec::as_slice);
 
     // The suggestions are for the word just before the caret.
-    let caret = egui::TextEdit::load_state(ui.ctx(), edit_id)
-        .and_then(|state| state.cursor.char_range())
-        .map(|range| range.primary.index.0);
     let suggestions = {
         let draft = view.draft(&spec.key);
         if draft.dismissed.as_ref().is_some_and(|text| *text == draft.text) {
             Vec::new()
         } else {
-            suggest(ws, &spec.channel, &draft.text[..byte_at(&draft.text, caret)])
+            let before = textbox::read(ui.ctx(), edit_id, &draft.text, |doc, at| doc.slice_str(0..at.end).to_owned());
+            suggest(ws, &spec.channel, &before)
         }
     };
     let mut accept: Option<usize> = None;
@@ -102,7 +101,6 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
         } else {
             send = ui.input_mut(take_enter);
         }
-        clip::paste(ui, ws, edit_id, &draft.text, &mut draft.mentions);
     }
 
     let mut format_request = if focused { format::shortcut(ui) } else { None };
@@ -140,7 +138,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                             .show(ui, |ui| attachments::staged_strip(ui, staged, &spec.key, actions));
                     }
                     if format_bar {
-                        let active = format::active(ui.ctx(), edit_id, &draft.text);
+                        let active = textbox::marks(ui.ctx(), edit_id, &draft.text);
                         Frame::NONE
                             .inner_margin(egui::Margin { left: 6, right: 8, top: 4, bottom: 0 })
                             .show(ui, |ui| {
@@ -157,30 +155,22 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
                                 .max_height(240.0)
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
-                                    let mut layouter = format::layouter;
-                                    let output = egui::TextEdit::multiline(&mut draft.text)
-                                        .id(edit_id)
-                                        .layouter(&mut layouter)
-                                        .frame(Frame::NONE)
-                                        .font(theme::regular(15.0))
-                                        .text_color(theme::TEXT)
-                                        .hint_text(
-                                            egui::RichText::new(&spec.placeholder)
-                                                .font(theme::regular(15.0))
-                                                .color(theme::PLACEHOLDER),
-                                        )
-                                        .desired_rows(1)
-                                        .desired_width(f32::INFINITY)
-                                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
-                                        .show(ui);
-                                    changed = output.response.changed();
-                                    super::textmenu::field(&output.response);
-                                    if let Some(range) = output.cursor_range {
-                                        let end = byte_at(&draft.text, Some(range.primary.index.0));
-                                        let start = draft.text[..token_start(&draft.text[..end])].chars().count();
-                                        let at = output.galley.pos_from_cursor(CCursor::new(start));
-                                        token_at = Some(output.galley_pos + at.min.to_vec2());
-                                    }
+                                    let output = textbox::show(
+                                        ui,
+                                        ws,
+                                        edit_id,
+                                        &spec.placeholder,
+                                        &mut draft.text,
+                                        &mut draft.mentions,
+                                        format_request,
+                                    );
+                                    changed = output.changed;
+                                    let start = textbox::read(ui.ctx(), edit_id, &draft.text, |doc, at| {
+                                        let before = doc.slice_str(0..at.end);
+                                        before[..token_start(before)].chars().count()
+                                    });
+                                    let at = output.galley.pos_from_cursor(CCursor::new(start));
+                                    token_at = Some(output.galley_pos + at.min.to_vec2());
                                 });
                         });
                     // Files can't go to the channel from a thread.
@@ -298,7 +288,6 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     if toggle_bar {
         view.format_bar = !view.format_bar;
     }
-    changed |= format::after(ui, edit_id, &mut view.draft(&spec.key).text, format_request);
 
     // Typing indicator, in the strip under the box.
     let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
@@ -356,8 +345,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
     if view.focus.as_deref() == Some(spec.key.as_str()) {
         view.focus = None;
         ui.memory_mut(|memory| memory.request_focus(edit_id));
-        let end = view.draft(&spec.key).text.chars().count();
-        move_cursor(ui, edit_id, end);
+        textbox::caret_to_end(ui.ctx(), edit_id, &view.draft(&spec.key).text);
     }
 
     if let Some(pos) = open_picker {
@@ -378,9 +366,15 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
         // The word before the caret becomes the suggestion; what follows
         // the caret stays.
         let draft = view.draft(&spec.key);
-        let end = byte_at(&draft.text, caret);
-        let start = token_start(&draft.text[..end]);
-        draft.text.replace_range(start..end, &suggestion.insert);
+        textbox::edit(ui.ctx(), edit_id, &mut draft.text, |doc, at| {
+            let before = doc.slice_str(0..at.end);
+            let start = before[..token_start(before)].chars().count();
+            let style = doc.style_at(at.end);
+            doc.delete(start..at.end);
+            doc.insert(start, &suggestion.insert, Look::of(style));
+            let after = start + suggestion.insert.chars().count();
+            after..after
+        });
         if let Some(shortcut) = &suggestion.shortcut {
             actions.push(Action::RunShortcut(Box::new(shortcut.clone()), None));
         }
@@ -390,8 +384,6 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
             draft.mentions.push(mention.clone());
         }
         draft.suggestion = 0;
-        let after = draft.text[..start + suggestion.insert.len()].chars().count();
-        move_cursor(ui, edit_id, after);
         ui.memory_mut(|memory| memory.request_focus(edit_id));
     }
 
@@ -437,19 +429,14 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
 /// back in the composer.
 pub fn insert(ctx: &egui::Context, view: &mut ViewState, key: &str, text: &str) {
     let edit_id = Id::unique(("composer", key));
-    let mut state = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
-    let draft = view.draft(key);
-    let at = byte_at(&draft.text, state.cursor.char_range().map(|range| range.primary.index.0));
-    let mut piece = String::new();
-    if draft.text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
-        piece.push(' ');
-    }
-    piece.push_str(text);
-    piece.push(' ');
-    draft.text.insert_str(at, &piece);
-    let after = draft.text[..at + piece.len()].chars().count();
-    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(after))));
-    state.store(ctx, edit_id);
+    textbox::edit(ctx, edit_id, &mut view.draft(key).text, |doc, at| {
+        let at = at.end;
+        let apart = doc.slice_str(0..at).ends_with(|c: char| !c.is_whitespace());
+        let piece = format!("{}{text} ", if apart { " " } else { "" });
+        doc.insert(at, &piece, Look::of(doc.style_at(at)));
+        let after = at + piece.chars().count();
+        after..after
+    });
     ctx.memory_mut(|memory| memory.request_focus(edit_id));
 }
 
@@ -461,22 +448,6 @@ fn take_enter(input: &mut egui::InputState) -> bool {
     };
     let at = input.events.iter().position(alone);
     at.map(|at| input.events.remove(at)).is_some()
-}
-
-/// Puts the caret before the character at `index`.
-fn move_cursor(ui: &Ui, id: Id, index: usize) {
-    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(index))));
-        state.store(ui.ctx(), id);
-    }
-}
-
-/// The byte offset of the character at `caret` (a character index) in
-/// `text`; its end without a caret.
-fn byte_at(text: &str, caret: Option<usize>) -> usize {
-    caret
-        .and_then(|caret| text.char_indices().nth(caret).map(|(at, _)| at))
-        .unwrap_or(text.len())
 }
 
 /// Where the word being typed starts.

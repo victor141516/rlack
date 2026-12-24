@@ -48,7 +48,7 @@ impl Workspace {
         if reading {
             return;
         }
-        let text = crate::ui::message::editable_text(self, message);
+        let text = crate::richtext::readable(&crate::ui::message::editable_text(self, message));
         let followed = thread_ts.as_deref().is_some_and(|ts| self.follows(channel, ts));
         let arrival = Arrival {
             channel,

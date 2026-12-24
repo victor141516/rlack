@@ -112,7 +112,7 @@ fn place(ws: &Workspace, channel: &str, thread: bool) -> String {
 }
 
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    crate::richtext::readable(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// This app's unsent composers first, then Slack's drafts for other

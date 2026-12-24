@@ -60,7 +60,7 @@ pub fn composed(text: &str, name: &dyn Fn(&str) -> String) -> (String, Vec<(Stri
 }
 
 fn text_of(ws: &Workspace, blocks: &[Block]) -> String {
-    crate::richtext::composer_text(blocks, &|inline| match inline {
+    let marked = crate::richtext::composer_text(blocks, &|inline| match inline {
         Inline::User { id } => format!("<@{id}|{}>", ws.user_label(id)),
         Inline::Channel { id, name } => {
             format!("<#{id}|{}>", name.clone().unwrap_or_else(|| ws.channel_label(id)))
@@ -69,7 +69,8 @@ fn text_of(ws: &Workspace, blocks: &[Block]) -> String {
             format!("<@{id}|{}>", ws.group_label(id, name.as_deref()).trim_start_matches('@'))
         }
         _ => String::new(),
-    })
+    });
+    crate::richtext::readable(&marked)
 }
 
 /// A message's text, its mentions with their ids.

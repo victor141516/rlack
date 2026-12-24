@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use egui::{Event, Galley, Id, Key, Modifiers, Response, Shape, Ui};
+use egui::{Galley, Response, Shape, Ui};
 
 use super::textmenu::TextMenus;
-use super::{format, message, textmenu};
-use crate::richtext::{self, Block, Inline, Mark, html};
+use super::{message, textmenu};
+use crate::richtext::doc::{Doc, Look};
+use crate::richtext::{self, Block, Inline, html};
 use crate::workspace::Workspace;
 
 /// HTML longer than this is pasted as plain text.
@@ -35,6 +36,12 @@ impl Clip {
             clip.pieces.push((block.clone(), true));
         }
         clip
+    }
+
+    /// Part of a message being written.
+    pub fn of_marked(ws: &Workspace, marked: &str, mentions: &[(String, String)]) -> Self {
+        let blocks = richtext::to_blocks(marked, mentions, &|name: &str| ws.emoji.contains_key(name));
+        Self::of(ws, &richtext::from_blocks(blocks.as_array().map_or(&[], Vec::as_slice)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -175,54 +182,49 @@ pub fn slice(inlines: &[Inline], places: &[Range<usize>], range: &Range<usize>) 
     out
 }
 
-/// Before the message box `id`, which has the keyboard, is shown with
-/// `text`: what is pasted in it this frame gets its formatting as marks,
-/// and its mentions go in `mentions`. Ctrl+Shift+V pastes the text alone.
-pub fn paste(ui: &Ui, ws: &Workspace, id: Id, text: &str, mentions: &mut Vec<(String, String)>) {
-    let bare = ui.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V));
-    if bare {
-        if let Some(event @ Event::Paste(_)) = textmenu::clipboard() {
-            ui.input_mut(|input| input.events.push(event));
-        }
-        return;
+/// What `pasted`, the clipboard's text, becomes in place of the `selection`
+/// of a message being written: with the formatting it was copied with,
+/// unless it isn't `rich`. Its mentions go in `mentions`.
+pub fn pasted(
+    ctx: &egui::Context,
+    ws: &Workspace,
+    doc: &Doc,
+    selection: &Range<usize>,
+    pasted: &str,
+    rich: bool,
+    mentions: &mut Vec<(String, String)>,
+) -> Doc {
+    if doc.is_code(selection.start) {
+        let mut code = Doc::default();
+        code.insert(0, &pasted.replace('\r', ""), Look::of(doc.style_at(selection.start)));
+        return code;
     }
-    let pasted = ui.input(|input| {
-        input.events.iter().find_map(|event| match event {
-            Event::Paste(pasted) => Some(pasted.clone()),
-            _ => None,
-        })
-    });
-    let Some(pasted) = pasted else { return };
-    if format::active(ui.ctx(), id, text).iter().any(|mark| matches!(mark, Mark::Code | Mark::CodeBlock)) {
-        return;
-    }
-    let Some(source) = textmenu::copied_html(ui.ctx(), &pasted).filter(|source| source.len() <= LONGEST) else { return };
     let known = |id: &str| ws.user(id).is_some() || ws.conversation(id).is_some() || ws.group(id).is_some();
-    let blocks = html::read(&source, &known);
-    if !html::formatted(&blocks) {
-        return;
-    }
-    let marked = richtext::composer_text(&blocks, &|inline| message::mention_text(ws, inline));
-    let marked = fitted(text, format::selection(ui.ctx(), id, text), marked.trim_matches('\n'));
-    for mention in message::mentions(ws, &blocks) {
-        if !mentions.contains(&mention) {
-            mentions.push(mention);
-        }
-    }
-    ui.input_mut(|input| {
-        for event in &mut input.events {
-            if let Event::Paste(pasted) = event {
-                pasted.clone_from(&marked);
+    let blocks = rich
+        .then(|| textmenu::copied_html(ctx, pasted))
+        .flatten()
+        .filter(|source| source.len() <= LONGEST)
+        .map(|source| html::read(&source, &known))
+        .filter(|blocks| html::formatted(blocks));
+    let marked = match &blocks {
+        Some(blocks) => {
+            for mention in message::mentions(ws, blocks) {
+                if !mentions.contains(&mention) {
+                    mentions.push(mention);
+                }
             }
+            let marked = richtext::composer_text(blocks, &|inline| message::mention_text(ws, inline));
+            marked.trim_matches('\n').to_owned()
         }
-    });
+        None => pasted.replace('\r', ""),
+    };
+    let text = doc.text();
+    Doc::from_markup(&fitted(text, doc.byte(selection.start)..doc.byte(selection.end), &marked))
 }
 
 /// `pasted` as it goes in place of `selection`: lists, quotes and code
-/// blocks need lines of their own, and marks mean nothing against a word.
+/// blocks need lines of their own.
 fn fitted(text: &str, selection: Range<usize>, pasted: &str) -> String {
-    const MARKS: [char; 3] = ['*', '_', '~'];
-    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let own_line = |line: &str| line.starts_with("```") || richtext::line_mark(line).is_some();
     let before = text[..selection.start].rsplit('\n').next().unwrap_or_default();
     let after = text[selection.end..].split('\n').next().unwrap_or_default();
@@ -237,14 +239,10 @@ fn fitted(text: &str, selection: Range<usize>, pasted: &str) -> String {
             (Some(_), Some(mark)) => rest = &pasted[mark.body..],
             _ => out.push('\n'),
         }
-    } else if pasted.starts_with(MARKS) && word(before.chars().next_back()) {
-        out.push(' ');
     }
     out.push_str(rest);
     if own_line(last) && !after.trim().is_empty() {
         out.push('\n');
-    } else if pasted.ends_with(MARKS) && word(after.chars().next()) {
-        out.push(' ');
     }
     out
 }
@@ -311,7 +309,6 @@ mod tests {
         assert_eq!(paste("- |", "- a\n- b"), "- a\n- b");
         assert_eq!(paste("x\n| y", "> q"), "x\n> q\n y");
         assert_eq!(paste("a|", "```\nx\n```"), "a\n```\nx\n```");
-        assert_eq!(paste("a |b", "*x* y"), "a *x* yb");
-        assert_eq!(paste("a|b", "*x*"), "a *x* b");
+        assert_eq!(paste("a|b", "*x*"), "a*x*b");
     }
 }

@@ -1,17 +1,14 @@
-//! Slack's message formatting in the text boxes: the formatting bar and
-//! its shortcuts wrap the selection in marks (`*bold*`, `> quote`,
-//! ```` ``` ```` fences…), and the text is drawn as it will be sent, the
-//! marks dimmed and smaller. Only formats change, never the text, so the
-//! text box's character offsets stay right.
+//! Slack's message formatting in the message boxes: the formatting bar, its
+//! shortcuts, the link dialog, and how the text is drawn.
 
 use std::ops::Range;
-use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
-use egui::{Align, Color32, CornerRadius, CursorIcon, Event, Galley, Id, Key, Layout, Modifiers, Sense, Stroke, Ui, Vec2, vec2};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Color32, CornerRadius, CursorIcon, Event, Id, Key, Layout, Modifiers, Sense, Stroke, Ui, Vec2, vec2};
 
-use super::widgets;
-use crate::richtext::{self, LineMark, Mark};
+use super::{textbox, widgets};
+use crate::richtext::doc::{Doc, Look};
+use crate::richtext::Mark;
 use crate::theme::{self, Icon};
 
 /// The bar's buttons in Slack's order: mark, icon, name, shortcut, and
@@ -45,16 +42,6 @@ const SHORTCUTS: [(Mark, Modifiers, Key); 9] = [
     (Mark::Code, CTRL_SHIFT, Key::C),
     (Mark::CodeBlock, CTRL_ALT_SHIFT, Key::C),
 ];
-
-fn delimiter(mark: Mark) -> Option<&'static str> {
-    match mark {
-        Mark::Bold => Some("*"),
-        Mark::Italic => Some("_"),
-        Mark::Strike => Some("~"),
-        Mark::Code => Some("`"),
-        _ => None,
-    }
-}
 
 /// The formatting shortcut pressed this frame, if any. Call it before the
 /// text box is shown, while it has the focus: the key is consumed.
@@ -116,233 +103,9 @@ pub fn bar(ui: &mut Ui, active: &[Mark]) -> Option<Mark> {
     clicked
 }
 
-/// The marks the cursor of text box `id` is in, for the bar.
-pub fn active(ctx: &egui::Context, id: Id, text: &str) -> Vec<Mark> {
-    let at = selection(ctx, id, text).start;
-    let mut marks: Vec<Mark> = richtext::composer_spans(text)
-        .into_iter()
-        .filter(|span| {
-            let range = match span.mark {
-                Mark::CodeBlock | Mark::Quote | Mark::Bullet | Mark::Ordered => &span.outer,
-                _ => &span.inner,
-            };
-            range.start <= at && at <= range.end
-        })
-        .map(|span| span.mark)
-        .collect();
-    // A pair of marks just put in, waiting for the text between them.
-    for (mark, ..) in BUTTONS {
-        if let Some(delimiter) = delimiter(mark)
-            && text[..at].ends_with(delimiter)
-            && text[at..].starts_with(delimiter)
-        {
-            marks.push(mark);
-        }
-    }
-    marks
-}
-
-/// After text box `id` is shown: applies `request` (a shortcut or a bar
-/// click) to its text and selection, and runs the link dialog. True when
-/// the text changed.
-pub fn after(ui: &Ui, id: Id, text: &mut String, request: Option<Mark>) -> bool {
-    let mut changed = false;
-    match request {
-        Some(Mark::Link) => open_link(ui.ctx(), id, text),
-        Some(mark) => {
-            let selection = selection(ui.ctx(), id, text);
-            let selection = apply(text, mark, selection);
-            select(ui.ctx(), id, text, selection);
-            ui.memory_mut(|memory| memory.request_focus(id));
-            changed = true;
-        }
-        None => {}
-    }
-    changed | link_dialog(ui.ctx(), id, text)
-}
-
 /// Whether the link dialog of text box `id` is open (it has the focus).
 pub fn linking(ctx: &egui::Context, id: Id) -> bool {
     ctx.data(|data| data.get_temp::<LinkDraft>(link_id(id)).is_some())
-}
-
-/// The selection of text box `id` in byte offsets; the end of the text
-/// when it has none yet.
-pub fn selection(ctx: &egui::Context, id: Id, text: &str) -> Range<usize> {
-    match egui::TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range()) {
-        Some(range) => {
-            let chars = range.as_sorted_char_range();
-            byte_at(text, chars.start.0)..byte_at(text, chars.end.0)
-        }
-        None => text.len()..text.len(),
-    }
-}
-
-fn select(ctx: &egui::Context, id: Id, text: &str, range: Range<usize>) {
-    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-    let char_at = |byte: usize| CCursor::new(text[..byte].chars().count());
-    state
-        .cursor
-        .set_char_range(Some(CCursorRange::two(char_at(range.start), char_at(range.end))));
-    state.store(ctx, id);
-}
-
-fn byte_at(text: &str, chars: usize) -> usize {
-    text.char_indices().nth(chars).map_or(text.len(), |(byte, _)| byte)
-}
-
-/// Applies `mark` to `selection` (byte offsets) and returns the new
-/// selection: inline marks wrap or unwrap it, block marks toggle on its
-/// lines. Links go through the link dialog instead.
-fn apply(text: &mut String, mark: Mark, selection: Range<usize>) -> Range<usize> {
-    match mark {
-        Mark::CodeBlock => fence(text, selection),
-        Mark::Quote | Mark::Bullet | Mark::Ordered => prefix_lines(text, mark, selection),
-        Mark::Link => selection,
-        _ => wrap(text, mark, selection),
-    }
-}
-
-/// The innermost span of `mark` holding all of `selection`.
-fn enclosing(text: &str, mark: Mark, selection: &Range<usize>) -> Option<richtext::Span> {
-    richtext::composer_spans(text)
-        .into_iter()
-        .filter(|span| span.mark == mark && span.outer.start <= selection.start && selection.end <= span.outer.end)
-        .min_by_key(|span| span.outer.len())
-}
-
-/// Takes a span's marks away, keeping the selection on the same text.
-fn unwrap(text: &mut String, span: &richtext::Span, selection: Range<usize>) -> Range<usize> {
-    text.replace_range(span.inner.end..span.outer.end, "");
-    text.replace_range(span.outer.start..span.inner.start, "");
-    let opening = span.inner.start - span.outer.start;
-    let shift = |at: usize| at.clamp(span.inner.start, span.inner.end) - opening;
-    shift(selection.start)..shift(selection.end)
-}
-
-fn wrap(text: &mut String, mark: Mark, selection: Range<usize>) -> Range<usize> {
-    let Some(delimiter) = delimiter(mark) else { return selection };
-    if let Some(span) = enclosing(text, mark, &selection) {
-        return unwrap(text, &span, selection);
-    }
-    let width = delimiter.len();
-    if selection.is_empty() {
-        let at = selection.start;
-        // Pressed again before typing: take the pair back.
-        if text[..at].ends_with(delimiter) && text[at..].starts_with(delimiter) {
-            text.replace_range(at - width..at + width, "");
-            return at - width..at - width;
-        }
-        text.insert_str(at, &delimiter.repeat(2));
-        return at + width..at + width;
-    }
-    // Marks can't cross lines: each line's text gets its own pair,
-    // hugging it and leaving list and quote marks outside.
-    let mut segments = Vec::new();
-    let mut start = selection.start;
-    for part in text[selection.clone()].split('\n') {
-        let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-        let line_end = text[start..].find('\n').map_or(text.len(), |at| start + at);
-        let body = line_start + richtext::line_mark(&text[line_start..line_end]).map_or(0, |mark| mark.body);
-        let from = start.max(body);
-        let end = start + part.len();
-        if from < end {
-            let piece = &text[from..end];
-            let core = piece.trim();
-            if !core.is_empty() {
-                let lead = piece.len() - piece.trim_start().len();
-                segments.push(from + lead..from + lead + core.len());
-            }
-        }
-        start = end + 1;
-    }
-    let (Some(first), Some(last)) = (segments.first().cloned(), segments.last().cloned()) else {
-        return selection;
-    };
-    for segment in segments.iter().rev() {
-        text.insert_str(segment.end, delimiter);
-        text.insert_str(segment.start, delimiter);
-    }
-    first.start + width..last.end + width * (2 * segments.len() - 1)
-}
-
-/// The start of the selection's first line and the end of its last.
-fn line_bounds(text: &str, selection: &Range<usize>) -> Range<usize> {
-    let start = text[..selection.start].rfind('\n').map_or(0, |at| at + 1);
-    let end = text[selection.end..].find('\n').map_or(text.len(), |at| selection.end + at);
-    start..end
-}
-
-fn fence(text: &mut String, selection: Range<usize>) -> Range<usize> {
-    if let Some(span) = enclosing(text, Mark::CodeBlock, &selection) {
-        return unwrap(text, &span, selection);
-    }
-    let lines = line_bounds(text, &selection);
-    text.insert_str(lines.end, "\n```");
-    text.insert_str(lines.start, "```\n");
-    selection.start + 4..selection.end + 4
-}
-
-/// Toggles a quote or list mark on the selected lines: off when they all
-/// have it, otherwise on (replacing another one). List items keep their
-/// indentation, and numbers carry on from an item just above.
-fn prefix_lines(text: &mut String, mark: Mark, selection: Range<usize>) -> Range<usize> {
-    let bounds = line_bounds(text, &selection);
-    let block = text[bounds.clone()].to_owned();
-    let lines: Vec<&str> = block.split('\n').collect();
-    let marks: Vec<Option<LineMark>> = lines.iter().map(|line| richtext::line_mark(line)).collect();
-    let has_text = |index: usize| lines.len() == 1 || !lines[index].trim().is_empty();
-    let remove = (0..lines.len())
-        .filter(|&index| has_text(index))
-        .all(|index| marks[index].is_some_and(|line| line.mark == mark));
-    let mut number = text[..bounds.start]
-        .strip_suffix('\n')
-        .and_then(|before| richtext::line_mark(before.rsplit('\n').next().unwrap_or_default()))
-        .filter(|above| above.mark == Mark::Ordered)
-        .map_or(1, |above| above.number + 1);
-    let mut out = String::with_capacity(block.len() + lines.len() * 3);
-    let mut body_len = 0;
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-        let (indent, body) = match marks[index] {
-            Some(LineMark { mark: Mark::Quote, body, .. }) => ("", &line[body..]),
-            Some(LineMark { body, .. }) => (indent, &line[body..]),
-            None => (indent, &line[indent.len()..]),
-        };
-        body_len = body.len();
-        if !has_text(index) {
-            out.push_str(line);
-            continue;
-        }
-        match (remove, mark) {
-            (true, _) => out.push_str(indent),
-            (false, Mark::Quote) => {
-                out.push_str("> ");
-                out.push_str(indent);
-            }
-            (false, Mark::Ordered) => {
-                out.push_str(indent);
-                out.push_str(&format!("{number}. "));
-                number += 1;
-            }
-            (false, _) => {
-                out.push_str(indent);
-                out.push_str("- ");
-            }
-        }
-        out.push_str(body);
-    }
-    text.replace_range(bounds.clone(), &out);
-    if lines.len() == 1 {
-        // The same place in the line's text.
-        let shift = |at: usize| bounds.start + out.len() - (bounds.end - at).min(body_len);
-        shift(selection.start)..shift(selection.end)
-    } else {
-        bounds.start..bounds.start + out.len()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,45 +118,46 @@ struct LinkDraft {
     /// What the link replaces: the selection, or the link being edited.
     range: Range<usize>,
     editing: bool,
+    /// Closed, and the keyboard yet to go back to the message box: egui
+    /// keeps it from what was under a dialog for one frame more.
+    closed: bool,
 }
 
 fn link_id(id: Id) -> Id {
     id.with("link")
 }
 
-fn open_link(ctx: &egui::Context, id: Id, text: &str) {
-    let selection = selection(ctx, id, text);
-    let draft = match enclosing(text, Mark::Link, &selection) {
-        // A bare address: its own text.
-        Some(span) if span.inner == span.outer => LinkDraft {
-            text: String::new(),
-            url: text[span.outer.clone()].to_owned(),
-            range: span.outer,
-            editing: true,
-        },
-        Some(span) => LinkDraft {
-            text: text[span.inner.clone()].to_owned(),
-            url: text[span.inner.end + 2..span.outer.end - 1].to_owned(),
-            range: span.outer,
-            editing: true,
-        },
+pub fn open_link(ctx: &egui::Context, id: Id, text: &str) {
+    let draft = textbox::read(ctx, id, text, |doc, selection| match doc.link_at(&selection) {
+        Some((range, url)) => {
+            // A bare address has no text of its own.
+            let label = doc.slice_str(range.clone());
+            let text = if label == url { String::new() } else { label.to_owned() };
+            LinkDraft { text, url, range, editing: true, closed: false }
+        }
         None => LinkDraft {
-            text: text[selection.clone()].to_owned(),
+            text: doc.slice_str(selection.clone()).to_owned(),
             url: String::new(),
             range: selection,
             editing: false,
+            closed: false,
         },
-    };
+    });
     ctx.data_mut(|data| data.insert_temp(link_id(id), draft));
 }
 
-/// Slack's "Add link" dialog: the text and the address, saved as
-/// `[text](url)` in place of the selection. True when it changed `text`.
-fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
+/// Slack's "Add link" dialog: the text and the address, in place of the
+/// selection. True when it changed `text`.
+pub fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
     let key = link_id(id);
     let Some(mut draft) = ctx.data(|data| data.get_temp::<LinkDraft>(key)) else {
         return false;
     };
+    if draft.closed {
+        ctx.data_mut(|data| data.remove::<LinkDraft>(key));
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        return false;
+    }
     let mut close = false;
     let mut save = false;
     let modal = egui::Modal::new(key).frame(widgets::dialog_frame()).show(ctx, |ui| {
@@ -416,11 +180,12 @@ fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
         };
         let label = field(ui, "Text", &mut draft.text, "text");
         let url = field(ui, "Link", &mut draft.url, "url");
+        // Before a field takes the focus back.
+        let entered = (label.lost_focus() || url.lost_focus()) && ui.input(|input| input.key_pressed(Key::Enter));
         if ui.memory(|memory| memory.focused().is_none()) {
             if draft.text.is_empty() { label.request_focus() } else { url.request_focus() }
         }
         let ready = !draft.url.trim().is_empty();
-        let entered = (label.lost_focus() || url.lost_focus()) && ui.input(|input| input.key_pressed(Key::Enter));
         ui.add_space(6.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             save = widgets::primary_button(ui, "Save", theme::SEND, ready).clicked() || (ready && entered);
@@ -434,94 +199,74 @@ fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
         } else {
             format!("https://{url}")
         };
-        let label = draft.text.trim();
-        let link = if label.is_empty() || label == url { url } else { format!("[{label}]({url})") };
-        let range = draft.range.start.min(text.len())..draft.range.end.min(text.len());
-        text.replace_range(range.clone(), &link);
-        let end = range.start + link.len();
-        select(ctx, id, text, end..end);
-        ctx.memory_mut(|memory| memory.request_focus(id));
+        textbox::edit(ctx, id, text, |doc, _| {
+            let range = draft.range.start.min(doc.len())..draft.range.end.min(doc.len());
+            let end = doc.set_link(range, draft.text.trim(), &url);
+            end..end
+        });
     }
-    if save || close || modal.should_close() {
-        ctx.data_mut(|data| data.remove::<LinkDraft>(key));
-        if !save {
-            ctx.memory_mut(|memory| memory.request_focus(id));
-        }
-    } else {
-        ctx.data_mut(|data| data.insert_temp(key, draft));
+    draft.closed = save || close || modal.should_close();
+    if draft.closed {
+        ctx.request_repaint();
     }
+    ctx.data_mut(|data| data.insert_temp(key, draft));
     save
 }
 
 // ---------------------------------------------------------------------------
-// Live styling
+// Drawing
 
-#[derive(Default)]
-struct Styler;
-
-impl egui::cache::ComputerMut<&str, LayoutJob> for Styler {
-    fn compute(&mut self, text: &str) -> LayoutJob {
-        styled(text)
-    }
-}
-
-type StyleCache = egui::cache::FrameCache<LayoutJob, Styler>;
-
-/// A text box layouter drawing its text as it will be sent.
-pub fn layouter(ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32) -> Arc<Galley> {
-    let mut job = ui.memory_mut(|memory| memory.caches.cache::<StyleCache>().get(text.as_str()).clone());
-    job.wrap.max_width = wrap_width;
-    ui.fonts_mut(|fonts| fonts.layout_job(job))
-}
-
-fn styled(text: &str) -> LayoutJob {
-    if text.is_empty() {
-        return LayoutJob::single_section(String::new(), look(&[], 0));
-    }
-    let spans = richtext::composer_spans(text);
-    let mut cuts: Vec<usize> = spans
-        .iter()
-        .flat_map(|span| [span.outer.start, span.inner.start, span.inner.end, span.outer.end])
-        .chain([0, text.len()])
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
+/// The document as it is drawn: a character for each of its own, so that
+/// positions match. Lists get their bullets; the `>` of a quote takes no
+/// room, for the bar beside the text.
+pub fn styled(doc: &Doc) -> LayoutJob {
     let mut job = LayoutJob::default();
-    for pair in cuts.windows(2) {
-        job.append(&text[pair[0]..pair[1]], 0.0, look(&spans, pair[0]));
+    let mut chars = doc.text().chars().zip(doc.looks());
+    for line in doc.lines() {
+        let addresses = doc.addresses(&line);
+        let mut run = String::new();
+        let mut format = None;
+        // With its break.
+        for (at, (c, &look)) in (line.chars.start..=line.chars.end).zip(chars.by_ref()) {
+            let mark = line.mark.filter(|_| at < line.body);
+            let next = match mark {
+                Some(mark) if mark.mark == Mark::Quote => TextFormat {
+                    line_height: Some(18.0),
+                    ..TextFormat::simple(theme::regular(0.5), Color32::TRANSPARENT)
+                },
+                Some(_) => TextFormat::simple(theme::regular(SIZE), theme::MUTED),
+                None => self::look(look, line.code, addresses.iter().any(|address| address.contains(&at))),
+            };
+            if format.as_ref() != Some(&next)
+                && let Some(done) = format.replace(next)
+            {
+                job.append(&std::mem::take(&mut run), 0.0, done);
+            }
+            run.push(match mark {
+                Some(mark) if mark.mark == Mark::Bullet && !c.is_whitespace() => {
+                    if mark.depth == 0 { '•' } else { '◦' }
+                }
+                _ => c,
+            });
+        }
+        if let Some(format) = format {
+            job.append(&run, 0.0, format);
+        }
+    }
+    if job.is_empty() {
+        return LayoutJob::single_section(String::new(), look(Look::default(), false, false));
     }
     job
 }
 
-/// How the text at byte `at` looks, from the spans around it.
-fn look(spans: &[richtext::Span], at: usize) -> TextFormat {
-    let (mut bold, mut italic, mut strike, mut code, mut block, mut link, mut mark, mut prefix) =
-        (false, false, false, false, false, false, false, false);
-    for span in spans.iter().filter(|span| span.outer.contains(&at)) {
-        let inside = span.inner.contains(&at);
-        match span.mark {
-            Mark::Quote | Mark::Bullet | Mark::Ordered => prefix |= !inside,
-            _ if !inside => mark = true,
-            Mark::Bold => bold = true,
-            Mark::Italic => italic = true,
-            Mark::Strike => strike = true,
-            Mark::Code => code = true,
-            Mark::CodeBlock => block = true,
-            Mark::Link => link = true,
-        }
-    }
-    let size = 15.0;
-    if mark {
-        return TextFormat {
-            font_id: theme::regular(11.0),
-            color: theme::MUTED.gamma_multiply(0.6),
-            valign: Align::Center,
-            ..Default::default()
-        };
-    }
-    if prefix {
-        return TextFormat::simple(theme::regular(size), theme::MUTED);
-    }
+const SIZE: f32 = 15.0;
+
+/// How a character looks; `block` in a block of code, `address` in one
+/// written as it is.
+fn look(look: Look, block: bool, address: bool) -> TextFormat {
+    let size = SIZE;
+    let crate::richtext::Style { bold, italic, strike, code, .. } = look.style;
+    let link = address || look.is_link();
     let font_id = match (code || block, bold, italic) {
         (true, ..) => theme::mono(14.0),
         (false, true, true) => theme::bold_italic(size),
@@ -539,63 +284,11 @@ fn look(spans: &[richtext::Span], at: usize) -> TextFormat {
     TextFormat {
         font_id,
         color,
-        background: if code || block { theme::CODE_BG } else { Color32::TRANSPARENT },
-        background_corner_radius: if code { CornerRadius::same(3) } else { CornerRadius::ZERO },
+        background: if code { theme::CODE_BG } else { Color32::TRANSPARENT },
+        background_corner_radius: CornerRadius::same(3),
+        line_height: block.then_some(22.0),
         strikethrough: if strike { Stroke::new(1.0, color) } else { Stroke::NONE },
         valign: Align::Center,
         ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn applied(text: &str, mark: Mark, selection: Range<usize>) -> (String, String) {
-        let mut text = text.to_owned();
-        let selection = apply(&mut text, mark, selection);
-        let selected = text[selection].to_owned();
-        (text, selected)
-    }
-
-    #[test]
-    fn inline_marks_wrap_and_unwrap() {
-        assert_eq!(applied("say hi there", Mark::Bold, 4..6), ("say *hi* there".into(), "hi".into()));
-        assert_eq!(applied("say *hi* there", Mark::Bold, 5..7), ("say hi there".into(), "hi".into()));
-        // Spaces stay outside; list marks too; each line gets a pair.
-        assert_eq!(
-            applied("- one \ntwo", Mark::Strike, 0..10),
-            ("- ~one~ \n~two~".into(), "one~ \n~two".into())
-        );
-    }
-
-    #[test]
-    fn empty_selection_puts_a_pair_and_takes_it_back() {
-        let mut text = "a ".to_owned();
-        let at = apply(&mut text, Mark::Code, 2..2);
-        assert_eq!((text.as_str(), at.clone()), ("a ``", 3..3));
-        let at = apply(&mut text, Mark::Code, at);
-        assert_eq!((text.as_str(), at), ("a ", 2..2));
-    }
-
-    #[test]
-    fn lists_toggle_and_number_on() {
-        assert_eq!(
-            applied("one\n\ntwo", Mark::Ordered, 0..8),
-            ("1. one\n\n2. two".into(), "1. one\n\n2. two".into())
-        );
-        assert_eq!(applied("1. one\n2. two", Mark::Ordered, 0..13).0, "one\ntwo");
-        // A bullet becomes a quote; the cursor stays on its text.
-        let mut text = "x\n  - item".to_owned();
-        let at = apply(&mut text, Mark::Quote, 8..8);
-        assert_eq!((text.as_str(), at), ("x\n>   item", 8..8));
-        // Numbers carry on from the item above.
-        assert_eq!(applied("1. a\nb", Mark::Ordered, 5..5).0, "1. a\n2. b");
-    }
-
-    #[test]
-    fn code_block_fences_lines() {
-        assert_eq!(applied("a\nlet x\nb", Mark::CodeBlock, 3..5), ("a\n```\nlet x\n```\nb".into(), "et".into()));
-        assert_eq!(applied("a\n```\nlet x\n```\nb", Mark::CodeBlock, 7..9), ("a\nlet x\nb".into(), "et".into()));
     }
 }

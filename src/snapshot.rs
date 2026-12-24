@@ -350,6 +350,11 @@ impl Snapshot {
     /// Before a frame: the key press or click `RLACK_KEYS` or
     /// `RLACK_CLICK` has next.
     pub fn input(&mut self, raw: &mut egui::RawInput) {
+        if !self.press.is_empty() {
+            // The window is never brought to the front, and some keys only
+            // count with it there.
+            raw.focused = true;
+        }
         raw.events.append(&mut self.press);
     }
 

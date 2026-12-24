@@ -1227,9 +1227,6 @@ fn editor(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts: 
     let Some(super::view::Editing { text, mentions, .. }) = view.editing.as_mut() else { return };
     let id = egui::Id::unique(("edit-message", channel, ts));
     let request = if ui.memory(|memory| memory.has_focus(id)) { format::shortcut(ui) } else { None };
-    if ui.memory(|memory| memory.has_focus(id)) {
-        clip::paste(ui, ws, id, text, mentions);
-    }
     let mut save = false;
     let mut cancel = false;
     egui::Frame::new()
@@ -1239,22 +1236,10 @@ fn editor(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, channel: &str, ts: 
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut layouter = format::layouter;
-            let output = egui::TextEdit::multiline(text)
-                .id(id)
-                .layouter(&mut layouter)
-                .frame(egui::Frame::NONE)
-                .font(theme::regular(15.0))
-                .text_color(theme::TEXT)
-                .desired_rows(1)
-                .desired_width(f32::INFINITY)
-                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
-                .show(ui);
-            super::textmenu::field(&output.response);
+            let output = super::textbox::show(ui, ws, id, "", text, mentions, request);
             if !output.response.has_focus() && !output.response.lost_focus() && !format::linking(ui.ctx(), id) {
                 output.response.request_focus();
             }
-            format::after(ui, id, text, request);
             if output.response.has_focus() {
                 ui.input(|input| {
                     if input.key_pressed(egui::Key::Enter) && !input.modifiers.shift {

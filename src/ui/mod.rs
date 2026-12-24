@@ -31,6 +31,7 @@ pub mod sections;
 pub mod shelf;
 pub mod sidebar;
 pub mod text;
+pub mod textbox;
 pub mod textmenu;
 pub mod thread;
 pub mod threads_view;

@@ -23,7 +23,7 @@ blink.
 - ⚡ Native. egui/eframe (glow), tokio and [fastframe](https://github.com/crmne/fastframe); no Electron, no webview.
 - 🎨 Familiar. Slack's dark look and layout: rail, sidebar sections, unread badges, presence, day dividers, the "New" line, in your workspace's Slack theme (Aubergine, Clementine, Jade and the rest, chosen in Preferences > Appearance).
 - 📣 Notifications. Desktop notifications as your Slack settings say: all new messages, only DMs, mentions and keywords, or nothing, replies in threads you follow, each conversation's own choice, mutes and Do Not Disturb. Click one to open its conversation. Preferences (your avatar menu, or Ctrl+, / ⌘,) changes them, shared with Slack's other apps.
-- ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, your system's own emoji and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts.
+- ✍️ Rich text. Bold, italic, code, quotes, lists, links, mentions, your system's own emoji and custom emoji, attachments and link previews, plus the "Aa" format bar and Slack's shortcuts. Messages look as you write them the way they will be sent: the marks (`*bold*`, `- item`, ` ``` `…) turn into formatting as you type them, and Ctrl+Z gives them back.
 - 📝 Drafts. What you type is kept on Slack as a draft, as the official apps keep it, and drafts from your other devices come back into their message boxes. The arrow beside the send button schedules a message, files included, for later.
 - 📋 Copy and paste with formatting: bold, lists, quotes, code, links and mentions, inside rlack and to and from other programs. Ctrl+Shift+V pastes the text alone.
 - 🖱️ Right-click text for Cut, Copy, Paste and Select all, or Copy on a message's selected text.
