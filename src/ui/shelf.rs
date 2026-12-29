@@ -171,7 +171,7 @@ fn entry(ui: &mut Ui, bookmark: &Bookmark, actions: &mut Vec<Action>) {
 
 /// A bookmark's right-click menu.
 fn manage(response: &egui::Response, channel: &str, bookmark: &Bookmark, view: &mut ViewState, actions: &mut Vec<Action>) {
-    Popup::context_menu(response).width(200.0).show(|ui| {
+    widgets::by_pointer(Popup::context_menu(response)).width(200.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if !bookmark.folder {
             if widgets::menu_item(ui, "Copy link", "", theme::TEXT).clicked() {

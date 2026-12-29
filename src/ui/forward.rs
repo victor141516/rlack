@@ -1,6 +1,7 @@
-//! Slack's "Forward this message" dialog: pick a conversation or a person
-//! from the suggestions, add a note if you like, check the message in its
-//! preview card, then forward it (`chat.shareMessage`) or copy its link.
+//! Slack's "Forward this message" dialog, and "Share this file": pick a
+//! conversation or a person from the suggestions, add a note if you like,
+//! check the message or file in its preview card, then forward it
+//! (`chat.shareMessage`, `files.share`) or copy its link.
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
@@ -8,8 +9,8 @@ use egui::{
 };
 
 use super::message::{self, Card};
-use super::view::{ForwardForm, ViewState};
-use super::{Action, widgets};
+use super::view::{ForwardForm, Forwarding, ViewState};
+use super::{Action, filemenu, widgets};
 use crate::backend::Recipient;
 use crate::model::{ConvKind, Conversation, Message};
 use crate::theme::{self, Icon};
@@ -36,15 +37,19 @@ impl Suggestion<'_> {
 
 pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
     let Some(form) = &mut view.forward else { return };
-    let Some(message) = find_message(ws, &form.channel, &form.ts) else {
-        // The message is gone (deleted, or its history unloaded).
-        view.forward = None;
-        return;
+    let (title, link) = match &form.what {
+        Forwarding::Message { channel, ts } => {
+            let Some(message) = find_message(ws, channel, ts) else {
+                // The message is gone (deleted, or its history unloaded).
+                view.forward = None;
+                return;
+            };
+            let public = ws.conversation(channel).is_some_and(|c| c.kind == ConvKind::Channel { private: false });
+            let title = if public { "Forward this message" } else { "Forward this private message" };
+            (title, Some(message::permalink(ws, channel, message)))
+        }
+        Forwarding::File(file) => ("Share this file", file.permalink.clone()),
     };
-    let private = ws
-        .conversation(&form.channel)
-        .is_none_or(|c| c.kind != ConvKind::Channel { private: false });
-    let title = if private { "Forward this private message" } else { "Forward this message" };
     let modal = egui::Modal::new(Id::unique("forward-message"))
         .frame(widgets::dialog_frame())
         .show(ctx, |ui| {
@@ -55,20 +60,13 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
             ui.add_space(12.0);
             note(ui, form);
             ui.add_space(16.0);
-            let (name, avatar, _) = ws.author(message);
-            let card = Card {
-                author: message.author_key(),
-                name: &name,
-                avatar: avatar.as_deref(),
-                ts: &message.ts,
-                place: message::place_label(ws, &form.channel, message.reply_count > 0 || message.is_reply()),
-                blocks: &message.blocks,
-            };
-            message::message_card(ui, ws, &card, actions);
+            preview(ui, ws, &form.what, actions);
             ui.add_space(28.0);
             ui.horizontal(|ui| {
-                if widgets::outline_button(ui, "Copy Link").clicked() {
-                    ui.ctx().copy_text(message::permalink(ws, &form.channel, message));
+                if let Some(link) = link
+                    && widgets::outline_button(ui, "Copy Link").clicked()
+                {
+                    ui.ctx().copy_text(link);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = form.to.is_some() && !form.sending;
@@ -76,12 +74,7 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
                         && let Some(to) = form.to.clone()
                     {
                         form.sending = true;
-                        actions.push(Action::Forward {
-                            channel: form.channel.clone(),
-                            ts: form.ts.clone(),
-                            to,
-                            text: form.text.clone(),
-                        });
+                        actions.push(Action::Forward { what: form.what.clone(), to, text: form.text.clone() });
                     }
                 });
             });
@@ -89,6 +82,26 @@ pub fn show(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: 
         });
     if modal.inner || modal.should_close() {
         view.forward = None;
+    }
+}
+
+/// What is passed on, as it will show.
+fn preview(ui: &mut Ui, ws: &Workspace, what: &Forwarding, actions: &mut Vec<Action>) {
+    match what {
+        Forwarding::Message { channel, ts } => {
+            let Some(message) = find_message(ws, channel, ts) else { return };
+            let (name, avatar, _) = ws.author(message);
+            let card = Card {
+                author: message.author_key(),
+                name: &name,
+                avatar: avatar.as_deref(),
+                ts: &message.ts,
+                place: message::place_label(ws, channel, message.reply_count > 0 || message.is_reply()),
+                blocks: &message.blocks,
+            };
+            message::message_card(ui, ws, &card, actions);
+        }
+        Forwarding::File(file) => filemenu::card(ui, ws, file),
     }
 }
 

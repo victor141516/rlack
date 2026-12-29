@@ -125,14 +125,10 @@ fn group(ui: &mut Ui, icon: Icon, title: &str, files: &[FileInfo], empty: &str, 
     }
     for file in files {
         let kind = attachments::kind(&file.filetype, &file.mimetype);
-        if row(ui, kind.icon, name(file), false).clicked() {
+        if row(ui, kind.icon, file.label(), false).clicked() {
             actions.push(Action::Files(FileAction::View(Box::new(file.clone()))));
         }
     }
-}
-
-fn name(file: &FileInfo) -> &str {
-    if file.title.is_empty() { &file.name } else { &file.title }
 }
 
 pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
@@ -307,14 +303,14 @@ fn file_row(ui: &mut Ui, ws: &Workspace, file: &FileInfo) -> bool {
 
     let text_left = tile.right() + 12.0;
     let text_width = (rect.right() - 32.0 - about_width - text_left).max(20.0);
-    let title = attachments::one_line(ui, name(file), theme::bold(15.0), theme::TEXT_STRONG, text_width);
+    let title = attachments::one_line(ui, file.label(), theme::bold(15.0), theme::TEXT_STRONG, text_width);
     let detail = attachments::one_line(ui, &shared(ws, file), theme::regular(13.0), theme::MUTED, text_width);
     let top = rect.center().y - (title.size().y + 2.0 + detail.size().y) / 2.0;
     let below = top + title.size().y + 2.0;
     ui.painter().galley(pos2(text_left, top), title, theme::TEXT_STRONG);
     ui.painter().galley(pos2(text_left, below), detail, theme::MUTED);
 
-    widgets::named(response, name(file))
+    widgets::named(response, file.label())
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
 }

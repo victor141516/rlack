@@ -62,6 +62,8 @@ struct State {
 /// The time, from `base` on: the sound's, or without sound the wall's.
 struct Clock {
     base: f64,
+    /// How fast it goes: 2 for twice.
+    speed: f64,
     line: Option<Arc<Line>>,
     /// Without sound: the time gone by, and since when it runs.
     gone: Duration,
@@ -73,8 +75,17 @@ impl Clock {
         self.base
             + match &self.line {
                 Some(line) => line.elapsed(),
-                None => (self.gone + self.since.map_or(Duration::ZERO, |since| since.elapsed())).as_secs_f64(),
+                None => self.speed * (self.gone + self.since.map_or(Duration::ZERO, |since| since.elapsed())).as_secs_f64(),
             }
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        match &self.line {
+            Some(line) => line.set_speed(speed),
+            // What has gone by went at the speed there was.
+            None => self.set(self.now()),
+        }
+        self.speed = speed;
     }
 
     fn run(&mut self, on: bool) {
@@ -106,13 +117,16 @@ struct Shared {
 pub struct Player {
     /// The file's id.
     pub file: String,
+    /// Which of the videos among the messages it plays in; `None` in the
+    /// viewer alone, and for sound.
+    pub spot: Option<egui::Id>,
     shared: Arc<Shared>,
     picture: RefCell<Option<egui::TextureHandle>>,
 }
 
 impl Player {
     /// Fetches a file and plays it from its start.
-    pub fn open(file: &str, source: Source, fetch: Fetch, muted: bool, ctx: &egui::Context) -> Self {
+    pub fn open(file: &str, spot: Option<egui::Id>, source: Source, fetch: Fetch, muted: bool, ctx: &egui::Context) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 stage: Stage::Loading,
@@ -122,7 +136,7 @@ impl Player {
                 stop: false,
                 seek: None,
                 duration: 0.0,
-                clock: Clock { base: 0.0, line: None, gone: Duration::ZERO, since: None },
+                clock: Clock { base: 0.0, speed: 1.0, line: None, gone: Duration::ZERO, since: None },
                 pictures: VecDeque::new(),
                 fresh: true,
             }),
@@ -140,7 +154,7 @@ impl Player {
         if let Err(error) = spawned {
             shared.state.lock().expect("player").stage = Stage::Failed(error.to_string());
         }
-        Self { file: file.to_owned(), shared, picture: RefCell::default() }
+        Self { file: file.to_owned(), spot, shared, picture: RefCell::default() }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -177,6 +191,12 @@ impl Player {
         self.shared.ctx.request_repaint();
     }
 
+    pub fn pause(&self) {
+        if self.playing() {
+            self.toggle();
+        }
+    }
+
     pub fn seek(&self, at: f64) {
         let mut state = self.state();
         state.seek = Some(at.clamp(0.0, state.duration));
@@ -184,6 +204,16 @@ impl Player {
         state.clock.run(false);
         drop(state);
         self.shared.wake.notify_one();
+        self.shared.ctx.request_repaint();
+    }
+
+    /// How fast it plays: 2 for twice.
+    pub fn speed(&self) -> f64 {
+        self.state().clock.speed
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.state().clock.set_speed(speed);
         self.shared.ctx.request_repaint();
     }
 
@@ -205,7 +235,7 @@ impl Player {
             due = state.pictures.pop_front();
         }
         if state.playing {
-            let next = state.pictures.front().map_or(0.05, |(at, _)| at - now);
+            let next = state.pictures.front().map_or(0.05, |(at, _)| (at - now) / state.clock.speed);
             self.shared.ctx.request_repaint_after(Duration::from_secs_f64(next.clamp(0.004, 0.05)));
         }
         drop(state);
@@ -315,6 +345,7 @@ fn decode(shared: &Shared, source: Source, fetch: Fetch) -> Result<()> {
     state.clock.line = output.as_ref().map(|output| output.line.clone());
     if let Some(line) = &state.clock.line {
         line.muted.store(state.muted, Ordering::Relaxed);
+        line.set_speed(state.clock.speed);
     }
     let on = state.playing && state.seek.is_none();
     state.clock.run(on);

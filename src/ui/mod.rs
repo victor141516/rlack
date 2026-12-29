@@ -11,6 +11,7 @@ pub mod composer;
 pub mod controls;
 pub mod details;
 pub mod drafts;
+pub mod filemenu;
 pub mod files;
 pub mod format;
 pub mod forms;
@@ -194,7 +195,7 @@ pub enum Action {
     MarkUnread { channel: String, ts: String },
     /// Turns notifications for a thread's replies on or off.
     SubscribeThread { channel: String, thread_ts: String, on: bool },
-    Forward { channel: String, ts: String, to: crate::backend::Recipient, text: String },
+    Forward { what: view::Forwarding, to: crate::backend::Recipient, text: String },
     /// An app's button or menu was used, and maybe confirmed.
     Use(Box<Interaction>),
     Confirmed(Box<Interaction>),
@@ -310,8 +311,8 @@ fn window_controls(ui: &mut Ui) {
 
 /// The dialogs and popovers drawn over a window: the shared ones (emoji
 /// picker, delete confirmation, forwarding, profile card and status, file
-/// viewer) over the window that opened them, `window` naming a thread
-/// window or `None` for the main one; and the main window's own.
+/// viewer and dialogs) over the window that opened them, `window` naming a
+/// thread window or `None` for the main one; and the main window's own.
 fn overlays(
     ui: &mut Ui,
     ws: &Workspace,
@@ -345,8 +346,10 @@ fn overlays(
         schedule::show(ui.ctx(), ws, view, actions);
         profile::show(ui.ctx(), ws, view, actions);
         forms::show(ui.ctx(), ws, view, actions);
+        filemenu::dialogs(ui.ctx(), ws, view, actions);
         attachments::viewer(ui.ctx(), ws, view, actions);
     }
+    player::leave(ui.ctx(), ws, actions);
     if window.is_none() {
         browse::show(ui.ctx(), ws, view, actions);
         details::show(ui.ctx(), ws, view, actions);
@@ -873,7 +876,7 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
         Action::Remind { channel, ts, due } => ws.remind(&channel, &ts, due),
         Action::MarkUnread { channel, ts } => ws.mark_unread(&channel, &ts),
         Action::SubscribeThread { channel, thread_ts, on } => ws.set_thread_subscription(&channel, &thread_ts, on),
-        Action::Forward { channel, ts, to, text } => ws.forward(&channel, &ts, to, &text),
+        Action::Forward { what, to, text } => ws.forward(what, to, &text),
         Action::Use(interaction) => ws.interact(*interaction, ctx),
         Action::Confirmed(interaction) => ws.act(&interaction, ctx),
         Action::Suggest(interaction) => ws.suggest(&interaction),

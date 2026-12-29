@@ -12,7 +12,7 @@ use crate::model::{
     ActivityItem, ActivityTab, AppCommand, Bookmark, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Huddle, Message, Notify, NotifyPrefs,
     Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
 };
-use crate::ui::view::{DirectoryTab, ViewState};
+use crate::ui::view::{DirectoryTab, Forwarding, ViewState};
 
 pub mod commands;
 pub mod schedule;
@@ -307,6 +307,8 @@ pub struct Workspace {
     bookmarks: HashMap<String, Vec<Bookmark>>,
     /// The sound or video file playing, and whether they play muted.
     pub player: Option<crate::media::Player>,
+    /// The video under the pointer, playing without sound.
+    pub preview: Option<crate::ui::player::Preview>,
     pub muted: bool,
     /// By conversation, the huddles going on.
     huddles: HashMap<String, Huddle>,
@@ -412,6 +414,7 @@ impl Workspace {
             pins: HashMap::new(),
             bookmarks: HashMap::new(),
             player: None,
+            preview: None,
             // Snapshots are taken without disturbing.
             muted: crate::snapshot::enabled(),
             huddles: HashMap::new(),
@@ -731,6 +734,7 @@ impl Workspace {
         }
         // What played stays behind with its controls.
         self.player = None;
+        self.preview = None;
         if let Some(previous) = self.places.shown.replace(place.clone())
             && !self.places.travelling
         {
@@ -1642,8 +1646,9 @@ impl Workspace {
         });
     }
 
-    /// Forwards a message; the Forward dialog waits for Slack's answer.
-    pub fn forward(&mut self, channel: &str, ts: &str, to: Recipient, text: &str) {
+    /// Forwards a message or a file; the Forward dialog waits for Slack's
+    /// answer.
+    pub fn forward(&mut self, what: Forwarding, to: Recipient, text: &str) {
         // A person's DM, when it is open already, is the conversation.
         let to = match to {
             Recipient::Person(user) => match self.conversation_with(std::slice::from_ref(&user)) {
@@ -1652,12 +1657,55 @@ impl Workspace {
             },
             to => to,
         };
-        self.backend.send(Command::Forward {
-            channel: channel.to_owned(),
-            ts: ts.to_owned(),
-            to,
-            text: text.trim().to_owned(),
+        let text = text.trim().to_owned();
+        self.backend.send(match what {
+            Forwarding::Message { channel, ts } => Command::Forward { channel, ts, to, text },
+            Forwarding::File(file) => {
+                let is_custom = |name: &str| self.emoji.contains_key(name);
+                let note = (!text.is_empty()).then(|| crate::richtext::to_blocks(&text, &[], &is_custom));
+                Command::ShareFile { file: file.id, to, note }
+            }
         });
+    }
+
+    /// The copies of a file in the messages.
+    fn shared_copies(&mut self, id: &str) -> impl Iterator<Item = &mut FileInfo> {
+        let threads = self.threads.values_mut().flat_map(|thread| &mut thread.messages);
+        let messages = self.histories.values_mut().flat_map(|history| &mut history.messages).chain(threads);
+        messages.flat_map(|message| &mut message.files).filter(move |file| file.id == id)
+    }
+
+    /// A file as Slack has it now.
+    fn file_changed(&mut self, file: &FileInfo) {
+        self.shared_copies(&file.id).for_each(|old| *old = file.clone());
+        let listed = self.files.files.iter_mut().chain(&mut self.view.recent_files);
+        listed.filter(|old| old.id == file.id).for_each(|old| *old = file.clone());
+        if let Some(viewer) = self.view.viewer.as_mut().filter(|viewer| viewer.file.id == file.id) {
+            viewer.file = file.clone();
+        }
+        if let Some(dialog) = &mut self.view.file_dialog
+            && dialog.file.id == file.id
+        {
+            dialog.file = file.clone();
+        }
+        if let Some(starred) = &mut self.files.starred {
+            starred.retain(|old| old.id != file.id);
+            if file.starred {
+                starred.insert(0, file.clone());
+            }
+        }
+    }
+
+    fn file_deleted(&mut self, id: &str) {
+        self.shared_copies(id).for_each(|file| file.deleted = true);
+        self.files.files.retain(|file| file.id != id);
+        self.view.recent_files.retain(|file| file.id != id);
+        if let Some(starred) = &mut self.files.starred {
+            starred.retain(|file| file.id != id);
+        }
+        self.view.viewer.take_if(|viewer| viewer.file.id == id);
+        self.player.take_if(|player| player.file == id);
+        self.preview.take_if(|preview| preview.player.file == id);
     }
 
     /// Fetches a channel's members again (its details were opened).
@@ -2150,6 +2198,15 @@ impl Workspace {
             }
             // Only ever asked for, never shown.
             Event::Downloaded { .. } => {}
+            Event::FileSaved(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.toast(format!("{name} is in your Downloads folder"), ctx);
+            }
+            Event::File(file) => self.file_changed(&file),
+            Event::FileDeleted(id) => {
+                self.file_deleted(&id);
+                self.toast("File deleted".to_owned(), ctx);
+            }
             Event::Threads { threads, unread } => {
                 self.followed.loading = false;
                 self.followed.loaded = true;
@@ -2229,22 +2286,27 @@ impl Workspace {
                 }
             }
             Event::Forwarded(channel) => {
-                self.view.forward = None;
+                let file = matches!(self.view.forward.take(), Some(form) if matches!(form.what, Forwarding::File(_)));
+                let done = if file { "File shared" } else { "Message forwarded" };
                 let text = match self.conversation(&channel) {
-                    Some(conversation) if conversation.is_channel() => format!("Message forwarded to #{}", conversation.name),
-                    Some(conversation) => format!("Message forwarded to {}", self.title(conversation)),
+                    Some(conversation) if conversation.is_channel() => format!("{done} to #{}", conversation.name),
+                    Some(conversation) => format!("{done} to {}", self.title(conversation)),
                     None => {
                         self.backend.send(Command::FetchConversation(channel));
-                        "Message forwarded".to_owned()
+                        done.to_owned()
                     }
                 };
                 self.toast(text, ctx);
             }
             Event::ForwardFailed(error) => {
+                let mut what = "message";
                 if let Some(form) = &mut self.view.forward {
                     form.sending = false;
+                    if matches!(form.what, Forwarding::File(_)) {
+                        what = "file";
+                    }
                 }
-                self.toast(format!("Couldn't forward the message: {error}"), ctx);
+                self.toast(format!("Couldn't forward the {what}: {error}"), ctx);
             }
             Event::Acted { key } => {
                 self.apps.acting.remove(&key);

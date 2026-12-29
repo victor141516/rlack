@@ -381,7 +381,13 @@ pub struct FileInfo {
     pub pretty_type: String,
     pub size: u64,
     pub url_private: Option<String>,
+    /// Where it is fetched from to be kept.
+    pub download: Option<String>,
     pub permalink: Option<String>,
+    /// In your starred files.
+    pub starred: bool,
+    /// Only its place in the message is left.
+    pub deleted: bool,
     /// A thumbnail at most 480 wide and its size.
     pub thumb: Option<(String, f32, f32)>,
     /// Who shared it, and when (seconds since the epoch).
@@ -389,11 +395,46 @@ pub struct FileInfo {
     pub created: f64,
     /// The channels, private channels and DMs it was shared in.
     pub shared_in: Vec<String>,
+    /// The messages it was shared in, the first one first; only
+    /// `files.info` tells them.
+    pub shares: Vec<FileShare>,
     /// For sound and video rlack can play: where from.
     pub playback: Option<Source>,
     /// How long it lasts in seconds, and how loud along the way (to 100).
     pub duration: f64,
     pub wave: Vec<u8>,
+}
+
+/// A message a file was shared in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileShare {
+    pub channel: String,
+    pub ts: String,
+    pub thread_ts: Option<String>,
+    pub user: String,
+}
+
+impl FileShare {
+    /// `value` holds them by who can see the conversation, then by the
+    /// conversation.
+    fn list(value: &Value) -> Vec<Self> {
+        let conversations = ["public", "private"].iter().flat_map(|kind| value[*kind].as_object().into_iter().flatten());
+        let mut shares: Vec<Self> = conversations
+            .flat_map(|(channel, shares)| shares.as_array().into_iter().flatten().map(move |share| (channel, share)))
+            // Those of a channel's folders have no message to go to.
+            .filter(|(_, share)| share["is_silent_share"] != true)
+            .filter_map(|(channel, share)| {
+                Some(Self {
+                    channel: channel.clone(),
+                    ts: share["ts"].as_str()?.to_owned(),
+                    thread_ts: share["thread_ts"].as_str().map(str::to_owned),
+                    user: share["share_user_id"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect();
+        shares.sort_by(|a, b| a.ts.cmp(&b.ts));
+        shares
+    }
 }
 
 /// Where Slack has a file's sound or video in a form rlack plays: sound as
@@ -423,7 +464,8 @@ impl FileInfo {
         let thumb = ["thumb_480", "thumb_360", "thumb_720", "thumb_160", "thumb_video"]
             .iter()
             .find_map(|key| {
-                let url = value[*key].as_str()?;
+                // One chosen among a video's pictures has an address apart.
+                let url = value[format!("{key}_ts")].as_str().or_else(|| value[*key].as_str())?;
                 let width = value[format!("{key}_w")].as_f64().unwrap_or(360.0) as f32;
                 let height = value[format!("{key}_h")].as_f64().unwrap_or(240.0) as f32;
                 Some((url.to_owned(), width, height))
@@ -437,7 +479,10 @@ impl FileInfo {
             pretty_type: text("pretty_type"),
             size: value["size"].as_u64().unwrap_or(0),
             url_private: value["url_private"].as_str().map(str::to_owned),
+            download: value["url_private_download"].as_str().map(str::to_owned),
             permalink: value["permalink"].as_str().map(str::to_owned),
+            starred: value["is_starred"] == true,
+            deleted: value["mode"] == "tombstone" || value["file_access"] == "file_not_found",
             thumb,
             user: text("user"),
             created: value["created"].as_f64().unwrap_or(0.0),
@@ -446,6 +491,7 @@ impl FileInfo {
                 .flat_map(|key| value[*key].as_array().into_iter().flatten())
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect(),
+            shares: FileShare::list(&value["shares"]),
             playback: playback(value),
             duration: value["duration_ms"].as_f64().unwrap_or_default() / 1000.0,
             wave: value["audio_wave_samples"]
@@ -455,6 +501,11 @@ impl FileInfo {
                 .map(|tall| tall.as_f64().unwrap_or_default().clamp(0.0, 100.0) as u8)
                 .collect(),
         })
+    }
+
+    /// What it goes by: its title, or without one its name.
+    pub fn label(&self) -> &str {
+        if self.title.is_empty() { &self.name } else { &self.title }
     }
 
     pub fn is_video(&self) -> bool {
@@ -1746,6 +1797,30 @@ impl NotifyPrefs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_tells_where_it_was_shared() {
+        let value = serde_json::json!({
+            "id": "F1", "is_starred": true,
+            "thumb_video": "https://a/old.jpeg", "thumb_video_w": 960, "thumb_video_h": 540,
+            "thumb_video_ts": "https://a/chosen.jpeg?1",
+            "shares": {
+                "public": {"C1": [
+                    {"ts": "30.0", "share_user_id": "U1", "is_silent_share": true},
+                    {"ts": "20.0", "share_user_id": "U1", "is_silent_share": false},
+                ]},
+                "private": {"D1": [{"ts": "10.0", "thread_ts": "5.0", "share_user_id": "U2"}]},
+            },
+        });
+        let file = FileInfo::from_json(&value).unwrap();
+        let shares: Vec<_> = file.shares.iter().map(|share| (share.channel.as_str(), share.ts.as_str(), share.thread_ts.as_deref())).collect();
+        assert_eq!(shares, [("D1", "10.0", Some("5.0")), ("C1", "20.0", None)]);
+        assert_eq!(file.thumb, Some(("https://a/chosen.jpeg?1".to_owned(), 960.0, 540.0)));
+        assert!(file.starred && !file.deleted);
+        for gone in [json!({"id": "F1", "mode": "tombstone"}), json!({"id": "F1", "filetype": "mp4", "file_access": "file_not_found"})] {
+            assert!(FileInfo::from_json(&gone).unwrap().deleted, "{gone}");
+        }
+    }
+
     /// A huddle's message as Slack sends it, while on and once over.
     #[test]
     fn huddles() {

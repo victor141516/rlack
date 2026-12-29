@@ -32,8 +32,8 @@ blink.
 - 📌 Pinned messages and bookmarks in tabs under a conversation's name, to open, add, change and remove. Links to your workspace's messages open right here.
 - 🪟 The window's buttons live in the top bar, as in Slack's desktop app (or keep the system title bar, from your avatar menu).
 - 🧩 Apps. Their buttons, menus and date pickers work, and the forms they open show over the window, with every kind of field. Type `/` for slash commands and shortcuts; the ones for messages are in each message's More actions menu. An app's DM has its Home tab.
-- 📎 Files. The "+" button, drag and drop or paste; upload progress, previews and an image viewer.
-- ▶️ Sound and video. Audio files and clips play in the conversation, videos in the viewer, in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
+- 📎 Files. The "+" button, drag and drop, or paste: files copied in your system's file manager are attached, not their names. Upload progress, previews and an image viewer.
+- ▶️ Sound and video. Audio files, clips and videos play in the conversation. A video plays without sound while the pointer is on it, a click gives it its sound, and it opens in large from there; at a quarter to twice the speed, and with a menu to download it, share it, choose its thumbnail and more. All in the formats Slack prepares for playing (H.264 and AAC); the rest open in the browser.
 - 🔴 Real time. Messages, edits, reactions, typing, presence and read marks over Slack's websocket, with catch-up after reconnecting.
 - 🎧 Huddles. Start one, join it or answer a call and talk from rlack, with everyone else on Slack's own apps: echo and noise taken out, mute, who is there, talking or muted, and your choice of microphone, speaker and camera. Its window shows people's cameras and the screens they share, which you can draw on when whoever shares allows it. Turn on your own camera, or share a whole screen or a single window (on Windows and macOS), where the others can draw too.
 - 🔎 Search (Ctrl+K), the Directories page (people, channels, user groups), new DMs and group DMs, profiles and your status.

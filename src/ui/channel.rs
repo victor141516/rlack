@@ -413,7 +413,7 @@ fn huddle_button(ui: &Ui, ws: &Workspace, channel: &str, center: egui::Pos2, act
     if response.clicked() {
         actions.push(if inside { Action::LeaveHuddle } else { Action::JoinHuddle(channel.to_owned()) });
     }
-    egui::Popup::context_menu(&response).width(240.0).show(|ui| {
+    widgets::by_pointer(egui::Popup::context_menu(&response)).width(240.0).show(|ui| {
         if widgets::icon_menu_item(ui, Some(Icon::ExternalLink), "Huddle in the browser", "", theme::TEXT).clicked() {
             actions.push(Action::OpenUrl(ws.huddle_link(channel)));
         }

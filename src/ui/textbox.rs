@@ -312,7 +312,7 @@ fn keys(ui: &Ui, ws: &Workspace, field: &mut Field, id: Id, mentions: &mut Vec<(
             }
             Event::Key { key: Key::V, .. } => {
                 // The text alone.
-                let Some(Event::Paste(pasted)) = textmenu::clipboard() else { continue };
+                let Some(Event::Paste(pasted)) = textmenu::clipboard().event else { continue };
                 let pasted = clip::pasted(ctx, ws, &field.doc, &range, &pasted, false, mentions);
                 range = field.replace(range, &pasted);
             }

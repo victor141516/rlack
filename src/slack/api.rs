@@ -140,22 +140,35 @@ impl Client {
 
     /// Fetches a private file's bytes from its `url_private`.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
+        Ok(self.fetch(url).await?.bytes().await.context("download")?.to_vec())
+    }
+
+    /// Fetches a private file into `into`, however large.
+    pub async fn download_to(&self, url: &str, into: &mut tokio::fs::File) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut response = self.fetch(url).await?;
+        while let Some(piece) = response.chunk().await.context("download")? {
+            into.write_all(&piece).await?;
+        }
+        Ok(into.flush().await?)
+    }
+
+    async fn fetch(&self, url: &str) -> Result<reqwest::Response> {
         let url = reqwest::Url::parse(url).context("download: bad address")?;
         // Only Slack's own hosts get the session, never a third party's.
         let slack = url.host_str().is_some_and(|host| host == "slack.com" || host.ends_with(".slack.com"));
         if url.scheme() != "https" || !slack {
             bail!("the file is kept outside Slack, at {url}");
         }
-        let response = self
-            .http
+        self.http
             .get(url)
             .header(reqwest::header::COOKIE, self.cookie_header())
+            .timeout(Duration::from_secs(3600))
             .send()
             .await
             .context("download: request failed")?
             .error_for_status()
-            .context("download")?;
-        Ok(response.bytes().await.context("download")?.to_vec())
+            .context("download")
     }
 
     /// Calls an edge cache endpoint (`users/info`, `users/list`, ...).

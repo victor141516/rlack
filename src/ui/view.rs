@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::model::FileInfo;
+
 #[derive(Default, Clone)]
 pub struct Draft {
     pub text: String,
@@ -305,10 +307,11 @@ pub struct ViewState {
     pub focus: Option<String>,
     /// Whether the composers show the formatting bar ("Aa").
     pub format_bar: bool,
-    /// The picture open in the full-window viewer.
-    pub viewer: Option<crate::model::FileInfo>,
+    /// The picture, sound or video open in the full-window viewer.
+    pub viewer: Option<Viewer>,
+    pub file_dialog: Option<FileDialog>,
     /// Files opened this session, newest first, for the Files view.
-    pub recent_files: Vec<crate::model::FileInfo>,
+    pub recent_files: Vec<FileInfo>,
     /// The Files view's search field.
     pub file_search: String,
     pub modal: Option<Modal>,
@@ -329,12 +332,42 @@ pub struct ViewState {
     pub hover: Option<String>,
 }
 
-/// The Forward this message dialog: the message, where it goes, and the
-/// note above it.
-#[derive(Clone, Debug, Default)]
+/// What the Forward dialog passes on.
+#[derive(Clone, Debug)]
+pub enum Forwarding {
+    Message { channel: String, ts: String },
+    File(Box<FileInfo>),
+}
+
+/// The file open in the full-window viewer.
+#[derive(Clone, Debug)]
+pub struct Viewer {
+    pub file: FileInfo,
+    /// The conversation and thread of the message it was opened from.
+    pub from: Option<(String, String)>,
+}
+
+/// A dialog about a file.
+#[derive(Clone, Debug)]
+pub struct FileDialog {
+    pub file: FileInfo,
+    pub kind: FileDialogKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDialogKind {
+    Details,
+    /// Choosing which of a video's pictures stands for it.
+    Thumbnail,
+    /// "Are you sure you want to delete this file?"
+    Delete,
+}
+
+/// The Forward dialog: what is passed on, where it goes, and the note above
+/// it.
+#[derive(Clone, Debug)]
 pub struct ForwardForm {
-    pub channel: String,
-    pub ts: String,
+    pub what: Forwarding,
     pub query: String,
     pub suggestion: usize,
     pub to: Option<crate::backend::Recipient>,
@@ -344,12 +377,8 @@ pub struct ForwardForm {
 }
 
 impl ForwardForm {
-    pub fn new(channel: &str, ts: &str) -> Self {
-        Self {
-            channel: channel.to_owned(),
-            ts: ts.to_owned(),
-            ..Self::default()
-        }
+    pub fn new(what: Forwarding) -> Self {
+        Self { what, query: String::new(), suggestion: 0, to: None, text: String::new(), sending: false }
     }
 }
 
@@ -359,7 +388,7 @@ impl ViewState {
     }
 
     /// Which of the dialogs and popovers drawn over a window are open.
-    pub fn overlays(&self) -> [bool; 7] {
+    pub fn overlays(&self) -> [bool; 8] {
         [
             self.picker.is_some(),
             self.confirm_delete.is_some(),
@@ -367,6 +396,7 @@ impl ViewState {
             self.schedule.is_some(),
             self.hover_card.is_some(),
             self.viewer.is_some(),
+            self.file_dialog.is_some(),
             self.status.is_some(),
         ]
     }
@@ -374,7 +404,7 @@ impl ViewState {
     /// After drawing a window: one that opened an overlay owns them, so
     /// they are drawn over it (`owner` names a thread window; `None` is the
     /// main one).
-    pub fn claim_overlays(&mut self, before: [bool; 7], owner: Option<&(String, String)>) {
+    pub fn claim_overlays(&mut self, before: [bool; 8], owner: Option<&(String, String)>) {
         if self.overlays().iter().zip(before).any(|(now, was)| *now && !was) {
             self.overlay_owner = owner.cloned();
         }

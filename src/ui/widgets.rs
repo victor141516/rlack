@@ -3,8 +3,8 @@
 
 use chrono::{Datelike, Local, TimeZone};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, load::TexturePoll,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Popup, Rect, RectAlign, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    load::TexturePoll, pos2, vec2,
 };
 
 use crate::theme::{self, Icon};
@@ -252,7 +252,71 @@ pub fn hline(ui: &mut Ui, color: Color32) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, color));
 }
 
+/// Whether the pointer has been `over` what `id` names for `seconds`,
+/// rather than passing on its way elsewhere.
+pub fn resting(ui: &Ui, id: egui::Id, over: bool, seconds: f64) -> bool {
+    let id = id.with("resting-since");
+    if !over {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return false;
+    }
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || now));
+    let left = seconds - (now - since);
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    left <= 0.0
+}
+
 // --- Menus
+
+/// Puts a right-click menu at the pointer: to its right and below it, or
+/// to whichever sides have the room.
+pub fn by_pointer(popup: Popup<'_>) -> Popup<'_> {
+    let popup = popup.at_pointer_fixed();
+    let align = match (popup.get_anchor_rect(), popup.get_expected_size()) {
+        (Some(at), Some(size)) => roomiest(popup.ctx().content_rect(), at.min, size),
+        _ => RectAlign::BOTTOM_START,
+    };
+    popup.align(align).align_alternatives(&[])
+}
+
+/// Which way a menu this big opens from `at` in a window.
+fn roomiest(window: Rect, at: egui::Pos2, size: Vec2) -> RectAlign {
+    let leftwards = at.x + size.x > window.right() && at.x - window.left() > window.right() - at.x;
+    let upwards = at.y + size.y > window.bottom() && at.y - window.top() > window.bottom() - at.y;
+    match (leftwards, upwards) {
+        (false, false) => RectAlign::BOTTOM_START,
+        (true, false) => RectAlign::BOTTOM_END,
+        (false, true) => RectAlign::TOP_START,
+        (true, true) => RectAlign::TOP_END,
+    }
+}
+
+/// What a menu's rows below are about.
+pub fn menu_title(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new(text).font(theme::regular(13.0)).color(theme::MUTED));
+    });
+}
+
+/// A row of a menu of choices, marked when it is the one there is.
+pub fn choice_item(ui: &mut Ui, text: &str, chosen: bool) -> Response {
+    let row = menu_item(ui, text, "", theme::TEXT);
+    if chosen {
+        paint_icon(ui, Icon::Check, pos2(row.rect.right() - 24.0, row.rect.center().y), 16.0, theme::TEXT);
+    }
+    row
+}
+
+/// The hairline between a menu's sections, across the whole menu.
+pub fn menu_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+    ui.painter().hline(rect.left() - 12.0..=rect.right() + 12.0, rect.center().y, Stroke::new(1.0, theme::DIVIDER));
+}
 
 /// A row of a Slack menu: the label and an optional muted `hint` on the
 /// right (a shortcut, a value, "›"), blue under the pointer.
@@ -413,7 +477,29 @@ pub fn tab_row(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::ago_label;
+    use egui::{Pos2, Rect, RectAlign, pos2, vec2};
+
+    use super::{ago_label, roomiest};
+
+    /// To the right and down where it fits, else to the other side; when it
+    /// fits on neither, to the one with more room.
+    #[test]
+    fn menus_open_where_there_is_room() {
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let menu = vec2(300.0, 400.0);
+        let cases = [
+            (pos2(100.0, 100.0), RectAlign::BOTTOM_START),
+            (pos2(900.0, 100.0), RectAlign::BOTTOM_END),
+            (pos2(100.0, 550.0), RectAlign::TOP_START),
+            (pos2(900.0, 550.0), RectAlign::TOP_END),
+            (pos2(700.0, 200.0), RectAlign::BOTTOM_START),
+            (pos2(900.0, 250.0), RectAlign::BOTTOM_END),
+            (pos2(100.0, 350.0), RectAlign::TOP_START),
+        ];
+        for (at, way) in cases {
+            assert_eq!(roomiest(window, at, menu), way, "{at:?}");
+        }
+    }
 
     #[test]
     fn ago_label_counts_minutes_within_the_hour() {

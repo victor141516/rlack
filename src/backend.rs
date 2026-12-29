@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 
@@ -92,6 +92,22 @@ pub enum Command {
     Upload(Upload),
     /// The file with this id and its bytes.
     Download(String),
+    /// Keeps a file in the person's Downloads folder.
+    SaveFile { name: String, url: String },
+    /// What Slack knows of the file with this id, the messages it was
+    /// shared in among it.
+    LoadFile(String),
+    /// Shares a file already on Slack in another conversation.
+    ShareFile { file: String, to: Recipient, note: Option<Value> },
+    /// Adds a file to your starred ones, or takes it out.
+    StarFile { file: String, on: bool },
+    /// Puts a file among a conversation's bookmarks, or in one of their
+    /// folders.
+    BookmarkFile { channel: String, file: String, title: String, link: String, folder: Option<String> },
+    /// Makes the picture at these milliseconds a video's thumbnail.
+    SetThumbnail { file: String, at: u64 },
+    /// Deletes a file for everyone.
+    DeleteFile(String),
     /// Chooses a conversation's notifications (its header's bell).
     SetNotify { channel: String, notify: Notify },
     /// Mutes a conversation or unmutes it, keeping what it notifies about.
@@ -499,6 +515,11 @@ pub enum Event {
     Uploaded { client_msg_id: String, file_ids: Vec<String> },
     UploadFailed { client_msg_id: String, error: String },
     Downloaded { file: FileInfo, bytes: Vec<u8> },
+    /// A file was kept here.
+    FileSaved(PathBuf),
+    /// How a file is now.
+    File(Box<FileInfo>),
+    FileDeleted(String),
     /// The followed threads, and how many of their replies are unread.
     Threads { threads: Vec<FollowedThread>, unread: u32 },
     Drafts(Vec<ServerDraft>),
@@ -1712,8 +1733,7 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             }
         }
         Command::Download(id) => {
-            let value = client.call("files.info", &[("file", id.as_str())]).await?;
-            let file = FileInfo::from_json(&value["file"]).context("files.info: no file")?;
+            let file = file_info(client, &id).await?;
             anyhow::ensure!(
                 file.size <= DOWNLOAD_LIMIT,
                 "{} is larger than {} MB",
@@ -1723,6 +1743,52 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
             let url = file.url_private.as_deref().context("the file has no contents on Slack")?;
             let bytes = client.download(url).await?;
             events.emit(Event::Downloaded { file, bytes });
+        }
+        Command::SaveFile { name, url } => events.emit(Event::FileSaved(save_file(client, &name, &url).await?)),
+        Command::LoadFile(id) => events.emit(Event::File(Box::new(file_info(client, &id).await?))),
+        Command::ShareFile { file, to, note } => {
+            let shared = async {
+                let target = conversation_of(client, to).await?;
+                let note = note.map(|blocks| blocks.to_string());
+                let mut params = vec![("files", file.as_str()), ("channel", target.as_str()), ("resharing_aware", "true")];
+                params.extend(note.as_deref().map(|note| ("blocks", note)));
+                client.call("files.share", &params).await?;
+                anyhow::Ok(target)
+            };
+            match shared.await {
+                Ok(target) => events.emit(Event::Forwarded(target)),
+                Err(error) => events.emit(Event::ForwardFailed(format!("{error:#}"))),
+            }
+        }
+        Command::StarFile { file, on } => {
+            let method = if on { "stars.add" } else { "stars.remove" };
+            client.call(method, &[("file", file.as_str())]).await.context("Couldn't change your starred files")?;
+            events.emit(Event::File(Box::new(file_info(client, &file).await?)));
+        }
+        Command::BookmarkFile { channel, file, title, link, folder } => {
+            let mut params = vec![
+                ("channel", channel.as_str()),
+                ("title", title.as_str()),
+                ("link", link.as_str()),
+                ("type", "file"),
+                ("entity_id", file.as_str()),
+            ];
+            params.extend(folder.as_deref().map(|folder| ("parent_id", folder)));
+            client.call("bookmarks.add", &params).await.context("Couldn't add the file")?;
+            let bookmarks = bookmarks(client, &channel).await?;
+            events.emit(Event::Bookmarks { channel, bookmarks });
+        }
+        Command::SetThumbnail { file, at } => {
+            let at = at.to_string();
+            client
+                .call("files.generateThumbnails", &[("id", file.as_str()), ("offset_ms", at.as_str())])
+                .await
+                .context("Couldn't change the thumbnail")?;
+            events.emit(Event::File(Box::new(file_info(client, &file).await?)));
+        }
+        Command::DeleteFile(id) => {
+            client.call("files.delete", &[("file", id.as_str())]).await.context("Couldn't delete the file")?;
+            events.emit(Event::FileDeleted(id));
         }
         Command::LoadThreads => {
             let value = match client.call("subscriptions.thread.getView", &[("limit", "25")]).await {
@@ -1991,15 +2057,7 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
         }
         Command::Forward { channel, ts, to, text } => {
             let shared = async {
-                let target = match to {
-                    Recipient::Conversation(id) => id,
-                    Recipient::Person(user) => {
-                        let value = client
-                            .call("conversations.open", &[("users", user.as_str()), ("return_im", "true")])
-                            .await?;
-                        value["channel"]["id"].as_str().context("no conversation opened")?.to_owned()
-                    }
-                };
+                let target = conversation_of(client, to).await?;
                 let mut params = vec![
                     ("channel", channel.as_str()),
                     ("timestamp", ts.as_str()),
@@ -2088,6 +2146,61 @@ fn failed(events: &Events, listing: Listing, error: &anyhow::Error) {
         listing,
         error: format!("{error:#}"),
     });
+}
+
+async fn file_info(client: &Client, id: &str) -> Result<FileInfo> {
+    let value = client.call("files.info", &[("file", id)]).await?;
+    FileInfo::from_json(&value["file"]).context("files.info: no file")
+}
+
+/// The conversation to send to: a person's DM is opened if need be.
+async fn conversation_of(client: &Client, to: Recipient) -> Result<String> {
+    match to {
+        Recipient::Conversation(id) => Ok(id),
+        Recipient::Person(user) => {
+            let value = client.call("conversations.open", &[("users", user.as_str()), ("return_im", "true")]).await?;
+            Ok(value["channel"]["id"].as_str().context("no conversation opened")?.to_owned())
+        }
+    }
+}
+
+/// Fetches a file into the Downloads folder: where it is then.
+async fn save_file(client: &Client, name: &str, url: &str) -> Result<PathBuf> {
+    let folders = directories::UserDirs::new().context("There is no folder to save files in")?;
+    let folder = folders.download_dir().unwrap_or_else(|| folders.home_dir());
+    let (path, mut into) = new_file(folder, name).await.with_context(|| format!("Couldn't save {name}"))?;
+    if let Err(error) = client.download_to(url, &mut into).await {
+        drop(into);
+        if let Err(error) = tokio::fs::remove_file(&path).await {
+            log::warn!("removing {}: {error}", path.display());
+        }
+        return Err(error.context(format!("Couldn't save {name}")));
+    }
+    Ok(path)
+}
+
+/// A new file in `folder` called `name`, or `name (1)` and so on when that
+/// one is there. The name is somebody else's: it stays in the folder.
+async fn new_file(folder: &Path, name: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    let safe = |letter: char| if letter.is_control() || r#"/\:*?"<>|"#.contains(letter) { '_' } else { letter };
+    let name: String = name.chars().map(safe).collect();
+    let name = match name.trim().trim_end_matches('.') {
+        "" => "file",
+        name => name,
+    };
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let mut copy = 0;
+    loop {
+        let path = folder.join(if copy == 0 { name.to_owned() } else { format!("{stem} ({copy}){extension}") });
+        match tokio::fs::File::create_new(&path).await {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => copy += 1,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Reads files from disk, off the runtime's threads, into a composer.
@@ -2528,4 +2641,34 @@ async fn emoji(client: &Client) -> Result<HashMap<String, CustomEmoji>> {
         out.insert(name.clone(), resolved);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_file;
+
+    /// Whatever a file is called on Slack, it lands in the folder, and
+    /// beside those there rather than over them.
+    #[tokio::test]
+    async fn files_are_saved_in_the_folder_only() {
+        let folder = std::env::temp_dir().join(format!("rlack-new-file-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let cases = [
+            ("clip.mp4", "clip.mp4"),
+            ("clip.mp4", "clip (1).mp4"),
+            ("clip.mp4", "clip (2).mp4"),
+            ("../../up.exe", ".._.._up.exe"),
+            (r"C:\Windows\x.dll", "C__Windows_x.dll"),
+            (" notes. ", "notes"),
+            ("..", "file"),
+            ("", "file (1)"),
+            (".env", ".env"),
+        ];
+        for (name, saved) in cases {
+            let (path, _) = new_file(&folder, name).await.unwrap();
+            assert_eq!(path, folder.join(saved), "{name:?}");
+            assert!(path.is_file(), "{name:?}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

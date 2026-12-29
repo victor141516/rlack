@@ -10,7 +10,7 @@ use egui::{
 
 use super::Action;
 use super::text::{self, Base, Link, Target};
-use super::view::{ForwardForm, PickerTarget, ViewState};
+use super::view::{ForwardForm, Forwarding, PickerTarget, ViewState};
 use super::clip::{self, Clip};
 use super::{attachments, format, player, profile, widgets};
 use crate::blockkit::{self, Origin, Service};
@@ -133,14 +133,11 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
     let more_id = more_menu_id(row.pane, &message.ts);
     // A right click on the message opens its More actions, as in Slack;
     // on its time, the link's menu instead.
-    if !editing
+    let asked = !editing
         && !message.pending
         && ui.rect_contains_pointer(rect)
         && ui.input(|input| input.pointer.secondary_clicked())
-        && !Popup::is_id_open(ui.ctx(), link_menu_id(row.pane, &message.ts))
-    {
-        Popup::open_id(ui.ctx(), more_id);
-    }
+        && !Popup::is_id_open(ui.ctx(), link_menu_id(row.pane, &message.ts));
     let picker_open = matches!(&view.picker, Some((PickerTarget::Reaction { ts, .. }, _)) if *ts == message.ts);
     let hovered = !editing
         && !message.pending
@@ -182,7 +179,7 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, row: Row<'_>, act
             Popup::close_id(ui.ctx(), more_id);
             run(ui, ws, view, &row, act, actions);
         }
-        toolbar_ui(ui, ws, view, &row, toolbar, more_id, own, saved.is_some(), actions);
+        toolbar_ui(ui, ws, view, &row, toolbar, (more_id, asked), own, saved.is_some(), actions);
     }
     rect.height()
 }
@@ -226,8 +223,7 @@ fn time_link(
             ts: message.ts.clone(),
         });
     }
-    Popup::context_menu(&response)
-        .id(link_menu_id(row.pane, &message.ts))
+    widgets::by_pointer(Popup::context_menu(&response).id(link_menu_id(row.pane, &message.ts)))
         .show(|ui| {
             if widgets::icon_menu_item(ui, Some(Icon::Link), "Copy link", "", theme::TEXT).clicked() {
                 ui.ctx().copy_text(permalink(ws, row.channel, message));
@@ -361,7 +357,7 @@ fn run(ui: &Ui, ws: &Workspace, view: &mut ViewState, row: &Row<'_>, act: Act, a
         Act::CopyLink => ui.ctx().copy_text(permalink(ws, row.channel, message)),
         Act::CopyText if message.blocks.is_empty() => ui.ctx().copy_text(message.text.clone()),
         Act::CopyText => clip::copy(ui.ctx(), Clip::of(ws, &message.blocks)),
-        Act::Forward => view.forward = Some(ForwardForm::new(&channel, &ts)),
+        Act::Forward => view.forward = Some(ForwardForm::new(Forwarding::Message { channel, ts })),
         Act::Shortcut(index) => {
             let shortcut = ws.shortcuts.get(index).cloned();
             actions.extend(shortcut.map(|shortcut| Action::RunShortcut(Box::new(shortcut), Some((channel, ts)))));
@@ -625,7 +621,7 @@ fn body(ui: &mut Ui, ws: &Workspace, channel: &str, message: &Message, system: b
     }
     for file in &message.files {
         ui.add_space(6.0);
-        file_ui(ui, ws, message, file, actions);
+        file_ui(ui, ws, channel, message, file, actions);
     }
     for attachment in &message.attachments {
         ui.add_space(8.0);
@@ -843,18 +839,23 @@ pub fn paint_emoji(ui: &Ui, ws: &Workspace, name: &str, rect: Rect) {
     }
 }
 
-/// A shared file as Slack draws it: a picture (named above it) or a
-/// video's still that opens the viewer, sound to play, or a card with the
-/// file's kind, name, type and size that opens the file in Slack. Files
-/// still uploading show their progress.
-fn file_ui(ui: &mut Ui, ws: &Workspace, message: &Message, file: &FileInfo, actions: &mut Vec<Action>) {
+/// A shared file as Slack draws it: a picture (named above it) that opens
+/// the viewer, a video or sound to play, or a card with the file's kind,
+/// name, type and size that opens the file in Slack. Files still uploading
+/// show their progress.
+fn file_ui(ui: &mut Ui, ws: &Workspace, channel: &str, message: &Message, file: &FileInfo, actions: &mut Vec<Action>) {
     let progress = message
         .client_msg_id
         .as_ref()
         .filter(|_| message.pending)
         .and_then(|id| ws.uploads.get(id))
         .map(|sending| attachments::progress(sending, &file.id));
-    let name = if file.title.is_empty() { &file.name } else { &file.title };
+    if file.deleted {
+        let said = egui::RichText::new("This file was deleted.").font(theme::italic(14.0)).color(theme::MUTED);
+        ui.label(said);
+        return;
+    }
+    let name = file.label();
     if file.is_image()
         && let Some((url, width, height)) = &file.thumb
     {
@@ -884,7 +885,9 @@ fn file_ui(ui: &mut Ui, ws: &Workspace, message: &Message, file: &FileInfo, acti
     }
     if file.playback.is_some() {
         if file.is_video() {
-            player::video_still(ui, file, name, actions);
+            let thread = message.thread_ts.as_ref().unwrap_or(&message.ts);
+            let spot = Id::unique(("video", ui.scope_id(), &message.ts, &file.id));
+            player::video(ui, ws, file, spot, (channel, thread), actions);
         } else {
             player::audio_card(ui, ws, file, name, actions);
         }
@@ -1287,7 +1290,7 @@ fn toolbar_ui(
     view: &mut ViewState,
     row: &Row<'_>,
     rect: Rect,
-    more_id: Id,
+    (more_id, asked): (Id, bool),
     own: bool,
     saved: bool,
     actions: &mut Vec<Action>,
@@ -1356,11 +1359,16 @@ fn toolbar_ui(
     }
     let more = tool_button(&mut bar, Icon::EllipsisVertical, "More actions");
     let frame = egui::Frame::menu(ui.style()).inner_margin(egui::Margin::same(12));
-    Popup::menu(&more)
-        .id(more_id)
-        .align(RectAlign::LEFT_START)
-        .gap(4.0)
-        .width(300.0)
+    let menu = Popup::menu(&more).id(more_id);
+    // Beside its button, or where the message was right-clicked.
+    let menu = if asked {
+        widgets::by_pointer(menu.open_memory(egui::SetOpenCommand::Bool(true)))
+    } else if Popup::position_of_id(ui.ctx(), more_id).is_some() {
+        widgets::by_pointer(menu)
+    } else {
+        menu.align(RectAlign::LEFT_START).gap(4.0)
+    };
+    menu.width(300.0)
         .frame(frame)
         .show(|ui| {
             if let Some(chosen) = more_menu(ui, ws, row, own, saved) {
@@ -1424,7 +1432,7 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
         if item(ui, Icon::Pencil, "Edit message", "E") {
             act = Some(Act::Edit);
         }
-        menu_divider(ui);
+        widgets::menu_divider(ui);
     }
     if !message.is_reply() && item(ui, Icon::Unreads, "Mark unread", "U") {
         act = Some(Act::MarkUnread);
@@ -1462,14 +1470,14 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
             act = Some(Act::Replies(!on));
         }
     }
-    menu_divider(ui);
+    widgets::menu_divider(ui);
     if item(ui, Icon::Link, "Copy link", "L") {
         act = Some(Act::CopyLink);
     }
     if item(ui, Icon::Format, "Copy message", "Ctrl+C") {
         act = Some(Act::CopyText);
     }
-    menu_divider(ui);
+    widgets::menu_divider(ui);
     let pinned = message.pinned_by.is_some();
     let label = match (pinned, ws.conversation(row.channel).is_some_and(|c| c.is_channel())) {
         (false, true) => "Pin to channel",
@@ -1483,7 +1491,7 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
     let shortcuts: Vec<(usize, &Shortcut)> =
         ws.shortcuts.iter().enumerate().filter(|(_, shortcut)| shortcut.on_message).collect();
     if !shortcuts.is_empty() {
-        menu_divider(ui);
+        widgets::menu_divider(ui);
         let mut shortcut = |ui: &mut Ui, (index, shortcut): (usize, &Shortcut)| {
             if widgets::menu_item(ui, &shortcut.name, &shortcut.app.name, theme::TEXT).clicked() {
                 act = Some(Act::Shortcut(index));
@@ -1508,22 +1516,12 @@ fn more_menu(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, own: bool, saved: bool)
         }
     }
     if own {
-        menu_divider(ui);
+        widgets::menu_divider(ui);
         if widgets::menu_item(ui, "Delete message…", "delete", theme::DANGER).clicked() {
             act = Some(Act::Delete);
         }
     }
     act
-}
-
-/// The hairline between a menu's sections, across the whole menu.
-fn menu_divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
-    ui.painter().hline(
-        rect.left() - 12.0..=rect.right() + 12.0,
-        rect.center().y,
-        Stroke::new(1.0, theme::DIVIDER),
-    );
 }
 
 /// The message as a person would type it, for editing and copying.

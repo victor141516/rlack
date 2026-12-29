@@ -53,6 +53,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        clipboard_shortcuts: !ui::textmenu::reaches_clipboard(),
         ..Default::default()
     };
     eframe::run_native(

@@ -48,7 +48,8 @@
 //! - `RLACK_KEYS=alt+down,alt+up` presses those keys in turn once the
 //!   conversation has loaded, each after the last one's has.
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
-//!   the keys; `right:x,y` with the right button, `drag:x,y:x,y` drags
+//!   the keys; `right:x,y` with the right button, `move:x,y` only moves
+//!   the pointer there, `drag:x,y:x,y` drags
 //!   from the one point to the other, `type:text` types, `key:ctrl+Enter`
 //!   presses, `copy` and `paste` copy and paste (without the system's
 //!   clipboard), `scroll:-300` turns the wheel, `wait:3` waits that many
@@ -311,7 +312,7 @@ impl Snapshot {
                 .as_ref()
                 .and_then(|c| ws.histories.get(c))
                 .and_then(|h| h.messages.iter().rev().flat_map(|m| &m.files).find(|f| f.name == name))
-                .cloned();
+                .map(|file| ui::view::Viewer { file: file.clone(), from: None });
         }
         if loaded && let Some(ts) = self.hover.take() {
             ws.view.hover = Some(ts);
@@ -514,6 +515,7 @@ fn inputs() -> Vec<Input> {
                 inputs.push(vec![button(pos, which, true)]);
                 inputs.push(vec![button(pos, which, false)]);
             }
+            "move" => inputs.extend(point(at).map(|pos| vec![egui::Event::PointerMoved(pos)])),
             "type" => inputs.push(vec![egui::Event::Text(at.to_owned())]),
             "key" => inputs.extend(parse_key(at).map(key_press)),
             "scroll" => inputs.push(vec![egui::Event::MouseWheel {
@@ -659,7 +661,8 @@ fn show(ws: &mut Workspace, view: &str, ctx: &egui::Context) {
         }
         "forward" => {
             let (ts, query) = argument.split_once(':').unwrap_or((argument, ""));
-            let mut form = ui::view::ForwardForm::new(&channel, ts);
+            let what = ui::view::Forwarding::Message { channel, ts: ts.to_owned() };
+            let mut form = ui::view::ForwardForm::new(what);
             query.clone_into(&mut form.query);
             ws.view.forward = Some(form);
         }

@@ -8,11 +8,12 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    Vec2, ViewportId, pos2, vec2,
 };
 
-use super::view::ViewState;
-use super::{Action, player, widgets};
+use super::player::{CONTROLS, Place, Preview};
+use super::view::{FileDialog, FileDialogKind, ForwardForm, Forwarding, ViewState, Viewer};
+use super::{Action, filemenu, player, textmenu, widgets};
 use crate::backend::{Command, StagedFile};
 use crate::media::{Player, Stage};
 use crate::model::FileInfo;
@@ -28,13 +29,31 @@ pub enum FileAction {
     /// Opens a file: pictures, sound and video in the viewer, the rest in
     /// Slack in the browser.
     View(Box<FileInfo>),
+    /// Opens in the viewer the video among the messages at `spot`, where it
+    /// had got to. `from` is the conversation and thread it is in.
+    Enlarge { file: Box<FileInfo>, spot: Id, from: (String, String) },
+    CloseViewer,
     /// Plays a file, or pauses it.
-    Play(Box<FileInfo>),
-    /// Goes to a second of the file playing.
-    Seek(f64),
+    Play { file: Box<FileInfo>, spot: Option<Id> },
+    /// The pointer is on a video: it plays without sound.
+    Preview { file: Box<FileInfo>, spot: Id, window: ViewportId },
+    /// The pointer left it.
+    Leave,
+    /// Plays a video among the messages with its sound.
+    Choose { file: Box<FileInfo>, spot: Id },
+    /// Goes to a second of the file playing at `spot`.
+    Seek { spot: Option<Id>, at: f64 },
+    /// Plays it this many times as fast.
+    Speed { spot: Option<Id>, speed: f64 },
     Mute(bool),
-    /// Lets go of the file playing.
-    Stop,
+    Dialog(Box<FileDialog>),
+    Share(Box<FileInfo>),
+    Download(Box<FileInfo>),
+    Star { id: String, on: bool },
+    Bookmark { channel: String, file: Box<FileInfo>, folder: Option<String> },
+    /// The picture at this second becomes the video's thumbnail.
+    SetThumbnail { id: String, at: f64 },
+    Delete(String),
 }
 
 /// How many files the Files view's Recently viewed remembers.
@@ -46,29 +65,52 @@ pub fn apply(ws: &mut Workspace, action: FileAction, ctx: &egui::Context) {
         FileAction::Drop { key, paths } => ws.backend.send(Command::StagePaths { key, paths }),
         FileAction::Paste { key, image } => ws.backend.send(Command::StageImage { key, image }),
         FileAction::Remove { key, id } => ws.unstage(&key, &id, ctx),
-        FileAction::View(file) => {
-            let recent = &mut ws.view.recent_files;
-            recent.retain(|seen| seen.id != file.id);
-            recent.insert(0, (*file).clone());
-            recent.truncate(RECENT_FILES);
-            if file.is_image() {
-                ws.view.viewer = Some(*file);
-            } else if file.playback.is_some() {
-                if ws.player.as_ref().is_none_or(|player| player.file != file.id) {
-                    play(ws, &file, ctx);
+        FileAction::View(file) => view(ws, *file, None, ctx),
+        FileAction::Enlarge { file, spot, from } => {
+            choose(ws, &file, spot, ctx);
+            view(ws, *file, Some(from), ctx);
+        }
+        FileAction::CloseViewer => {
+            // One among the messages stays there, paused where it was.
+            match &ws.player {
+                Some(player) if ws.view.viewer.is_some() && player.spot.is_some() => player.pause(),
+                Some(_) if ws.view.viewer.is_some() => ws.player = None,
+                _ => {}
+            }
+            ws.view.viewer = None;
+        }
+        FileAction::Play { file, spot } => match player::playing_at(ws, spot) {
+            Some(player) if player.file == file.id && !matches!(player.stage(), Stage::Failed(_)) => player.toggle(),
+            _ => play(ws, &file, spot, ctx),
+        },
+        FileAction::Preview { file, spot, window } => match &mut ws.preview {
+            Some(preview) if preview.player.spot == Some(spot) && preview.player.file == file.id => {
+                (preview.on, preview.window) = (true, window);
+                if !preview.player.playing() {
+                    preview.player.toggle();
                 }
-                ws.view.viewer = Some(*file);
-            } else if let Some(link) = file.permalink.or(file.url_private) {
-                super::apply(ws, Action::OpenUrl(link), ctx);
+            }
+            _ => {
+                let player = open(ws, &file, Some(spot), true, ctx);
+                ws.preview = player.map(|player| Preview { player, window, on: true });
+            }
+        },
+        FileAction::Leave => {
+            ws.preview.take_if(|preview| preview.player.spot == Some(filemenu::thumbnail_spot()));
+            if let Some(preview) = &mut ws.preview {
+                preview.on = false;
+                preview.player.pause();
             }
         }
-        FileAction::Play(file) => match &ws.player {
-            Some(player) if player.file == file.id && !matches!(player.stage(), Stage::Failed(_)) => player.toggle(),
-            _ => play(ws, &file, ctx),
-        },
-        FileAction::Seek(at) => {
-            if let Some(player) = &ws.player {
+        FileAction::Choose { file, spot } => choose(ws, &file, spot, ctx),
+        FileAction::Seek { spot, at } => {
+            if let Some(player) = player::playing_at(ws, spot) {
                 player.seek(at);
+            }
+        }
+        FileAction::Speed { spot, speed } => {
+            if let Some(player) = player::playing_at(ws, spot) {
+                player.set_speed(speed);
             }
         }
         FileAction::Mute(on) => {
@@ -77,14 +119,87 @@ pub fn apply(ws: &mut Workspace, action: FileAction, ctx: &egui::Context) {
                 player.mute(on);
             }
         }
-        FileAction::Stop => ws.player = None,
+        FileAction::Dialog(dialog) => {
+            match dialog.kind {
+                FileDialogKind::Details => ws.backend.send(Command::LoadFile(dialog.file.id.clone())),
+                FileDialogKind::Thumbnail => {
+                    let player = open(ws, &dialog.file, Some(filemenu::thumbnail_spot()), true, ctx);
+                    // Only its pictures are wanted.
+                    ws.preview = player.map(|player| {
+                        player.pause();
+                        Preview { player, window: ViewportId::ROOT, on: false }
+                    });
+                }
+                FileDialogKind::Delete => {}
+            }
+            ws.view.file_dialog = Some(*dialog);
+        }
+        FileAction::Share(file) => ws.view.forward = Some(ForwardForm::new(Forwarding::File(file))),
+        FileAction::Download(file) => {
+            if let Some(url) = file.download {
+                ws.toast(format!("Downloading {}…", file.name), ctx);
+                ws.backend.send(Command::SaveFile { name: file.name, url });
+            }
+        }
+        FileAction::Star { id, on } => ws.backend.send(Command::StarFile { file: id, on }),
+        FileAction::Bookmark { channel, file, folder } => {
+            let title = file.label().to_owned();
+            let link = file.permalink.or(file.url_private).unwrap_or_default();
+            ws.backend.send(Command::BookmarkFile { channel, file: file.id, title, link, folder });
+        }
+        FileAction::SetThumbnail { id, at } => {
+            ws.backend.send(Command::SetThumbnail { file: id, at: (at * 1000.0) as u64 });
+        }
+        FileAction::Delete(id) => ws.backend.send(Command::DeleteFile(id)),
     }
 }
 
+/// Opens a file in the viewer, playing, or in the browser.
+fn view(ws: &mut Workspace, file: FileInfo, from: Option<(String, String)>, ctx: &egui::Context) {
+    let recent = &mut ws.view.recent_files;
+    recent.retain(|seen| seen.id != file.id);
+    recent.insert(0, file.clone());
+    recent.truncate(RECENT_FILES);
+    if file.is_image() {
+        ws.view.viewer = Some(Viewer { file, from });
+    } else if file.playback.is_some() {
+        if ws.player.as_ref().is_none_or(|player| player.file != file.id) {
+            play(ws, &file, None, ctx);
+        }
+        ws.view.viewer = Some(Viewer { file, from });
+    } else if let Some(link) = file.permalink.or(file.url_private) {
+        super::apply(ws, Action::OpenUrl(link), ctx);
+    }
+}
+
+fn open(ws: &Workspace, file: &FileInfo, spot: Option<Id>, muted: bool, ctx: &egui::Context) -> Option<Player> {
+    let source = file.playback.clone()?;
+    Some(Player::open(&file.id, spot, source, ws.backend.fetcher(), muted, ctx))
+}
+
 /// Plays a file from its start, in place of any other.
-fn play(ws: &mut Workspace, file: &FileInfo, ctx: &egui::Context) {
-    let Some(source) = file.playback.clone() else { return };
-    ws.player = Some(Player::open(&file.id, source, ws.backend.fetcher(), ws.muted, ctx));
+fn play(ws: &mut Workspace, file: &FileInfo, spot: Option<Id>, ctx: &egui::Context) {
+    ws.player = open(ws, file, spot, ws.muted, ctx);
+}
+
+/// Plays a video among the messages with its sound, from where its preview
+/// had got to.
+fn choose(ws: &mut Workspace, file: &FileInfo, spot: Id, ctx: &egui::Context) {
+    ws.muted = false;
+    let here = |player: &Player| {
+        player.file == file.id && player.spot == Some(spot) && !matches!(player.stage(), Stage::Failed(_))
+    };
+    if let Some(preview) = ws.preview.take_if(|preview| here(&preview.player)) {
+        ws.player = Some(preview.player);
+    } else if !ws.player.as_ref().is_some_and(here) {
+        play(ws, file, Some(spot), ctx);
+    }
+    if let Some(player) = &ws.player {
+        player.mute(false);
+        if !player.playing() {
+            player.toggle();
+        }
+    }
 }
 
 /// How Slack marks a kind of file: its icon, the tile's colour and a name
@@ -208,12 +323,16 @@ pub fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -
     ui.painter().layout_job(job)
 }
 
-/// Takes files dropped on this composer's pane and pictures pasted into it
-/// while it has the keyboard. With the thread open, a drop goes to the pane
+/// Takes files dropped on this composer's pane, and files and pictures
+/// pasted into it while it has the keyboard. With the thread open, a drop goes to the pane
 /// under the pointer; when the window never saw the pointer during the drag
 /// (Windows hides it from the app), the channel's composer takes it.
 pub fn intake(ui: &Ui, ws: &Workspace, channel: &str, key: &str, thread: bool, focused: bool, actions: &mut Vec<Action>) {
     if focused {
+        let paths = textmenu::take_files(ui.ctx());
+        if !paths.is_empty() {
+            actions.push(Action::Files(FileAction::Drop { key: key.to_owned(), paths }));
+        }
         let pasted = ui.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::PasteImage(image) => Some(image.clone()),
@@ -366,9 +485,11 @@ pub fn staged_strip(ui: &mut Ui, files: &[StagedFile], key: &str, actions: &mut 
 /// The viewer over the whole window: the full-size picture, or the video
 /// playing, on a dark backdrop. Esc or a click beside it closes it.
 pub fn viewer(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
-    let Some(file) = view.viewer.as_ref() else { return };
+    let Some(Viewer { file, from }) = view.viewer.as_ref() else { return };
     let playing = ws.player.as_ref().filter(|player| player.file == file.id && file.playback.is_some());
-    let mut close = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    // A menu or a dialog over it closes first.
+    let covered = egui::Popup::is_any_open(ctx) || view.file_dialog.is_some() || view.forward.is_some();
+    let mut close = !covered && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     let screen = ctx.content_rect();
     egui::Area::new(Id::unique("file-viewer"))
         .order(egui::Order::Foreground)
@@ -379,8 +500,7 @@ pub fn viewer(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions
 
             // The bar along the top: the name, then the buttons.
             let bar = Rect::from_min_size(screen.min, vec2(screen.width(), 56.0));
-            let name = if file.title.is_empty() { &file.name } else { &file.title };
-            let title = one_line(ui, name, theme::bold(16.0), theme::TEXT_STRONG, (bar.width() - 140.0).max(40.0));
+            let title = one_line(ui, file.label(), theme::bold(16.0), theme::TEXT_STRONG, (bar.width() - 140.0).max(40.0));
             ui.painter()
                 .galley(pos2(bar.left() + 20.0, bar.center().y - title.size().y / 2.0), title, theme::TEXT_STRONG);
             let close_rect = Rect::from_center_size(pos2(bar.right() - 32.0, bar.center().y), Vec2::splat(36.0));
@@ -413,7 +533,8 @@ pub fn viewer(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions
                 pos2(screen.right() - 40.0, screen.bottom() - 40.0),
             );
             if file.playback.is_some() {
-                let shown = playback(ui, ws, file, playing, area, actions);
+                let place = Place { spot: None, from: from.as_ref().map(|(channel, ts)| (channel.as_str(), ts.as_str())) };
+                let shown = playback(ui, ws, file, playing, area, (&place, covered), actions);
                 let beside = |pos| !shown.contains(pos) && !bar.contains(pos);
                 close |= backdrop.clicked() && backdrop.interact_pointer_pos().is_some_and(beside);
                 return;
@@ -450,23 +571,20 @@ pub fn viewer(ctx: &egui::Context, ws: &Workspace, view: &mut ViewState, actions
             }
         });
     if close {
-        if file.playback.is_some() {
-            actions.push(Action::Files(FileAction::Stop));
-        }
-        view.viewer = None;
+        actions.push(Action::Files(FileAction::CloseViewer));
     }
 }
 
 /// The file playing in the viewer, with its controls: where it is drawn.
 fn playback(
-    ui: &Ui,
+    ui: &mut Ui,
     ws: &Workspace,
     file: &FileInfo,
     playing: Option<&Player>,
     area: Rect,
+    (place, covered): (&Place<'_>, bool),
     actions: &mut Vec<Action>,
 ) -> Rect {
-    const CONTROLS: f32 = 56.0;
     let room = area.with_max_y(area.bottom() - CONTROLS);
     let picture = playing.and_then(Player::picture);
     let still = file.thumb.as_ref().map(|(_, width, height)| vec2(*width, *height));
@@ -497,18 +615,18 @@ fn playback(
     // A click on the picture plays and pauses it, as the space bar does.
     let response = ui.interact(frame, Id::unique("player-picture"), Sense::click());
     let (space, back, on) = ui.input_mut(|input| {
-        let mut key = |key| input.consume_key(Modifiers::NONE, key);
+        let mut key = |key| !covered && input.consume_key(Modifiers::NONE, key);
         (key(Key::Space), key(Key::ArrowLeft), key(Key::ArrowRight))
     });
     if response.clicked() || space {
-        actions.push(Action::Files(FileAction::Play(Box::new(file.clone()))));
+        actions.push(Action::Files(FileAction::Play { file: Box::new(file.clone()), spot: None }));
     }
     if let Some(player) = playing.filter(|_| back != on) {
         let at = player.progress().0 + if on { 5.0 } else { -5.0 };
-        actions.push(Action::Files(FileAction::Seek(at)));
+        actions.push(Action::Files(FileAction::Seek { spot: None, at }));
     }
     let width = frame.width().clamp(area.width().min(480.0), area.width());
     let controls = Rect::from_center_size(pos2(area.center().x, frame.bottom() + CONTROLS / 2.0), vec2(width, CONTROLS));
-    player::controls(ui, ws, file, controls, actions);
+    player::controls(ui, ws, file, controls, place, actions);
     frame.union(controls)
 }

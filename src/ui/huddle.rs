@@ -326,20 +326,11 @@ fn devices_menu(ui: &mut Ui, id: Id, link: &str) -> Option<AppAction> {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut picked = None;
     let list = |ui: &mut Ui, title: &str, names: &[String], chosen: &Option<String>| {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new(title).font(theme::regular(13.0)).color(theme::MUTED));
-        });
+        widgets::menu_title(ui, title);
         let mut choice = None;
         let system = std::iter::once((None, "System's choice"));
         for (name, label) in system.chain(names.iter().map(|name| (Some(name.clone()), name.as_str()))) {
-            let row = widgets::menu_item(ui, label, "", theme::TEXT);
-            if name == *chosen {
-                let check = pos2(row.rect.right() - 24.0, row.rect.center().y);
-                widgets::paint_icon(ui, Icon::Check, check, 16.0, theme::TEXT);
-            }
-            if row.clicked() {
+            if widgets::choice_item(ui, label, name == *chosen).clicked() {
                 choice = Some(name);
             }
         }
