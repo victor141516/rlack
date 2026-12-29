@@ -48,7 +48,8 @@
 //! - `RLACK_KEYS=alt+down,alt+up` presses those keys in turn once the
 //!   conversation has loaded, each after the last one's has.
 //! - `RLACK_CLICK=x,y` clicks there (in points) after `RLACK_SHOW` and
-//!   the keys; `right:x,y` with the right button, `move:x,y` only moves
+//!   the keys; `right:x,y` with the right button, `ctrl:x,y` with Ctrl
+//!   held, `move:x,y` only moves
 //!   the pointer there, `drag:x,y:x,y` drags
 //!   from the one point to the other, `type:text` types, `key:ctrl+Enter`
 //!   presses, `copy` and `paste` copy and paste (without the system's
@@ -501,6 +502,23 @@ fn inputs() -> Vec<Input> {
                 inputs.push(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
                 inputs.push(vec![egui::Event::PointerMoved(to)]);
                 inputs.push(vec![button(to, primary, false)]);
+            }
+            "ctrl" => {
+                let Some(pos) = point(at) else {
+                    log::warn!("RLACK_CLICK: bad point {step}");
+                    continue;
+                };
+                let modifiers = egui::Modifiers::COMMAND;
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                };
+                inputs.push(vec![egui::Event::PointerMoved(pos), egui::Event::ModifiersChanged(modifiers)]);
+                inputs.push(vec![press(true)]);
+                inputs.push(vec![press(false)]);
+                inputs.push(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
             }
             "left" | "right" => {
                 let Some(pos) = point(at) else {

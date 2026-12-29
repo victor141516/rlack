@@ -248,12 +248,7 @@ fn row(ui: &mut Ui, ws: &Workspace, item: &SavedItem, message: Option<&Message>,
         actions.push(Action::ClearSaved { channel: channel.clone(), ts: ts.clone() });
     }
     let more = tool_button(&mut bar, Icon::EllipsisVertical, "More actions");
-    // The thread a window can show: the message's own, or the one it is in.
-    let thread = message.and_then(|message| match &message.thread_ts {
-        Some(thread_ts) if message.is_reply() => Some(thread_ts.clone()),
-        _ if message.reply_count > 0 => Some(message.ts.clone()),
-        _ => None,
-    });
+    let thread = message.and_then(|message| message.thread_root());
     Popup::menu(&more)
         .id(more_id)
         .align(RectAlign::BOTTOM_END)
@@ -271,7 +266,7 @@ fn row(ui: &mut Ui, ws: &Workspace, item: &SavedItem, message: Option<&Message>,
             if let Some(thread) = thread
                 && widgets::icon_menu_item(ui, Some(Icon::ExternalLink), "Open in new window", "", theme::TEXT).clicked()
             {
-                actions.push(Action::OpenThreadWindow { channel: channel.clone(), ts: thread });
+                actions.push(Action::OpenThreadWindow { channel: channel.clone(), ts: thread.to_owned() });
                 ui.close();
             }
             ui.separator();

@@ -1021,6 +1021,14 @@ impl Message {
         self.thread_ts.as_deref().is_some_and(|thread| thread != self.ts)
     }
 
+    /// The `ts` of the thread it is in or, with no replies yet, would start.
+    /// `None` when Slack has no message there to reply to: one not sent, or
+    /// one only you see.
+    pub fn thread_root(&self) -> Option<&str> {
+        let there = !self.pending && !self.failed && !self.ephemeral;
+        there.then(|| self.thread_ts.as_deref().unwrap_or(&self.ts))
+    }
+
     /// The author's id, or the bot's.
     pub fn author_key(&self) -> &str {
         self.user
@@ -1522,7 +1530,20 @@ impl ServerDraft {
 mod outgoing_tests {
     use serde_json::json;
 
-    use super::{FollowedThread, ServerDraft};
+    use super::{FollowedThread, Message, ServerDraft};
+
+    #[test]
+    fn a_message_has_a_thread_before_any_reply() {
+        let message = |value| Message::from_json(&value).expect("message");
+        let alone = message(json!({"user": "U1", "ts": "10.1", "text": "sola"}));
+        assert_eq!(alone.thread_root(), Some("10.1"));
+        let reply = message(json!({"user": "U1", "ts": "11.1", "thread_ts": "10.1", "text": "respuesta"}));
+        assert_eq!(reply.thread_root(), Some("10.1"));
+        let yours = message(json!({"user": "U1", "ts": "12.1", "text": "solo tú", "is_ephemeral": true}));
+        assert_eq!(yours.thread_root(), None);
+        let unsent = Message { failed: true, ..alone };
+        assert_eq!(unsent.thread_root(), None);
+    }
 
     #[test]
     fn followed_thread_from_get_view() {

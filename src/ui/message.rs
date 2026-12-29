@@ -196,9 +196,9 @@ fn link_menu_id(pane: &str, ts: &str) -> Id {
 
 /// A message's time, a link to it as in Slack: the hand and an underline
 /// on hover, the full date in a tooltip, a right-click menu that copies the
-/// link, and Ctrl+click (Cmd on a Mac) on a thread's first message opening
-/// the thread in a window of its own. `font` is the time's, for the
-/// underline to sit under its line, centred in the response.
+/// link, and Ctrl+click (Cmd on a Mac) opening its thread, replies or not,
+/// in a window of its own. `font` is the time's, for the underline to sit
+/// under its line, centred in the response.
 fn time_link(
     ui: &Ui,
     ws: &Workspace,
@@ -217,10 +217,13 @@ fn time_link(
         ui.painter()
             .hline(rect.x_range(), rect.center().y + line / 2.0 - 1.5, Stroke::new(1.0, theme::MUTED));
     }
-    if message.reply_count > 0 && response.clicked() && ui.input(|input| input.modifiers.command) {
+    if response.clicked()
+        && ui.input(|input| input.modifiers.command)
+        && let Some(thread) = message.thread_root()
+    {
         actions.push(Action::OpenThreadWindow {
             channel: row.channel.to_owned(),
-            ts: message.ts.clone(),
+            ts: thread.to_owned(),
         });
     }
     widgets::by_pointer(Popup::context_menu(&response).id(link_menu_id(row.pane, &message.ts)))
@@ -1339,10 +1342,13 @@ fn toolbar_ui(
             react.rect.left_bottom(),
         ));
     }
-    if !row.in_thread && tool_button(&mut bar, Icon::Thread, "Reply to thread").clicked() {
+    if !row.in_thread
+        && let Some(thread) = message.thread_root()
+        && tool_button(&mut bar, Icon::Thread, "Reply to thread").clicked()
+    {
         actions.push(Action::OpenThread {
             channel: row.channel.to_owned(),
-            ts: message.ts.clone(),
+            ts: thread.to_owned(),
         });
     }
     let mut act = None;

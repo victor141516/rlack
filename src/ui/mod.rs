@@ -390,6 +390,7 @@ pub fn thread_windows(app: &mut App, ctx: &egui::Context) {
                 None => channel.clone(),
             };
             let builder = egui::ViewportBuilder::default()
+                .with_active(!crate::snapshot::enabled())
                 .with_title(format!("Thread in {place} - rlack"))
                 .with_app_id("rlack")
                 .with_icon(theme::app_icon())
