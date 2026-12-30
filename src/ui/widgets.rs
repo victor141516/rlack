@@ -89,7 +89,7 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, size: f32, tint: Colo
         .paint_at(ui, Rect::from_center_size(center, Vec2::splat(size)));
 }
 
-fn brighten(color: Color32) -> Color32 {
+pub(super) fn brighten(color: Color32) -> Color32 {
     let [r, g, b, a] = color.to_array();
     let up = |c: u8| c.saturating_add(40);
     Color32::from_rgba_unmultiplied(up(r), up(g), up(b), a)

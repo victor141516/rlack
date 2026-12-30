@@ -66,6 +66,8 @@ prost = "0.14"
 # The cameras, and making what is shown as small as it is sent.
 ccap-rs = "1.6"
 fast_image_resize = "6.2"
+# Takes the accents off names for the searches.
+unicode-normalization = "0.1.26"
 
 [profile.release]
 opt-level = 3

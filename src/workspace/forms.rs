@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::Workspace;
 use crate::backend::{Command, FormFiles};
-use crate::blockkit::{self, Answer, AppHome, Choice, Element, Interaction, Kind, Origin, View};
+use crate::blockkit::{self, Answer, AppHome, Choice, Element, Interaction, Kind, Origin, Start, View};
 use crate::ui::controls;
 use crate::ui::view::{Form, Tab};
 
@@ -74,11 +74,11 @@ impl Workspace {
         };
         if let Some(url) = link {
             if blockkit::is_workflow_link(url) {
-                let message = match &interaction.origin {
-                    Origin::Message { channel, ts, .. } => Some((channel.as_str(), ts.as_str())),
-                    Origin::View { .. } => None,
+                let from = match &interaction.origin {
+                    Origin::Message { channel, ts, .. } => Start::Message { channel, ts },
+                    Origin::View { .. } => Start::Link,
                 };
-                self.start_workflow(url, key, message);
+                self.start_workflow(url, key, from);
                 return;
             }
             if let Err(error) = open::that_detached(url) {
@@ -98,14 +98,14 @@ impl Workspace {
         self.backend.send(Command::Act { key, request });
     }
 
-    /// Starts the workflow behind a link, from a message if any.
-    pub fn start_workflow(&mut self, url: &str, key: String, message: Option<(&str, &str)>) {
+    /// Starts the workflow behind a link.
+    pub fn start_workflow(&mut self, url: &str, key: String, from: Start<'_>) {
         let token = self.apps.token();
         self.apps.acting.insert(key.clone());
         self.backend.send(Command::StartWorkflow {
             key,
             url: url.to_owned(),
-            request: blockkit::start_workflow(url, message, &token),
+            request: blockkit::start_workflow(url, from, &token),
         });
     }
 

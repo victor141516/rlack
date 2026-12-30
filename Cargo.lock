@@ -5126,6 +5126,7 @@ dependencies = [
  "tauri-winrt-notification",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
  "uuid",
  "webrtc",
  "windows",

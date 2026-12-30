@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::Head
 use crate::backend::{ConnState, Event, Events, Rtm};
 use crate::blockkit::View;
 use crate::model::{Conversation, Dnd, Huddle, Message, NotifyPrefs, ServerDraft, User};
+use crate::posting::Posting;
 use crate::slack::api::{self, Client};
 
 /// The query the web client opens the socket with.
@@ -219,6 +220,10 @@ fn parse(value: &Value) -> Option<Rtm> {
         "channel_rename" | "group_rename" => Rtm::Renamed {
             channel: text(&value["channel"]["id"]),
             name: text(&value["channel"]["name"]),
+        },
+        "channel_updated" if value["updates"]["properties"].is_object() => Rtm::Posting {
+            channel: channel(),
+            posting: Posting::from_json(&value["updates"]),
         },
         "im_open" | "mpim_open" => Rtm::Opened(channel()),
         "im_close" | "mpim_close" => Rtm::Closed(channel()),

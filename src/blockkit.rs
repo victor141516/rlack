@@ -966,11 +966,23 @@ pub fn is_workflow_link(url: &str) -> bool {
     url.strip_prefix("https://slack.com/shortcuts/").is_some_and(|rest| rest.starts_with("Ft"))
 }
 
-/// Starts the workflow behind `url`, from a message if any.
-pub fn start_workflow(url: &str, message: Option<(&str, &str)>, token: &str) -> Request {
-    let context = match message {
-        Some((channel, ts)) => json!({"location": "message", "channel_id": channel, "message_ts": ts}),
-        None => json!({"location": "markdown_link"}),
+/// Where a workflow is started from; one that posts "where it was used"
+/// goes by it.
+#[derive(Clone, Copy)]
+pub enum Start<'a> {
+    Link,
+    Message { channel: &'a str, ts: &'a str },
+    /// The channel's own button for it.
+    Channel(&'a str),
+}
+
+/// Starts the workflow behind `url`.
+pub fn start_workflow(url: &str, from: Start<'_>, token: &str) -> Request {
+    let context = match from {
+        Start::Link => json!({"location": "markdown_link"}),
+        Start::Message { channel, ts } => json!({"location": "message", "channel_id": channel, "message_ts": ts}),
+        // The web client calls it so, though no command was typed.
+        Start::Channel(channel) => json!({"location": "slash_command", "channel_id": channel}),
     };
     (
         "workflows.triggers.trip",
@@ -1037,6 +1049,13 @@ mod tests {
             sent("container"),
             json!({"type": "message", "message_ts": "1.2", "channel_id": "D1", "is_ephemeral": false})
         );
+    }
+
+    #[test]
+    fn a_channels_workflow_knows_where_it_was_started() {
+        let (_, params) = start_workflow("https://slack.com/shortcuts/Ft1/aa", Start::Channel("C1"), "web-1");
+        let context = &params.iter().find(|(key, _)| *key == "context").unwrap().1;
+        assert_eq!(serde_json::from_str::<Value>(context).unwrap()["channel_id"], "C1");
     }
 
     #[test]

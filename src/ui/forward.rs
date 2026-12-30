@@ -12,7 +12,9 @@ use super::message::{self, Card};
 use super::view::{ForwardForm, Forwarding, ViewState};
 use super::{Action, filemenu, widgets};
 use crate::backend::Recipient;
+use crate::fold::fold;
 use crate::model::{ConvKind, Conversation, Message};
+use crate::posting::Access;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -231,11 +233,11 @@ fn note(ui: &mut Ui, form: &mut ForwardForm) {
 /// DMs open with. Otherwise the people and conversations whose names
 /// match, those starting with the search first.
 fn suggestions<'a>(ws: &'a Workspace, query: &str) -> Vec<Suggestion<'a>> {
-    let query = query.trim().trim_start_matches(['@', '#']).to_lowercase();
+    let query = fold(query.trim().trim_start_matches(['@', '#']));
     let channels = ws
         .conversations
         .iter()
-        .filter(|c| c.is_channel() && c.is_member && !c.is_archived);
+        .filter(|c| c.is_channel() && c.is_member && !c.is_archived && ws.access(&c.id) == Access::Anywhere);
     if query.is_empty() {
         let mut out = vec![Suggestion::Person(ws.self_id.as_str())];
         out.extend(channels.map(Suggestion::Conversation));
@@ -254,13 +256,13 @@ fn suggestions<'a>(ws: &'a Workspace, query: &str) -> Vec<Suggestion<'a>> {
     }
     let mut found: Vec<(bool, Suggestion<'a>)> = Vec::new();
     for user in ws.users.values().filter(|user| !user.deleted) {
-        let names = [user.label(), user.real_name.as_str(), user.name.as_str()].map(str::to_lowercase);
+        let names = [user.label(), user.real_name.as_str(), user.name.as_str()].map(fold);
         if names.iter().any(|name| name.contains(&query)) {
             found.push((names[0].starts_with(&query), Suggestion::Person(user.id.as_str())));
         }
     }
     for conversation in channels.chain(ws.conversations.iter().filter(|c| c.kind == ConvKind::Mpim && !c.is_archived)) {
-        let name = ws.title(conversation).to_lowercase();
+        let name = fold(&ws.title(conversation));
         if name.contains(&query) {
             found.push((name.starts_with(&query), Suggestion::Conversation(conversation)));
         }

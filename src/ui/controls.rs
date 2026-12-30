@@ -12,6 +12,7 @@ use super::text::Target;
 use super::{attachments, widgets};
 use crate::backend::{ChannelKind, ChannelQuery};
 use crate::blockkit::{Among, ButtonStyle, Choice, Element, Field, Interaction, Kind, Origin, TextKind, element_key};
+use crate::fold::fold;
 use crate::model::ConvKind;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
@@ -284,7 +285,8 @@ fn entries(
     target: &mut Option<Target>,
 ) -> (Vec<Choice>, bool) {
     let wanted = query.trim_start_matches(['@', '#']).to_lowercase();
-    let matches = |label: &str| label.to_lowercase().contains(&wanted);
+    let folded = fold(&wanted);
+    let matches = |label: &str| fold(label).contains(&folded);
     match element.kind {
         Kind::External { least } => {
             if query.chars().count() < least {

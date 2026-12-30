@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::blockkit::Element;
 use crate::media::Source;
+use crate::posting::{Posting, Standing};
 use crate::richtext::{self, Block, Inline};
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +41,7 @@ pub struct Conversation {
     pub purpose: String,
     pub created: i64,
     pub creator: String,
+    pub posting: Posting,
     pub last_read: String,
     pub latest: String,
     pub has_unreads: bool,
@@ -83,6 +85,7 @@ impl Conversation {
             purpose: value["purpose"]["value"].as_str().unwrap_or_default().to_owned(),
             created: value["created"].as_i64().unwrap_or_default(),
             creator: value["creator"].as_str().unwrap_or_default().to_owned(),
+            posting: Posting::from_json(value),
             last_read: value["last_read"].as_str().unwrap_or("0000000000.000000").to_owned(),
             latest: String::new(),
             has_unreads: false,
@@ -1047,6 +1050,7 @@ impl Message {
                     | "channel_topic"
                     | "channel_purpose"
                     | "channel_name"
+                    | "channel_posting_permissions"
                     | "group_join"
                     | "group_leave"
                     | "channel_archive"
@@ -1111,6 +1115,7 @@ pub struct Section {
 #[derive(Clone, Debug)]
 pub struct Boot {
     pub self_id: String,
+    pub standing: Standing,
     pub notify: NotifyPrefs,
     /// "Mute all messaging sounds from Slack".
     pub mute_sounds: bool,

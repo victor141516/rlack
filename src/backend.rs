@@ -20,6 +20,7 @@ use crate::model::{
     Notify, NotifyPrefs, Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
     commands_from_json,
 };
+use crate::posting::{self, Posting, Standing, Trigger};
 use crate::slack::api::{self, Client};
 use crate::workspace::commands::Reply;
 
@@ -195,6 +196,8 @@ pub enum Command {
     /// Starts a workflow; its link opens in the browser if Slack wants
     /// something of you first.
     StartWorkflow { key: String, url: String, request: Request },
+    /// Asks what the workflows of a channel start with, by trigger.
+    LoadTriggers(Vec<String>),
     /// The form an app opened: a view, or an older dialog.
     LoadForm { id: String, dialog: bool },
     /// Sends a form as `answers`, once the files of its fields are up.
@@ -547,6 +550,7 @@ pub enum Event {
     /// The app was told of its element used, or couldn't be.
     Acted { key: String },
     Suggestions { key: String, query: String, options: Vec<Choice> },
+    Triggers { asked: Vec<String>, found: HashMap<String, Trigger> },
     Commands(Vec<AppCommand>, Vec<Shortcut>),
     CommandRan {
         channel: String,
@@ -579,6 +583,8 @@ pub enum ChannelField {
 }
 
 pub enum Rtm {
+    /// A channel was changed; its rules for writing in it now.
+    Posting { channel: String, posting: Posting },
     Message { channel: String, message: Message },
     Changed { channel: String, message: Message },
     Deleted { channel: String, ts: String },
@@ -1644,6 +1650,12 @@ async fn handle(client: &Client, events: &Events, command: Command) -> Result<()
                 open::that_detached(&url).context("opening the workflow in the browser")?;
             }
         }
+        Command::LoadTriggers(asked) => {
+            let answer = client.call("workflows.triggers.preview", &[("trigger_ids", asked.join(",").as_str())]).await;
+            let found = answer.as_ref().map(posting::triggers).unwrap_or_default();
+            events.emit(Event::Triggers { asked, found });
+            answer?;
+        }
         Command::LoadForm { id, dialog } => {
             let view = if dialog {
                 let value = client.call("dialog.get", &[("dialog_id", id.as_str())]).await?;
@@ -2604,6 +2616,7 @@ async fn boot(client: &Client) -> Result<Boot> {
 
     Ok(Boot {
         self_id,
+        standing: Standing::from_json(&boot["self"]),
         notify: NotifyPrefs::from_json(&boot["prefs"]["all_notifications_prefs"]),
         mute_sounds: boot["prefs"]["mute_sounds"].as_bool().unwrap_or(false),
         theme: boot["prefs"]["ia_theme"].as_str().unwrap_or_default().to_owned(),

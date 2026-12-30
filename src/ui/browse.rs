@@ -10,6 +10,7 @@ use egui::{
 use super::view::{DirectoryTab, Membership, Modal, NewChannel, ViewState};
 use super::{Action, widgets};
 use crate::backend::{ChannelKind, ChannelSort};
+use crate::fold::fold;
 use crate::model::{ChannelInfo, User, UserGroup};
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
@@ -374,7 +375,7 @@ fn dot(painter: &egui::Painter, x: f32, y: f32) -> f32 {
 
 // --- People
 
-/// Whether the People directory lists `user` for the lowercased `query`:
+/// Whether the People directory lists `user` for the folded `query`:
 /// deleted people and bots only when searched for.
 fn listed(user: &User, query: &str) -> bool {
     if query.is_empty() {
@@ -382,12 +383,12 @@ fn listed(user: &User, query: &str) -> bool {
     }
     [user.label(), user.real_name.as_str(), user.name.as_str(), user.title.as_str()]
         .iter()
-        .any(|text| text.to_lowercase().contains(query))
+        .any(|text| fold(text).contains(query))
 }
 
 fn people(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, actions: &mut Vec<Action>) {
     search_bar(ui, &mut view.directory.people, "Search for people", None);
-    let query = view.directory.people.trim().to_lowercase();
+    let query = fold(view.directory.people.trim());
     let found: Vec<&User> = ws
         .everyone
         .ids
@@ -489,7 +490,7 @@ fn person_card(ui: &mut Ui, ws: &Workspace, user: &User, rect: Rect) -> bool {
 
 fn groups(ui: &mut Ui, ws: &Workspace, view: &mut ViewState) {
     search_bar(ui, &mut view.directory.groups, "Search user groups", None);
-    let query = view.directory.groups.trim().to_lowercase();
+    let query = fold(view.directory.groups.trim());
     let found: Vec<&UserGroup> = ws
         .groups
         .items
@@ -497,8 +498,8 @@ fn groups(ui: &mut Ui, ws: &Workspace, view: &mut ViewState) {
         .filter(|group| {
             !group.disabled
                 && (query.is_empty()
-                    || group.name.to_lowercase().contains(&query)
-                    || group.handle.to_lowercase().contains(&query))
+                    || fold(&group.name).contains(&query)
+                    || fold(&group.handle).contains(&query))
         })
         .collect();
     if found.is_empty() {

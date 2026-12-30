@@ -488,6 +488,7 @@ fn system_row(ui: &mut Ui, ws: &Workspace, row: &Row<'_>, actions: &mut Vec<Acti
         Some("channel_leave" | "group_leave") => Some(format!("{name} left {place}.")),
         Some("channel_archive" | "group_archive") => Some(format!("{name} archived {place}.")),
         Some("channel_unarchive" | "group_unarchive") => Some(format!("{name} unarchived {place}.")),
+        Some("channel_posting_permissions") => Some(format!("{name} changed channel posting permissions")),
         _ => message.huddle.as_ref().map(|huddle| huddle.says()),
     };
     content.horizontal_wrapped(|ui| {

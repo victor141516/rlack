@@ -7,7 +7,8 @@ use egui::{Align2, Frame, Id, Popup, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use super::composer::{self, Spec};
 use super::message::{self, Row};
 use super::view::ViewState;
-use super::{Action, channel::continues, widgets};
+use super::{Action, channel::continues, posting, widgets};
+use crate::posting::Access;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -119,7 +120,8 @@ pub fn show(
     widgets::hline(ui, theme::DIVIDER);
 
     let key = format!("{channel}/{ts}");
-    let broadcast_to = conversation.map(|c| {
+    let access = ws.access(channel);
+    let broadcast_to = conversation.filter(|_| access == Access::Anywhere).map(|c| {
         if c.is_channel() {
             format!("#{}", c.name)
         } else {
@@ -131,6 +133,10 @@ pub fn show(
         .show_separator_line(false)
         .frame(Frame::NONE)
         .show(ui, |ui| {
+            if access == Access::Nowhere {
+                posting::bar(ui, ws, channel, true, 16, actions);
+                return;
+            }
             composer::show(
                 ui,
                 ws,

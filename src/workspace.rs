@@ -12,6 +12,7 @@ use crate::model::{
     ActivityItem, ActivityTab, AppCommand, Bookmark, BotIdentity, ChannelInfo, ConvKind, Dnd, EmojiPrefs, Conversation, FileInfo, FollowedThread, Huddle, Message, Notify, NotifyPrefs,
     Pin, Profile, SavedItem, SearchHit, Section, ServerDraft, Shortcut, Team, User, UserGroup,
 };
+use crate::posting::{Standing, Trigger};
 use crate::ui::view::{DirectoryTab, Forwarding, ViewState};
 
 pub mod commands;
@@ -22,6 +23,7 @@ mod shelf;
 mod drafts;
 mod forms;
 mod notify;
+mod posting;
 
 /// The draft key (and staged files key) of the New message pane's composer.
 pub const NEW_MESSAGE: &str = "new-message";
@@ -315,6 +317,10 @@ pub struct Workspace {
     calls: huddles::Calls,
     /// By conversation: what the apps' DMs opened offer.
     pub homes: HashMap<String, crate::blockkit::AppHome>,
+    /// What you are here, which channels' rules go by.
+    standing: Standing,
+    /// What the channels' own workflows start with, by trigger.
+    pub triggers: HashMap<String, Trigger>,
     pub pane: Pane,
     pub directory: Directory,
     pub everyone: Everyone,
@@ -420,6 +426,8 @@ impl Workspace {
             huddles: HashMap::new(),
             calls: huddles::Calls::default(),
             homes: HashMap::new(),
+            standing: Standing::default(),
+            triggers: HashMap::new(),
             pane: Pane::default(),
             directory: Directory::default(),
             everyone: Everyone::default(),
@@ -574,6 +582,11 @@ impl Workspace {
         self.groups.items.iter().find(|group| group.id == id)
     }
 
+    /// Has the user groups fetched, once: one may be about to be mentioned.
+    pub fn want_groups(&self) {
+        self.wanted_groups.borrow_mut().insert(String::new());
+    }
+
     /// A user group's mention, `@design`; `name` is what the message calls
     /// it, if anything.
     pub fn group_label(&self, id: &str, name: Option<&str>) -> String {
@@ -657,6 +670,7 @@ impl Workspace {
         self.load_history(channel);
         self.load_shelf(channel);
         self.open_app(channel);
+        self.load_posting(channel);
         if self.thread.as_ref().is_some_and(|(c, _)| c != channel) {
             self.thread = None;
         }
@@ -824,6 +838,7 @@ impl Workspace {
             thread.messages.push(parent.clone());
         }
         thread.loading = true;
+        self.load_posting(channel);
         self.backend.send(Command::LoadReplies {
             channel: channel.to_owned(),
             thread_ts: ts.to_owned(),
@@ -1810,6 +1825,7 @@ impl Workspace {
             Event::Booted(boot) => {
                 let boot = *boot;
                 self.self_id = boot.self_id;
+                self.standing = boot.standing;
                 self.team = boot.team;
                 self.conversations = boot.conversations;
                 for user in boot.users {
@@ -1848,7 +1864,9 @@ impl Workspace {
                         log::warn!("saving workspace: {error:#}");
                     }
                 }
-                if self.current.is_none() {
+                if let Some(current) = self.current.clone() {
+                    self.load_posting(&current);
+                } else {
                     let first = self
                         .conversations
                         .iter()
@@ -1945,6 +1963,7 @@ impl Workspace {
                         existing.name = conversation.name;
                         existing.topic = conversation.topic;
                         existing.purpose = conversation.purpose;
+                        self.posting_told(&conversation.id, conversation.posting);
                     }
                     None => self.conversations.push(conversation),
                 }
@@ -2312,6 +2331,7 @@ impl Workspace {
                 self.apps.acting.remove(&key);
             }
             Event::Suggestions { key, query, options } => self.suggested(&key, &query, options),
+            Event::Triggers { asked, found } => self.triggers_loaded(&asked, found),
             Event::Commands(commands, shortcuts) => {
                 self.commands = commands;
                 self.shortcuts = shortcuts;
@@ -2562,6 +2582,7 @@ impl Workspace {
                     conversation.is_open = false;
                 }
             }
+            Rtm::Posting { channel, posting } => self.posting_changed(&channel, posting),
             Rtm::Renamed { channel, name } => {
                 if let Some(conversation) = self.conversation_mut(&channel) {
                     conversation.name = name;

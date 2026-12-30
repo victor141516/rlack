@@ -9,9 +9,10 @@ use egui::{
 use super::composer::{self, Spec};
 use super::message::{self, Row};
 use super::view::{Tab, ViewState};
-use super::{Action, shelf, widgets};
+use super::{Action, posting, shelf, widgets};
 use crate::backend::ConnState;
 use crate::model::{ConvKind, Conversation, Message, Notify};
+use crate::posting::Access;
 use crate::theme::{self, Icon};
 use crate::workspace::Workspace;
 
@@ -77,6 +78,10 @@ pub fn conversation(
                     let text = "This app doesn't take messages.";
                     ui.label(egui::RichText::new(text).font(theme::regular(15.0)).color(theme::MUTED));
                 });
+                return;
+            }
+            if ws.access(channel) != Access::Anywhere {
+                posting::bar(ui, ws, channel, false, 20, actions);
                 return;
             }
             composer::show(

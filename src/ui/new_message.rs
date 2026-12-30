@@ -11,6 +11,7 @@ use egui::{
 use super::composer::{self, Spec};
 use super::view::ViewState;
 use super::{Action, widgets};
+use crate::fold::fold;
 use crate::model::{ConvKind, Conversation};
 use crate::theme::{self, Icon};
 use crate::workspace::{NEW_MESSAGE, Workspace};
@@ -199,14 +200,14 @@ pub(super) fn query_text(query: &str) -> &str {
 /// first.
 pub(super) fn people(ws: &Workspace, query: &str, taken: impl Fn(&String) -> bool) -> Vec<String> {
     let raw = query_text(query);
-    let query = raw.to_lowercase();
+    let query = fold(raw);
     if query.is_empty() {
         return Vec::new();
     }
     let matches = |user: &crate::model::User| {
         [user.label(), user.real_name.as_str(), user.name.as_str()]
             .iter()
-            .any(|name| name.to_lowercase().contains(&query))
+            .any(|name| fold(name).contains(&query))
     };
     let mut people: Vec<(bool, String)> = Vec::new();
     let found = ws.people.1.iter().filter(|_| ws.people.0 == raw);
@@ -215,7 +216,7 @@ pub(super) fn people(ws: &Workspace, query: &str, taken: impl Fn(&String) -> boo
         if taken(id) || people.iter().any(|(_, known)| known == id) {
             continue;
         }
-        let prefix = ws.users.get(id).is_some_and(|user| user.label().to_lowercase().starts_with(&query));
+        let prefix = ws.users.get(id).is_some_and(|user| fold(user.label()).starts_with(&query));
         people.push((prefix, id.clone()));
     }
     people.sort_by_key(|(prefix, _)| !*prefix);
@@ -227,7 +228,7 @@ pub(super) fn people(ws: &Workspace, query: &str, taken: impl Fn(&String) -> boo
 fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
     let form = &view.new_message;
     let raw = form.query.trim();
-    let query = query_text(raw).to_lowercase();
+    let query = fold(query_text(raw));
     if query.is_empty() {
         return Vec::new();
     }
@@ -240,7 +241,7 @@ fn suggestions<'a>(ws: &'a Workspace, view: &ViewState) -> Vec<Suggestion<'a>> {
         out.extend(
             ws.conversations
                 .iter()
-                .filter(|c| c.is_channel() && c.is_member && !c.is_archived && c.name.contains(&query))
+                .filter(|c| c.is_channel() && c.is_member && !c.is_archived && fold(&c.name).contains(&query))
                 .take(room)
                 .map(Suggestion::Channel),
         );

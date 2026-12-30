@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Desk, markup};
 use crate::backend::{ChannelField, ChannelQuery, Command, Event, FileQuery, Receipt, Recipient, Schedule};
+use crate::fold::fold;
 use crate::model::{ActivityTab, Conversation, Message, ts_seconds};
 use crate::ui::Action;
 use crate::workspace::{Status, Workspace};
@@ -1010,8 +1011,8 @@ impl Call {
             })
             .await?;
         let mut found = self.describe(found).await?;
-        let query = self.text("query").trim_start_matches('#').to_lowercase();
-        found.retain(|c| c["name"].as_str().is_some_and(|name| name.to_lowercase().contains(&query)));
+        let query = fold(self.text("query").trim_start_matches('#'));
+        found.retain(|c| c["name"].as_str().is_some_and(|name| fold(name).contains(&query)));
         Ok(json!({"conversations": found}))
     }
 

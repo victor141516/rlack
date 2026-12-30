@@ -10,6 +10,7 @@ use egui::{
 
 use super::view::ViewState;
 use super::{Action, widgets};
+use crate::fold::fold;
 use crate::model::{ConvKind, Conversation};
 use crate::theme::{self, Icon};
 use crate::workspace::{Place, Workspace};
@@ -395,7 +396,7 @@ fn matches<'a>(ws: &'a Workspace, query: &str) -> Vec<Hit<'a>> {
 }
 
 fn conversation_matches<'a>(ws: &'a Workspace, query: &str) -> Vec<Hit<'a>> {
-    let query = query.to_lowercase();
+    let query = fold(query);
     let query = query.trim_start_matches(['#', '@']);
     let mut hits: Vec<(bool, Hit<'a>)> = ws
         .conversations
@@ -403,10 +404,9 @@ fn conversation_matches<'a>(ws: &'a Workspace, query: &str) -> Vec<Hit<'a>> {
         .filter(|c| (c.is_channel() && c.is_member && !c.is_archived) || c.is_dm())
         .filter_map(|c| {
             let title = ws.title(c);
-            let lower = title.to_lowercase();
-            lower
-                .contains(query)
-                .then(|| (lower.starts_with(query), Hit::Conversation(c, title)))
+            let name = fold(&title);
+            name.contains(query)
+                .then(|| (name.starts_with(query), Hit::Conversation(c, title)))
         })
         .collect();
     let dm_users: Vec<&str> = ws.conversations.iter().filter_map(Conversation::im_user).collect();
@@ -414,8 +414,8 @@ fn conversation_matches<'a>(ws: &'a Workspace, query: &str) -> Vec<Hit<'a>> {
         if user.deleted || dm_users.contains(&user.id.as_str()) {
             continue;
         }
-        let label = user.label().to_lowercase();
-        if label.contains(query) || user.name.to_lowercase().starts_with(query) {
+        let label = fold(user.label());
+        if label.contains(query) || fold(&user.name).starts_with(query) {
             hits.push((label.starts_with(query), Hit::Person(user.id.clone(), user.label().to_owned())));
         }
     }

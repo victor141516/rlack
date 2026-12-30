@@ -9,6 +9,7 @@ use super::message::{self, Row};
 use super::view::ViewState;
 use super::{Action, widgets};
 use crate::model::Message;
+use crate::posting::Access;
 use crate::theme;
 use crate::workspace::{Followed, Workspace};
 
@@ -169,9 +170,10 @@ fn card(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, item: &Followed, mess
                 message::show(ui, ws, view, row(reply), actions);
             }
             // The open thread pane has this reply box already.
-            if ws.thread.as_ref().is_none_or(|(c, ts)| c != channel || *ts != item.ts) {
+            let access = ws.access(channel);
+            if access != Access::Nowhere && ws.thread.as_ref().is_none_or(|(c, ts)| c != channel || *ts != item.ts) {
                 ui.add_space(8.0);
-                let broadcast_to = ws.conversation(channel).map(|c| {
+                let broadcast_to = ws.conversation(channel).filter(|_| access == Access::Anywhere).map(|c| {
                     if c.is_channel() {
                         format!("#{}", c.name)
                     } else {

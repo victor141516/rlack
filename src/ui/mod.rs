@@ -25,6 +25,7 @@ pub mod new_message;
 pub mod overlay;
 pub mod picker;
 pub mod player;
+pub mod posting;
 pub mod preferences;
 pub mod profile;
 pub mod rail;
@@ -78,6 +79,8 @@ pub enum Action {
     Edit { channel: String, ts: String, text: String, mentions: Vec<(String, String)> },
     Delete { channel: String, ts: String },
     OpenUrl(String),
+    /// Starts one of a channel's own workflows, by its link.
+    StartWorkflow { channel: String, url: String },
     /// Goes into a conversation's huddle, starting one if there is none.
     JoinHuddle(String),
     LeaveHuddle,
@@ -797,7 +800,12 @@ pub fn apply(ws: &mut Workspace, action: Action, ctx: &egui::Context) {
                 ws.backend.send(crate::backend::Command::BotAction { bot: bot.to_owned(), payload: payload.to_owned() });
             }
         }
-        Action::OpenUrl(url) if blockkit::is_workflow_link(&url) => ws.start_workflow(&url, url.clone(), None),
+        Action::OpenUrl(url) if blockkit::is_workflow_link(&url) => {
+            ws.start_workflow(&url, url.clone(), blockkit::Start::Link);
+        }
+        Action::StartWorkflow { channel, url } => {
+            ws.start_workflow(&url, url.clone(), blockkit::Start::Channel(&channel));
+        }
         Action::OpenUrl(url) => {
             if let Some((channel, ts, thread_ts)) = ws.own_link(&url) {
                 let place = match ts {

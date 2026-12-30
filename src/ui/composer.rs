@@ -13,7 +13,8 @@ use egui::{
 use super::view::{PickerTarget, ScheduleForm, Scheduling, ViewState};
 use super::{Action, attachments, format, schedule, textbox, widgets};
 use crate::backend::CustomEmoji;
-use crate::model::{ConvKind, Conversation, Shortcut};
+use crate::fold::{self, fold};
+use crate::model::{ConvKind, Conversation, Shortcut, User, UserGroup};
 use crate::richtext::doc::Look;
 use crate::theme::{self, Icon};
 use crate::workspace::{NEW_MESSAGE, Workspace, commands};
@@ -66,6 +67,13 @@ pub fn show(ui: &mut Ui, ws: &Workspace, view: &mut ViewState, spec: Spec, actio
             Vec::new()
         } else {
             let before = textbox::read(ui.ctx(), edit_id, &draft.text, |doc, at| doc.slice_str(0..at.end).to_owned());
+            if focused && let Some(query) = before[token_start(&before)..].strip_prefix('@') {
+                ws.want_groups();
+                // Those rlack hasn't met yet.
+                if !query.is_empty() && ws.people.0 != query {
+                    actions.push(Action::SearchPeople(query.to_owned()));
+                }
+            }
             suggest(ws, &spec.channel, &before)
         }
     };
@@ -457,19 +465,102 @@ fn token_start(text: &str) -> usize {
     })
 }
 
-/// Where `query` sits in `label`, ignoring case, offset by `skip` bytes of
-/// sigil (`@`, `#`, `:`).
+/// Where `query` sits in `label`, past `skip` bytes of sigil (`@`, `#`,
+/// `:`).
 fn found(label: &str, query: &str, skip: usize) -> Option<Range<usize>> {
-    if query.is_empty() {
-        return None;
+    let at = fold::find(&label[skip..], query)?;
+    Some(skip + at.start..skip + at.end)
+}
+
+/// The people and user groups `query` could mention, those whose name
+/// starts with it first and those only Slack's own search found last.
+fn mentions(ws: &Workspace, query: &str) -> Vec<Suggestion> {
+    const MOST: usize = 8;
+    enum Who<'a> {
+        Person(&'a User),
+        Group(&'a UserGroup),
     }
-    let at = label[skip..].to_lowercase().find(query)?;
-    Some(skip + at..skip + at + query.len())
+    let folded = fold(query);
+    let known = if ws.people.0 == query { ws.people.1.as_slice() } else { &[] };
+    let mut found: Vec<((u8, String), Who<'_>)> = Vec::new();
+    for user in ws.users.values().filter(|user| !user.deleted && user.id != "USLACKBOT") {
+        let name = fold(user.label());
+        let rank = if query.is_empty() {
+            // Apps only when asked for by name, as Slack lists them.
+            if user.is_app() {
+                continue;
+            }
+            0
+        } else if name.starts_with(&folded) {
+            0
+        } else if name.contains(&folded)
+            || fold(&user.name).starts_with(&folded)
+            || fold(&user.real_name).contains(&folded)
+        {
+            1
+        } else if known.contains(&user.id) {
+            2
+        } else {
+            continue;
+        };
+        found.push(((rank, name), Who::Person(user)));
+    }
+    // Before a name is typed the people alone are enough.
+    for group in ws.groups.items.iter().filter(|group| !query.is_empty() && !group.disabled && !group.handle.is_empty()) {
+        let handle = fold(&group.handle);
+        if handle.contains(&folded) || fold(&group.name).contains(&folded) {
+            found.push(((u8::from(!handle.starts_with(&folded)), handle), Who::Group(group)));
+        }
+    }
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let shown = found.into_iter().take(MOST);
+    shown
+        .map(|(_, who)| match who {
+            Who::Person(user) => person(ws, user, query),
+            Who::Group(group) => user_group(group, query),
+        })
+        .collect()
+}
+
+fn person(ws: &Workspace, user: &User, query: &str) -> Suggestion {
+    let label = user.label().to_owned();
+    let detail = if user.id == ws.self_id {
+        "(you)".to_owned()
+    } else if user.real_name != label {
+        user.real_name.clone()
+    } else {
+        String::new()
+    };
+    Suggestion {
+        matched: found(&label, query, 0),
+        insert: format!("@{label} "),
+        detail,
+        mention: Some((label.clone(), user.id.clone())),
+        picture: Picture::Avatar(user.avatar.clone(), user.id.clone()),
+        active: !user.is_app() && ws.is_active(&user.id),
+        shortcut: None,
+        label,
+    }
+}
+
+fn user_group(group: &UserGroup, query: &str) -> Suggestion {
+    let label = format!("@{}", group.handle);
+    let people = if group.members == 1 { "1 member".to_owned() } else { format!("{} members", group.members) };
+    Suggestion {
+        matched: found(&label, query, 1),
+        insert: format!("{label} "),
+        detail: format!("{} · {people}", group.name),
+        mention: Some((group.handle.clone(), group.id.clone())),
+        picture: Picture::Icon(Icon::Users),
+        active: false,
+        shortcut: None,
+        label,
+    }
 }
 
 /// What the word being typed in `channel`'s composer could become: people
-/// (and, in a channel, `@channel` and `@here` first), channels, or emoji
-/// (the most used first), as Slack lists them.
+/// and user groups (and, in a channel, `@channel` and `@here` first),
+/// channels, or emoji (the most used first), as Slack lists them.
 fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
     let start = token_start(text);
     let token = &text[start..];
@@ -478,19 +569,18 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
         && channel != NEW_MESSAGE
         && let Some(query) = token.strip_prefix('/')
     {
-        return commands_for(ws, &query.to_lowercase());
+        return commands_for(ws, &fold(query));
     }
     if let Some(query) = token.strip_prefix('@') {
-        let query = query.to_lowercase();
         if ws.conversation(channel).is_some_and(Conversation::is_channel) {
             for (range, detail) in [
                 ("channel", "Notify everyone in this channel."),
                 ("here", "Notify every online member in this channel."),
             ] {
-                if range.starts_with(&query) {
+                if range.starts_with(&query.to_lowercase()) {
                     let label = format!("@{range}");
                     out.push(Suggestion {
-                        matched: found(&label, &query, 1),
+                        matched: found(&label, query, 1),
                         label,
                         detail: detail.to_owned(),
                         insert: format!("@{range} "),
@@ -502,49 +592,21 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
                 }
             }
         }
-        let mut people: Vec<_> = ws
-            .users
-            .values()
-            .filter(|user| !user.deleted && user.id != "USLACKBOT")
-            .filter(|user| {
-                // Apps only when asked for by name, as Slack lists them.
-                (query.is_empty() && !user.is_app())
-                    || user.label().to_lowercase().contains(&query)
-                    || user.name.to_lowercase().starts_with(&query)
-                    || user.real_name.to_lowercase().contains(&query)
-            })
-            .collect();
-        people.sort_by_key(|user| (!user.label().to_lowercase().starts_with(&query), user.label().to_lowercase()));
-        for user in people.into_iter().take(8) {
-            let label = user.label().to_owned();
-            let detail = if user.id == ws.self_id {
-                "(you)".to_owned()
-            } else if user.real_name != label {
-                user.real_name.clone()
-            } else {
-                String::new()
-            };
-            out.push(Suggestion {
-                matched: found(&label, &query, 0),
-                insert: format!("@{label} "),
-                detail,
-                mention: Some((label.clone(), user.id.clone())),
-                picture: Picture::Avatar(user.avatar.clone(), user.id.clone()),
-                active: !user.is_app() && ws.is_active(&user.id),
-                shortcut: None,
-                label,
-            });
-        }
+        out.extend(mentions(ws, query));
     } else if let Some(query) = token.strip_prefix('#') {
-        let query = query.to_lowercase();
-        let mut channels: Vec<&Conversation> = ws
+        let query = fold(query);
+        let mut channels: Vec<_> = ws
             .conversations
             .iter()
-            .filter(|c| c.is_channel() && !c.is_archived && c.name.to_lowercase().contains(&query))
+            .filter(|c| c.is_channel() && !c.is_archived)
+            .filter_map(|c| {
+                let name = fold(&c.name);
+                Some(((!c.is_member, name.find(&query)?, name), c))
+            })
             .collect();
         // Yours first, then by how early the name matches, then by name.
-        channels.sort_by_key(|c| (!c.is_member, c.name.to_lowercase().find(&query), c.name.to_lowercase()));
-        for conversation in channels.into_iter().take(8) {
+        channels.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (_, conversation) in channels.into_iter().take(8) {
             let private = matches!(conversation.kind, ConvKind::Channel { private: true });
             out.push(Suggestion {
                 matched: found(&conversation.name, &query, 0),
@@ -614,7 +676,7 @@ fn suggest(ws: &Workspace, channel: &str, text: &str) -> Vec<Suggestion> {
 /// word of theirs that does, for a `/` at the start of a message.
 fn commands_for(ws: &Workspace, query: &str) -> Vec<Suggestion> {
     const MOST: usize = 10;
-    let starts = |name: &str| name.to_lowercase().split_whitespace().any(|word| word.starts_with(query));
+    let starts = |name: &str| fold(name).split_whitespace().any(|word| word.starts_with(query));
     let picture = |icon: &Option<String>| match icon {
         Some(icon) => Picture::Url(icon.clone()),
         None => Picture::Icon(Icon::AppsSection),
@@ -630,7 +692,7 @@ fn commands_for(ws: &Workspace, query: &str) -> Vec<Suggestion> {
         active: false,
         shortcut: Some(shortcut.clone()),
     });
-    let commands = ws.commands.iter().filter(|command| command.name[1..].to_lowercase().starts_with(query));
+    let commands = ws.commands.iter().filter(|command| fold(&command.name[1..]).starts_with(query));
     let commands = commands.map(|command| Suggestion {
         matched: found(&command.name, query, 1),
         label: command.name.clone(),
