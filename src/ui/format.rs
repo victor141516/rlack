@@ -8,7 +8,7 @@ use egui::{Align, Color32, CornerRadius, CursorIcon, Event, Id, Key, Layout, Mod
 
 use super::{textbox, widgets};
 use crate::richtext::doc::{Doc, Look};
-use crate::richtext::Mark;
+use crate::richtext::{Inline, Mark};
 use crate::theme::{self, Icon};
 
 /// The bar's buttons in Slack's order: mark, icon, name, shortcut, and
@@ -218,12 +218,14 @@ pub fn link_dialog(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
 
 /// The document as it is drawn: a character for each of its own, so that
 /// positions match. Lists get their bullets; the `>` of a quote takes no
-/// room, for the bar beside the text.
-pub fn styled(doc: &Doc) -> LayoutJob {
+/// room, for the bar beside the text. `picked` are the `(label, id)` it may
+/// mention, and `mine` the ids of those that are you.
+pub fn styled(doc: &Doc, picked: &[(String, String)], mine: &[String]) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut chars = doc.text().chars().zip(doc.looks());
     for line in doc.lines() {
         let addresses = doc.addresses(&line);
+        let mentions = doc.mentions(&line, picked);
         let mut run = String::new();
         let mut format = None;
         // With its break.
@@ -235,7 +237,13 @@ pub fn styled(doc: &Doc) -> LayoutJob {
                     ..TextFormat::simple(theme::regular(0.5), Color32::TRANSPARENT)
                 },
                 Some(_) => TextFormat::simple(theme::regular(SIZE), theme::MUTED),
-                None => self::look(look, line.code, addresses.iter().any(|address| address.contains(&at))),
+                None => {
+                    let plain = self::look(look, line.code, addresses.iter().any(|address| address.contains(&at)));
+                    match mentions.iter().find(|(range, _)| range.contains(&at)) {
+                        Some((_, mention)) => mentioned(plain, mention, mine),
+                        None => plain,
+                    }
+                }
             };
             if format.as_ref() != Some(&next)
                 && let Some(done) = format.replace(next)
@@ -260,6 +268,17 @@ pub fn styled(doc: &Doc) -> LayoutJob {
 }
 
 const SIZE: f32 = 15.0;
+
+/// A mention, colored as in a message.
+fn mentioned(plain: TextFormat, mention: &Inline, mine: &[String]) -> TextFormat {
+    let (color, background) = if mention.mentioned().is_none_or(|id| mine.iter().any(|me| me == id)) {
+        (theme::MENTION_SELF, theme::COMPOSER_MENTION_SELF_BG)
+    } else {
+        (theme::LINK, theme::COMPOSER_MENTION_BG)
+    };
+    let strikethrough = Stroke { color, ..plain.strikethrough };
+    TextFormat { color, background, strikethrough, ..plain }
+}
 
 /// How a character looks; `block` in a block of code, `address` in one
 /// written as it is.

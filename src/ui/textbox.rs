@@ -40,6 +40,9 @@ struct Field {
     /// before it: a button was pressed, or a mark has just closed.
     next: Option<(usize, Style)>,
     undoer: Undoer<Snapshot>,
+    /// The `(label, id)` it may mention, and the ids of those that are you.
+    mentions: Vec<(String, String)>,
+    mine: Vec<String>,
     /// `doc` as drawn, shared with the layouter.
     job: Arc<Mutex<LayoutJob>>,
 }
@@ -47,7 +50,7 @@ struct Field {
 impl Field {
     /// Changed the document: draws it again.
     fn redraw(&self) {
-        *self.job.lock() = format::styled(&self.doc);
+        *self.job.lock() = format::styled(&self.doc, &self.mentions, &self.mine);
     }
 
     fn style(&self, at: usize) -> Style {
@@ -202,7 +205,13 @@ pub fn show(
             }
             ui.memory_mut(|memory| memory.request_focus(id));
         }
-        if changed {
+        let known = field.mentions == *mentions;
+        if !known {
+            field.mentions.clone_from(mentions);
+            let ids = mentions.iter().map(|(_, id)| id);
+            field.mine = ids.filter(|&id| *id == ws.self_id || ws.my_groups.contains(id)).cloned().collect();
+        }
+        if changed || !known {
             field.redraw();
         }
 

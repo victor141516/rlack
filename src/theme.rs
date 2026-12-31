@@ -130,6 +130,9 @@ pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb9, 0xba, 0xbd);
 pub const BUTTON_BORDER: Color32 = Color32::from_rgb(0x49, 0x4c, 0x51);
 pub const BUTTON_DISABLED_BG: Color32 = Color32::from_rgb(0x21, 0x24, 0x28);
 pub const COMPOSER_BG: Color32 = Color32::from_rgb(0x22, 0x25, 0x28);
+// Mentions being written: the same fills over `COMPOSER_BG`.
+pub const COMPOSER_MENTION_BG: Color32 = Color32::from_rgb(0x1a, 0x35, 0x44);
+pub const COMPOSER_MENTION_SELF_BG: Color32 = Color32::from_rgb(0x39, 0x33, 0x21);
 pub const SEND: Color32 = Color32::from_rgb(0x00, 0x7a, 0x5a);
 pub const REACTION_BG: Color32 = Color32::from_rgb(0x27, 0x2a, 0x2e);
 pub const REACTION_MINE_BG: Color32 = Color32::from_rgb(0x1a, 0x3a, 0x52);

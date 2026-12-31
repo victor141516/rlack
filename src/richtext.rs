@@ -874,63 +874,76 @@ fn parse_styled(
             continue;
         }
 
-        if mode == Mode::Composer && is_boundary(prev) {
-            if (rest.starts_with("https://") || rest.starts_with("http://"))
-                && let Some(len) = link_length(rest)
-            {
-                flush(&mut buffer, out);
-                out.push(Inline::Link {
-                    url: rest[..len].to_owned(),
-                    text: None,
-                    style,
-                });
-                i += len;
-                continue;
-            }
-            if c == '#'
-                && let Some((label, id)) = mentions
-                    .iter()
-                    .filter(|(label, id)| is_channel_id(id) && rest[1..].starts_with(label.as_str()))
-                    .max_by_key(|(label, _)| label.len())
-            {
-                flush(&mut buffer, out);
-                out.push(Inline::Channel {
-                    id: id.clone(),
-                    name: Some(label.clone()),
-                });
-                i += 1 + label.len();
-                continue;
-            }
-            if c == '@' {
-                if let Some((label, id)) = mentions
-                    .iter()
-                    .filter(|(label, id)| !is_channel_id(id) && rest[1..].starts_with(label.as_str()))
-                    .max_by_key(|(label, _)| label.len())
-                {
-                    flush(&mut buffer, out);
-                    out.push(if id.starts_with('S') {
-                        Inline::UserGroup { id: id.clone(), name: Some(label.clone()) }
-                    } else {
-                        Inline::User { id: id.clone() }
-                    });
-                    i += 1 + label.len();
-                    continue;
-                }
-                if let Some(range) = ["here", "channel", "everyone"].into_iter().find(|range| {
-                    rest[1..].starts_with(range) && is_boundary(rest[1 + range.len()..].chars().next())
-                }) {
-                    flush(&mut buffer, out);
-                    out.push(Inline::Broadcast(range.to_owned()));
-                    i += 1 + range.len();
-                    continue;
-                }
-            }
+        if mode == Mode::Composer
+            && is_boundary(prev)
+            && (rest.starts_with("https://") || rest.starts_with("http://"))
+            && let Some(len) = link_length(rest)
+        {
+            flush(&mut buffer, out);
+            out.push(Inline::Link {
+                url: rest[..len].to_owned(),
+                text: None,
+                style,
+            });
+            i += len;
+            continue;
+        }
+
+        if mode == Mode::Composer
+            && let Some((mention, len)) = leading_mention(rest, prev, mentions)
+        {
+            flush(&mut buffer, out);
+            out.push(mention);
+            i += len;
+            continue;
         }
 
         buffer.push(c);
         i += c.len_utf8();
     }
     flush(&mut buffer, out);
+}
+
+/// The mention that typed text opens with, and its length: one of
+/// `mentions`, or `@here` and the like. `prev` is what comes before it.
+fn leading_mention(text: &str, prev: Option<char>, mentions: &[(String, String)]) -> Option<(Inline, usize)> {
+    let channel = text.starts_with('#');
+    if !(channel || text.starts_with('@')) || !(is_boundary(prev) || prev.is_some_and(is_mark)) {
+        return None;
+    }
+    let body = &text[1..];
+    let picked = mentions
+        .iter()
+        .filter(|(_, id)| is_channel_id(id) == channel)
+        .filter_map(|(label, id)| Some((label, id, label_length(body, label)?)))
+        .max_by_key(|(label, ..)| label.len());
+    if let Some((label, id, len)) = picked {
+        let (id, name) = (id.clone(), Some(label.clone()));
+        let mention = if channel {
+            Inline::Channel { id, name }
+        } else if id.starts_with('S') {
+            Inline::UserGroup { id, name }
+        } else {
+            Inline::User { id }
+        };
+        return Some((mention, 1 + len));
+    }
+    let ends = |next: Option<char>| is_boundary(next) || next == Some('`');
+    let whole = |range: &&str| body.strip_prefix(range).is_some_and(|rest| ends(rest.chars().find(|&c| c != ESCAPE)));
+    let range = ["here", "channel", "everyone"].into_iter().filter(|_| !channel).find(whole)?;
+    Some((Inline::Broadcast(range.to_owned()), 1 + range.len()))
+}
+
+/// How much of `text` its opening `label` takes, whose own `_` or `*` may
+/// be escaped there.
+fn label_length(text: &str, label: &str) -> Option<usize> {
+    let mut chars = text.char_indices().filter(|&(_, c)| c != ESCAPE);
+    let mut len = 0;
+    for wanted in label.chars() {
+        let (at, c) = chars.next().filter(|&(_, c)| c == wanted)?;
+        len = at + c.len_utf8();
+    }
+    Some(len)
 }
 
 /// Whether a composer mention's id names a conversation (`#name`) rather

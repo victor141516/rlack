@@ -8,7 +8,10 @@
 
 use std::ops::Range;
 
-use super::{EDGE, ESCAPE, Inline, LineMark, Mark, PieceKind, Span, Style, composer_pieces, inline_spans, line_mark, marked_text};
+use super::{
+    EDGE, ESCAPE, Inline, LineMark, Mark, PieceKind, Span, Style, composer_pieces, inline_spans, is_boundary, leading_mention,
+    line_mark, link_length, marked_text,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Look {
@@ -501,6 +504,43 @@ impl Doc {
         spans.into_iter().filter(|(span, inner)| span == inner).map(|(span, _)| span).collect()
     }
 
+    /// What a line mentions, as it will be sent: those of `picked`, `(label,
+    /// id)`, and `@here` and the like.
+    pub fn mentions(&self, line: &Line, picked: &[(String, String)]) -> Vec<(Range<usize>, Inline)> {
+        let mut out = Vec::new();
+        if line.code {
+            return out;
+        }
+        let body = self.slice_str(line.body..line.chars.end);
+        let looks = &self.looks[line.body..line.chars.end];
+        let like = |a: Look, b: Look| a.style == b.style && a.link == b.link;
+        // What is before a character once it has its marks.
+        let mut prev: Option<(char, Look)> = None;
+        // Where the last mention or address found ends, in `body`.
+        let mut read = 0;
+        for ((byte, c), (index, &look)) in body.char_indices().zip(looks.iter().enumerate()) {
+            let before = prev.replace((c, look)).and_then(|(c, before)| {
+                let left_code = before.style.code && look.style == Style { code: false, ..before.style };
+                if like(before, look) { Some(c) } else { left_code.then_some('`') }
+            });
+            if byte < read || !matches!(c, '@' | '#' | 'h') || look.style.code || look.is_link() {
+                continue;
+            }
+            // One in two styles is only text. The style of a space is nobody's.
+            let rest = &body[byte..];
+            let changes = rest.char_indices().zip(&looks[index..]).find(|((_, c), other)| !c.is_whitespace() && !like(**other, look));
+            let run = &rest[..changes.map_or(rest.len(), |((end, _), _)| end)];
+            if let Some((mention, len)) = leading_mention(run, before, picked) {
+                let at = line.body + index;
+                out.push((at..at + run[..len].chars().count(), mention));
+                read = byte + len;
+            } else if is_boundary(before) && (run.starts_with("https://") || run.starts_with("http://")) {
+                read = byte + link_length(run).unwrap_or(0);
+            }
+        }
+        out
+    }
+
     /// The marks and addresses in a line's text, with their insides.
     fn spans(&self, line: &Line) -> Vec<(Range<usize>, Range<usize>)> {
         let body = self.slice_str(line.body..line.chars.end);
@@ -727,6 +767,63 @@ mod tests {
                 of.text.chars().zip(&of.looks).filter(|(c, _)| *c != ' ').map(|(_, look)| *look).collect()
             };
             assert_eq!(words(&read), words(&doc), "{:?}", doc.to_markup());
+        }
+    }
+
+    #[test]
+    fn what_shows_as_a_mention_is_sent_as_one() {
+        let picked = [("Ana Ruiz", "U1"), ("Ana", "U2"), ("equipo_web", "S1"), ("general", "C1")]
+            .map(|(label, id)| (label.to_owned(), id.to_owned()));
+        let who = |inline: &Inline| match inline {
+            Inline::Broadcast(range) => Some(range.clone()),
+            other => other.mentioned().map(str::to_owned),
+        };
+        let shown = |doc: &Doc| -> Vec<String> {
+            let of = |line: &Line| doc.mentions(line, &picked);
+            doc.lines().iter().flat_map(of).filter_map(|(_, mention)| who(&mention)).collect()
+        };
+        let sent = |doc: &Doc| -> Vec<String> {
+            let blocks = crate::richtext::to_blocks(&doc.to_markup(), &picked, &|_| false);
+            let blocks = crate::richtext::from_blocks(blocks.as_array().unwrap());
+            let inlines = crate::richtext::text_blocks(&blocks).flat_map(crate::richtext::Block::inlines);
+            inlines.filter_map(who).collect()
+        };
+        // Every way to put three of these together, each in any of the styles.
+        let pieces = ["@Ana", " Ruiz", "@equipo_web", "#general", "@here", "x", ",", " ", "_", "https://a.b/"];
+        let styles = [
+            Style::default(),
+            Style { bold: true, ..Style::default() },
+            Style { italic: true, ..Style::default() },
+            Style { code: true, ..Style::default() },
+            Style { bold: true, code: true, ..Style::default() },
+        ];
+        let kinds = pieces.len() * styles.len();
+        let mut wrong = Vec::new();
+        for code in 0..kinds.pow(3) {
+            let mut doc = Doc::default();
+            for place in 0..3 {
+                let kind = code / kinds.pow(place) % kinds;
+                doc.insert(doc.len(), pieces[kind % pieces.len()], Look::of(styles[kind / pieces.len()]));
+            }
+            // What the box reads back is what it shows.
+            let doc = Doc::from_markup(&doc.to_markup());
+            let (shown, sent) = (shown(&doc), sent(&doc));
+            if shown != sent {
+                wrong.push((doc.to_markup(), shown, sent));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {:?}", wrong.len(), &wrong[..wrong.len().min(12)]);
+        for (marked, ranges) in [
+            ("hi @Ana Ruiz, see #general", &[(3, 12), (18, 26)][..]),
+            ("- *@Ana* @here", &[(2, 6), (7, 12)]),
+            ("@Ana Rui @nobody a@Ana", &[(0, 4)]),
+            ("```\n@Ana\n```\n> @Anax", &[(7, 11)]),
+            ("`@Ana` [@Ana](https://a.b) https://a.b/@Ana", &[]),
+        ] {
+            let doc = Doc::from_markup(marked);
+            let of = |line: &Line| doc.mentions(line, &picked);
+            let at: Vec<(usize, usize)> = doc.lines().iter().flat_map(of).map(|(range, _)| (range.start, range.end)).collect();
+            assert_eq!(at, ranges, "{marked:?}");
         }
     }
 
